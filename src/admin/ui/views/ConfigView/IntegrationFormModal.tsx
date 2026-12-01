@@ -461,7 +461,7 @@ function SshAuthSection({ provider, providerName, config, onConfigChange }: SshA
         flex: 1, padding: "7px 10px", fontSize: "12.5px", fontWeight: mode === m ? 600 : 400,
         borderRadius: "6px", border: "none", cursor: "pointer",
         background: mode === m ? "var(--accent)" : "transparent",
-        color: mode === m ? "#fff" : "var(--text-dim)",
+        color: mode === m ? "var(--accent-fg)" : "var(--text-dim)",
         transition: "background .12s, color .12s",
       }}
     >
