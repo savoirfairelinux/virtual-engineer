@@ -228,7 +228,9 @@ The admin server never returns plaintext password-like fields. Descriptor passwo
 
 [dashboard.ts](../../../src/admin/dashboard.ts) serves the shell for the Vite-built React SPA whose source lives in [src/admin/ui/](../../../src/admin/ui/); all client logic lives in the SPA, not inline in the shell.
 
-Both the Vite HTML entry and the server-rendered shell use the existing `icons/virtual_engineer.png` brand logo as the browser-tab favicon. The server resolves its hashed asset URL through the Vite manifest under `/admin-ui/`, and omits the favicon when that asset is unavailable.
+Both the Vite HTML entry and the server-rendered shell use the brand favicon set from `src/admin/ui/brand/` (`favicon.ico`, `favicon.svg`, `apple-touch-icon.png`, shared with the public landing page). The server resolves each hashed asset URL through the Vite manifest under `/admin-ui/`, and omits any icon link whose asset is unavailable.
+
+The top bar and sign-in screen render the brand lockup from the design reference through `components/BrandLogo.tsx`, which switches between the navy and white SVG variants with the active theme.
 
 Task queue filters use two full-width compact rows with 24px-high buttons: **All / Coding / Review** share the first row, and **All / Active / Watching / Done / Failed / Abandoned / Queued** occupy the second. Search remains separate. Filter labels have no adjacent counters; only the overall visible/total count remains in the header. **Queued** uses the same button styling as workflow statuses, retains the accessible name **Queued only**, and exposes its independent toggle state through `aria-pressed`.
 

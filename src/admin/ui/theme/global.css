@@ -52,6 +52,11 @@ body {
   white-space: nowrap;
 }
 
+/* Theme-matched brand lockup (see components/BrandLogo.tsx). */
+.brand-logo { display: block; }
+[data-theme="dark"] .brand-logo-light,
+[data-theme="light"] .brand-logo-dark { display: none; }
+
 /* ---------- app shell ---------- */
 .app {
   height: 100%;
