@@ -1,28 +1,32 @@
 /* ============================================================
-   Virtual Engineer — OKLCH design tokens
+   Virtual Engineer — brand design tokens
+   Source: Design Reference "Couleurs Guideline" + "Charte Graphique".
+   Brand palette: navy #072543, SFL blue #56B0C9, light blue #E6F6F9,
+   greys #707070 / #FAFAFA. Titles use Roboto Slab, body uses Open Sans.
+   SFL blue is 2.5:1 on white, so the light theme uses a deeper teal of the
+   same hue for interactive text and fills; text pairs stay WCAG AA.
    Dark-first. Light via [data-theme="light"].
    ============================================================ */
 
 :root {
-  /* Accent — overridable hue */
-  --accent-h: 248;
-  --accent:        oklch(0.66 0.15 var(--accent-h));
-  --accent-strong: oklch(0.72 0.16 var(--accent-h));
-  --accent-fg:     oklch(0.20 0.02 258);
-  --accent-soft:   oklch(0.66 0.15 var(--accent-h) / 0.14);
-  --accent-line:   oklch(0.66 0.15 var(--accent-h) / 0.40);
+  /* Brand palette */
+  --brand-navy:       #072543;
+  --brand-blue:       #56b0c9;
+  --brand-light-blue: #e6f6f9;
+  --brand-grey:       #707070;
+  --brand-off-white:  #fafafa;
 
   /* State hues */
   --ok:            oklch(0.74 0.15 158);
   --ok-soft:       oklch(0.74 0.15 158 / 0.14);
   --warn:          oklch(0.80 0.13 85);
   --warn-soft:     oklch(0.80 0.13 85 / 0.15);
-  --danger:        oklch(0.68 0.18 22);
-  --danger-soft:   oklch(0.68 0.18 22 / 0.15);
-  --info:          oklch(0.72 0.12 230);
-  --info-soft:     oklch(0.72 0.12 230 / 0.14);
-  --muted-state:       oklch(0.65 0.01 256);
-  --muted-state-soft:  oklch(0.65 0.01 256 / 0.14);
+  --danger:        oklch(0.70 0.17 22);
+  --danger-soft:   oklch(0.70 0.17 22 / 0.15);
+  --info:          #7fcbe0;
+  --info-soft:     rgb(127 203 224 / 0.14);
+  --muted-state:       #93a9b8;
+  --muted-state-soft:  rgb(147 169 184 / 0.14);
 
   /* Shape */
   --radius:    10px;
@@ -31,58 +35,77 @@
   --ease:      cubic-bezier(0.22, 0.61, 0.36, 1);
 
   /* Typography */
-  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-title: "Roboto Slab", Georgia, serif;
+  --font-sans:  "Open Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono:  "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
 
   /* Density multiplier (compact / regular / comfy) */
   --density-row: 1;
 }
 
-/* ---------- DARK (default) ---------- */
+/* ---------- DARK (default) — brand navy surfaces ---------- */
 :root,
 [data-theme="dark"] {
-  --bg:            oklch(0.165 0.012 258);
-  --bg-grad:       oklch(0.185 0.014 262);
-  --panel:         oklch(0.205 0.013 258);
-  --panel-2:       oklch(0.235 0.014 258);
-  --panel-3:       oklch(0.265 0.014 258);
-  --rail:          oklch(0.185 0.012 258);
-  --border:        oklch(0.31 0.013 258);
-  --border-soft:   oklch(0.27 0.012 258);
-  --border-strong: oklch(0.40 0.015 258);
-  --text:          oklch(0.95 0.004 258);
-  --text-dim:      oklch(0.89 0.007 258);
-  --text-faint:    oklch(0.84 0.008 258);
-  --text-ghost:    oklch(0.78 0.009 258);
-  --shadow:        0 1px 2px oklch(0 0 0 / 0.4), 0 8px 28px oklch(0 0 0 / 0.32);
-  --shadow-sm:     0 1px 2px oklch(0 0 0 / 0.35);
-  --inset-hi:      oklch(1 0 0 / 0.04);
+  --accent:        #56b0c9;
+  --accent-strong: #7fcbe0;
+  --accent-fg:     #04182a;
+  --accent-soft:   rgb(86 176 201 / 0.16);
+  --accent-line:   rgb(86 176 201 / 0.42);
+
+  --bg:            #061a2d;
+  --bg-grad:       #0c2e48;
+  --panel:         #0b2239;
+  --panel-2:       #0f2a45;
+  --panel-3:       #143352;
+  --rail:          #072543;
+  --border:        #1f3d59;
+  --border-soft:   #183450;
+  --border-strong: #2e5072;
+  --text:          #eef5f8;
+  --text-dim:      #d3e1e8;
+  --text-faint:    #a9bcc7;
+  --text-ghost:    #8ea6b5;
+  --scrim:         rgb(2 10 20 / 0.55);
+  --shadow:        0 1px 2px rgb(0 0 0 / 0.4), 0 8px 28px rgb(0 0 0 / 0.32);
+  --shadow-sm:     0 1px 2px rgb(0 0 0 / 0.35);
+  --inset-hi:      rgb(255 255 255 / 0.04);
   color-scheme: dark;
 }
 
-/* ---------- LIGHT ---------- */
+/* ---------- LIGHT — white surfaces, navy text ---------- */
 [data-theme="light"] {
-  --bg:            oklch(0.975 0.004 258);
-  --bg-grad:       oklch(0.985 0.004 258);
-  --panel:         oklch(1 0 0);
-  --panel-2:       oklch(0.985 0.004 258);
-  --panel-3:       oklch(0.965 0.005 258);
-  --rail:          oklch(0.992 0.003 258);
-  --border:        oklch(0.90 0.006 258);
-  --border-soft:   oklch(0.93 0.005 258);
-  --border-strong: oklch(0.82 0.008 258);
-  --text:          oklch(0.24 0.015 258);
-  --text-dim:      oklch(0.40 0.013 258);
-  --text-faint:    oklch(0.50 0.012 258);
-  --text-ghost:    oklch(0.58 0.01 258);
-  --accent-fg:     oklch(0.24 0.015 258);
-  --accent-soft:   oklch(0.66 0.15 var(--accent-h) / 0.10);
-  --shadow:        0 1px 2px oklch(0.5 0.02 258 / 0.06), 0 10px 30px oklch(0.5 0.02 258 / 0.08);
-  --shadow-sm:     0 1px 2px oklch(0.5 0.02 258 / 0.07);
-  --inset-hi:      oklch(1 0 0 / 0.7);
-  --ok:            oklch(0.58 0.15 158);
-  --warn:          oklch(0.66 0.13 75);
-  --danger:        oklch(0.58 0.20 25);
-  --info:          oklch(0.58 0.13 235);
+  --accent:        #2a7083;
+  --accent-strong: #235c6c;
+  --accent-fg:     #ffffff;
+  --accent-soft:   #e6f6f9;
+  --accent-line:   rgb(86 176 201 / 0.55);
+
+  --bg:            #fafafa;
+  --bg-grad:       #e6f6f9;
+  --panel:         #ffffff;
+  --panel-2:       #f6f9fb;
+  --panel-3:       #eef4f7;
+  --rail:          #ffffff;
+  --border:        #dbe4ea;
+  --border-soft:   #e7edf1;
+  --border-strong: #c2d0d9;
+  --text:          #072543;
+  --text-dim:      #2c4258;
+  --text-faint:    #5d6a76;
+  --text-ghost:    #707070;
+  --scrim:         rgb(7 37 67 / 0.28);
+  --shadow:        0 1px 2px rgb(7 37 67 / 0.06), 0 10px 30px rgb(86 176 201 / 0.12);
+  --shadow-sm:     0 1px 2px rgb(7 37 67 / 0.07);
+  --inset-hi:      rgb(255 255 255 / 0.7);
+  --ok:            oklch(0.52 0.14 158);
+  --ok-soft:       oklch(0.58 0.15 158 / 0.12);
+  --warn:          oklch(0.56 0.13 70);
+  --warn-soft:     oklch(0.66 0.13 75 / 0.14);
+  --danger:        oklch(0.53 0.20 25);
+  --danger-soft:   oklch(0.58 0.20 25 / 0.10);
+  --info:          #2a7083;
+  --info-soft:     rgb(86 176 201 / 0.14);
+  --muted-state:       #5d6a76;
+  --muted-state-soft:  rgb(112 112 112 / 0.12);
   color-scheme: light;
 }
