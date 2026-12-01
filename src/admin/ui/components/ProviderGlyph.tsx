@@ -14,6 +14,19 @@ const BRAND_SVG_URLS: Record<string, string> = Object.fromEntries(
   })
 );
 
+/** Full-colour square marks shared with the landing page; drawn on a light tile in both themes. */
+const MARK_SVG_FILES = import.meta.glob("../icons/marks/*.svg", {
+  eager: true,
+  import: "default",
+}) as Record<string, string>;
+
+const MARK_SVG_URLS: Record<string, string> = Object.fromEntries(
+  Object.entries(MARK_SVG_FILES).map(([filePath, src]) => [
+    (filePath.split("/").pop() ?? "").replace(/\.svg$/, ""),
+    src,
+  ])
+);
+
 const TYPE_TO_BRAND: Record<string, string> = {
   // Unified provider keys (post-refactor)
   github:                 "github",
@@ -102,3 +115,10 @@ export function ProviderGlyph({ provider, size = 34 }: ProviderGlyphProps) {
   );
 }
 
+
+/** Landing-page brand mark for a provider, falling back to the themed glyph source. */
+export function ProviderMark({ provider, className }: { provider: string; className?: string }) {
+  const brandKey = TYPE_TO_BRAND[provider] ?? "fallback";
+  const src = MARK_SVG_URLS[brandKey] ?? BRAND_SVG_URLS[brandKey] ?? BRAND_SVG_URLS["fallback"] ?? "";
+  return <img className={className} src={src} alt="" aria-hidden="true" />;
+}

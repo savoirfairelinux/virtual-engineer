@@ -34,7 +34,7 @@ describe("Add integration provider picker", () => {
     expect(aider.disabled).toBe(true);
     expect(aider.title).toBe("");
     expect(screen.getByText(/Greyed-out agent engines are not installed/u).textContent).toContain("Configuration → System → Agent engines");
-    expect(aider.textContent).toContain("Not installed");
+    expect(aider.textContent).toMatch(/not installed/iu);
     expect(copilot.disabled).toBe(false);
     expect(copilot.compareDocumentPosition(aider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(aider);

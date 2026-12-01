@@ -1,11 +1,11 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FieldTextarea } from "../../components/Modal.tsx";
 import { Icon } from "../../components/Icon.tsx";
-import { ProviderGlyph } from "../../components/ProviderGlyph.tsx";
+import { ProviderGlyph, ProviderMark } from "../../components/ProviderGlyph.tsx";
 import { api, generateSshKeyPair, listAgentKeys } from "../../api.ts";
 import { copyText } from "../../clipboard.ts";
 import type { AgentKey } from "../../api.ts";
-import type { ApiIntegration, ApiPlugin, ApiPluginOAuth, PluginField } from "../../types.ts";
+import type { ApiIntegration, ApiPlugin, ApiPluginOAuth, DomainCapability, PluginField } from "../../types.ts";
 
 interface Props {
   integration?: ApiIntegration | undefined;
@@ -23,56 +23,59 @@ interface IntegrationFormSnapshot {
   config: Config;
 }
 
-const CAPABILITY_COLORS: Record<string, { bg: string; color: string }> = {
-  issue_tracking:  { bg: "var(--info-soft)",   color: "var(--info)" },
-  code_review:     { bg: "var(--warn-soft)",   color: "var(--warn)" },
-  source_control:  { bg: "var(--warn-soft)",   color: "var(--warn)" },
-  agent_execution: { bg: "var(--accent-soft)", color: "var(--accent)" },
-};
+/** Capability order and labels follow the landing page's integrations grid. */
+const CAPABILITIES: { id: DomainCapability; filter: string; pill: string }[] = [
+  { id: "issue_tracking",  filter: "Ticketing",      pill: "ticketing" },
+  { id: "code_review",     filter: "Code review",    pill: "code review" },
+  { id: "source_control",  filter: "Source control", pill: "source control" },
+  { id: "agent_execution", filter: "Agents",         pill: "agent" },
+];
 
-const CAPABILITY_LABEL: Record<string, string> = {
-  issue_tracking:  "Tickets",
-  code_review:     "Review",
-  source_control:  "VCS",
-  agent_execution: "Agent",
-};
+const CAPABILITY_PILL: Record<string, string> = Object.fromEntries(CAPABILITIES.map((c) => [c.id, c.pill]));
 
-function CapabilityBadge({ capability }: { capability: string }) {
-  const c = CAPABILITY_COLORS[capability] ?? CAPABILITY_COLORS["agent_execution"]!;
-  const label = CAPABILITY_LABEL[capability] ?? capability;
+/** Pills read as one comma-separated list to assistive tech, as on the landing page. */
+function CapabilityPills({ capabilities, extra }: { capabilities: readonly string[]; extra?: string | undefined }) {
+  const tags = [
+    ...capabilities.map((capability) => ({
+      key: capability, label: CAPABILITY_PILL[capability] ?? capability, className: `cap-${capability}`,
+    })),
+    ...(extra ? [{ key: "extra", label: extra, className: "cap-outline" }] : []),
+  ];
   return (
-    <span
-      style={{
-        fontSize: "10.5px", fontWeight: 600, letterSpacing: "0.04em",
-        padding: "2px 8px", borderRadius: "99px",
-        background: c.bg, color: c.color, textTransform: "uppercase",
-      }}
-    >
-      {label}
+    <span className="capability-pills">
+      {tags.map((tag, index) => (
+        <span key={tag.key}>
+          {index > 0 && <span className="visually-hidden">, </span>}
+          <span className={`capability-pill ${tag.className}`}>{tag.label}</span>
+        </span>
+      ))}
     </span>
   );
 }
 
 function TypePicker({ plugins, onSelect }: { plugins: ApiPlugin[]; onSelect: (provider: string) => void }) {
-  const [hovered, setHovered] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [capability, setCapability] = useState<DomainCapability | null>(null);
   const normalizedSearch = search.trim().toLocaleLowerCase();
   const orderedPlugins = [
     ...plugins.filter((plugin) => plugin.unavailableReason === undefined),
     ...plugins.filter((plugin) => plugin.unavailableReason !== undefined),
   ];
-  const filteredPlugins = normalizedSearch.length === 0
-    ? orderedPlugins
-    : orderedPlugins.filter((plugin) => {
-        const capabilityTerms = plugin.domainCapabilities.flatMap((capability) => [
-          capability,
-          CAPABILITY_LABEL[capability] ?? capability,
-        ]);
-        return [plugin.name, plugin.provider, ...plugin.capabilities, ...capabilityTerms]
-          .join(" ")
-          .toLocaleLowerCase()
-          .includes(normalizedSearch);
-      });
+  const availableCapabilities = CAPABILITIES.filter((c) =>
+    plugins.some((plugin) => plugin.domainCapabilities.includes(c.id)));
+  const filteredPlugins = orderedPlugins.filter((plugin) => {
+    if (capability !== null && !plugin.domainCapabilities.includes(capability)) return false;
+    if (normalizedSearch.length === 0) return true;
+    const capabilityTerms = plugin.domainCapabilities.flatMap((id) => {
+      const meta = CAPABILITIES.find((c) => c.id === id);
+      return meta ? [id, meta.filter, meta.pill] : [id];
+    });
+    return [plugin.name, plugin.provider, ...plugin.capabilities, ...capabilityTerms]
+      .join(" ")
+      .toLocaleLowerCase()
+      .includes(normalizedSearch);
+  });
+  const clearFilters = () => { setSearch(""); setCapability(null); };
 
   return (
     <div className="config-provider-picker" data-tour="integration-provider-picker">
@@ -94,37 +97,51 @@ function TypePicker({ plugins, onSelect }: { plugins: ApiPlugin[]; onSelect: (pr
         )}
       </label>
 
+      {availableCapabilities.length > 1 && (
+        <div className="config-provider-filters" role="group" aria-label="Filter by capability">
+          <button
+            type="button"
+            className="config-provider-filter"
+            aria-pressed={capability === null}
+            onClick={() => setCapability(null)}
+          >
+            All
+          </button>
+          {availableCapabilities.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              className="config-provider-filter"
+              aria-pressed={capability === c.id}
+              onClick={() => setCapability(capability === c.id ? null : c.id)}
+            >
+              {c.filter}
+            </button>
+          ))}
+        </div>
+      )}
+
       {filteredPlugins.length > 0 ? (
         <div className="config-provider-grid">
           {filteredPlugins.map((plugin) => {
             const unavailable = plugin.unavailableReason !== undefined;
-            const active = !unavailable && hovered === plugin.provider;
             return (
               <button
                 key={plugin.provider}
+                type="button"
+                className="config-provider-card"
                 disabled={unavailable}
                 onClick={() => onSelect(plugin.provider)}
-                onMouseEnter={() => setHovered(plugin.provider)}
-                onMouseLeave={() => setHovered(null)}
-                style={{
-                  display: "flex", flexDirection: "column", alignItems: "center",
-                  gap: "10px", padding: "20px 12px 18px", borderRadius: "12px",
-                  background: active ? "var(--panel-2)" : "var(--panel)",
-                  border: active ? "1px solid var(--accent-line)" : "1px solid var(--border-soft)",
-                  cursor: unavailable ? "not-allowed" : "pointer", textAlign: "center",
-                  opacity: unavailable ? 0.55 : 1,
-                  transition: "border-color .12s, background .12s, box-shadow .12s",
-                  boxShadow: active ? "0 0 0 3px var(--accent-soft)" : "none",
-                }}
               >
-                <ProviderGlyph provider={plugin.provider} size={48} />
-                <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text)" }}>{plugin.name}</span>
-                {plugin.domainCapabilities.slice(0, 2).map((capability) => (
-                  <CapabilityBadge key={capability} capability={capability} />
-                ))}
-                {unavailable && (
-                  <span className="mono" style={{ fontSize: "11px", color: "var(--warn)" }}>Not installed</span>
-                )}
+                <span className="config-provider-media" aria-hidden="true">
+                  <ProviderMark provider={plugin.provider} />
+                </span>
+                <span className="config-provider-name">{plugin.name}</span>
+                <span className="visually-hidden">: </span>
+                <CapabilityPills
+                  capabilities={plugin.domainCapabilities}
+                  extra={unavailable ? "not installed" : undefined}
+                />
               </button>
             );
           })}
@@ -132,8 +149,14 @@ function TypePicker({ plugins, onSelect }: { plugins: ApiPlugin[]; onSelect: (pr
       ) : (
         <div className="config-provider-empty" role="status">
           <Icon name="search" size={20} />
-          <span>{`No integrations match "${search.trim()}".`}</span>
-          <button type="button" className="btn sm" onClick={() => setSearch("")}>Clear search</button>
+          <span>
+            {normalizedSearch.length > 0
+              ? `No integrations match "${search.trim()}".`
+              : "No integrations match this capability."}
+          </span>
+          <button type="button" className="btn sm" onClick={clearFilters}>
+            {capability === null ? "Clear search" : "Clear filters"}
+          </button>
         </div>
       )}
     </div>
@@ -796,10 +819,8 @@ export function IntegrationFormModal({ integration, plugins, onClose, onSaved, o
           >
             <ProviderGlyph provider={selectedType} size={34} />
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "3px" }}>{plugin.name}</div>
-              {plugin.domainCapabilities.slice(0, 2).map((cap) => (
-                <CapabilityBadge key={cap} capability={cap} />
-              ))}
+              <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "5px" }}>{plugin.name}</div>
+              <CapabilityPills capabilities={plugin.domainCapabilities} />
             </div>
             <button
               className="btn ghost"
