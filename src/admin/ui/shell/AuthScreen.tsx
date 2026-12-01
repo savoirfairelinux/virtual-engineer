@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Icon } from "../components/Icon.tsx";
+import { BrandLogo } from "../components/BrandLogo.tsx";
 import { PasswordField } from "../components/PasswordField.tsx";
 import { fetchSetupStatus, login, setup, ApiError } from "../api.ts";
 import type { ApiMe } from "../types.ts";
@@ -110,19 +111,9 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           margin: "auto", padding: "clamp(24px, 5vw, 32px) clamp(20px, 5vw, 28px)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "24px" }}>
-          <span
-            style={{
-              width: 36, height: 36, borderRadius: "10px", display: "grid", placeItems: "center",
-              background: "var(--accent)", color: "white",
-            }}
-          >
-            <Icon name="spark" size={20} />
-          </span>
-          <div>
-            <div style={{ fontWeight: 700, fontSize: "16px" }}>Virtual Engineer</div>
-            <div style={{ fontSize: "12px", color: "var(--text-faint)" }}>Admin Dashboard</div>
-          </div>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "10px", marginBottom: "24px" }}>
+          <BrandLogo height={52} />
+          <div className="eyebrow">Admin Dashboard</div>
         </div>
 
         {mode === "loading" && (
