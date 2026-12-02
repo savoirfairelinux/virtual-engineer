@@ -371,6 +371,34 @@ should_reuse_container() {
     && [[ "$running_image" == "$latest_image" ]] \
     && [[ "$stored_config_hash" == "$current_config_hash" ]]
 }
+
+# ─── Published release images ────────────────────────────────────────────────
+# With VE_IMAGE_TAG set, start.sh pulls release images instead of building
+# them. Keep in sync with .github/workflows/publish-images.yml.
+DEFAULT_VE_IMAGE_REPO="docker.io/savoirfairelinux/virtual-engineer"
+DEFAULT_VE_AGENT_IMAGE_REPO="docker.io/savoirfairelinux/virtual-engineer-workspace"
+
+# Prints a release version without its leading "v"; rejects anything but X.Y.Z.
+normalize_release_version() {
+  local value="${1#v}"
+  if [[ ! "$value" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    printf 'Release version must look like 1.2.3 or v1.2.3, got: %s\n' "$1" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
+# Makes a release image available under its local name. Release tags are
+# immutable, so an image already present is reused without contacting the
+# registry (offline restarts keep working).
+use_published_image() {
+  local remote="$1" local_name="$2"
+  if ! docker image inspect "$remote" >/dev/null 2>&1; then
+    printf '[INFO]  Pulling %s...\n' "$remote"
+    docker pull "$remote" >/dev/null || return 1
+  fi
+  docker tag "$remote" "$local_name"
+}
 # ─── Agent engines ───────────────────────────────────────────────────────────
 # Copilot ships in the base agent image; every other engine is an opt-in
 # image built from its own Dockerfile.agent target. Keep in sync with
