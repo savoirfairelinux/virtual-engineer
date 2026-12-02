@@ -279,6 +279,37 @@ describe("Orchestrator — Phase 6 concurrency gating", () => {
     }
   });
 
+  it("leaves a queued code task resumable when shutdown drains the tracker", async () => {
+    const project = await seedProjectAndAgent(store, { agentMax: 1 });
+    const tracker = createConcurrencyTracker({
+      agentStore: { getAgentById: (id) => store.getAgentById(id) },
+    });
+    const orch = buildOrchestrator(store, tracker);
+    const task = await store.createTask(
+      `task-${randomUUID()}` as never,
+      "drain-waiting" as TicketId,
+      "x",
+      "",
+      "redmine:int-1",
+      undefined,
+    );
+    await store.setTaskProjectId(task.taskId, project.id);
+    await store.transition(task.taskId, "CONTEXT_BUILDING");
+    const active = await tracker.acquire(project.id, project.agentId);
+    const waiting = orch.resumeStalledCodeGenTask(task.taskId);
+
+    try {
+      await vi.waitFor(() => expect(tracker.isWaiting(task.taskId)).toBe(true));
+      tracker.beginDrain();
+      await waiting;
+
+      expect((await store.getTask(task.taskId))?.state).toBe("CONTEXT_BUILDING");
+      expect(mockWorkspace.createWorkspace).not.toHaveBeenCalled();
+    } finally {
+      tracker.release(active!);
+    }
+  });
+
   it("cancels a queued code-gen cycle through task cancellation", async () => {
     const project = await seedProjectAndAgent(store, { agentMax: 1 });
     let queueSignal: AbortSignal | undefined;

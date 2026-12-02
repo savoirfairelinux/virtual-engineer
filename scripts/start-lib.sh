@@ -52,6 +52,20 @@ normalize_review_diff_tmpfs_size() {
   printf '%s\n' "$value"
 }
 
+# Keep in sync with shutdownDrainTimeoutMs in src/config.ts.
+DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS=900000
+
+# Seconds `docker stop` waits for the orchestrator: its agent drain window
+# (SHUTDOWN_DRAIN_TIMEOUT_MS) plus a grace period for the rest of shutdown.
+orchestrator_stop_timeout() {
+  local drain_ms="${1:-$DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS}"
+  if [[ ! "$drain_ms" =~ ^[0-9]+$ ]]; then
+    printf 'SHUTDOWN_DRAIN_TIMEOUT_MS must be a non-negative integer, got: %s\n' "$drain_ms" >&2
+    return 1
+  fi
+  printf '%s\n' $(( (10#$drain_ms + 999) / 1000 + 30 ))
+}
+
 normalize_openshell_compute_driver() {
   local value="${1:-}"
   case "$value" in

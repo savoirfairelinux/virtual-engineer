@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  ConcurrencyDrainError,
   createConcurrencyTracker,
   type ConcurrencyTrackerDeps,
 } from "../../src/orchestrator/concurrencyTracker.js";
@@ -274,6 +275,54 @@ describe("ConcurrencyTracker", () => {
     t.release(lease!);
     t.release(lease!);
     expect(t.snapshot()).toEqual({ global: 0, perProject: {}, perAgent: {} });
+  });
+
+  describe("shutdown drain", () => {
+    it("grants no new slots once draining and rejects queued acquisitions", async () => {
+      const t = createConcurrencyTracker(makeStubs({ perAgent: 1 }).deps);
+      const running = await t.acquire(pid("p1"), aid("a1"));
+      const queued = t.acquireWhenAvailable(pid("p1"), aid("a1"), undefined, makeTaskId("queued"));
+      await vi.waitFor(() => expect(t.isWaiting(makeTaskId("queued"))).toBe(true));
+
+      t.beginDrain();
+
+      await expect(queued).rejects.toBeInstanceOf(ConcurrencyDrainError);
+      expect(t.isWaiting(makeTaskId("queued"))).toBe(false);
+      await expect(t.acquireWhenAvailable(pid("p2"), aid("a2"))).rejects.toBeInstanceOf(ConcurrencyDrainError);
+      expect(await t.canStart(pid("p2"), aid("a2"))).toBe(false);
+      expect(await t.acquire(pid("p2"), aid("a2"))).toBeNull();
+      t.release(running!);
+      expect(t.snapshot().global).toBe(0);
+    });
+
+    it("grants no slot when draining begins while earlier waiters are checked", async () => {
+      let gate: Promise<void> | undefined;
+      let openGate!: () => void;
+      const t = createConcurrencyTracker({
+        cacheTtlMs: 0,
+        agentStore: {
+          async getAgentById(id) {
+            if (id === aid("a1") && gate !== undefined) await gate;
+            return { id, maxConcurrent: 1, integrationId: id === aid("a1") ? "int-a" : "int-b" } as AgentRecord;
+          },
+        },
+      });
+      const running = await t.acquire(pid("p1"), aid("a1"));
+      const queued = t.acquireWhenAvailable(pid("p1"), aid("a1"), undefined, makeTaskId("queued"));
+      const queuedRejected = expect(queued).rejects.toBeInstanceOf(ConcurrencyDrainError);
+      await vi.waitFor(() => expect(t.isWaiting(makeTaskId("queued"))).toBe(true));
+      gate = new Promise((resolve) => { openGate = resolve; });
+
+      const other = t.acquire(pid("p2"), aid("b1"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      t.beginDrain();
+      openGate();
+
+      expect(await other).toBeNull();
+      await queuedRejected;
+      expect(t.snapshot().global).toBe(1);
+      t.release(running!);
+    });
   });
 
   describe("cache TTL", () => {

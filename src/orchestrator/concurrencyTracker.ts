@@ -40,6 +40,18 @@ export interface ConcurrencySnapshot {
 
 declare const concurrencyLeaseBrand: unique symbol;
 
+/**
+ * Rejects queued and new {@link ConcurrencyTracker.acquireWhenAvailable} calls
+ * once a graceful shutdown has begun. Callers must leave their task in a state
+ * that startup recovery resumes instead of failing it.
+ */
+export class ConcurrencyDrainError extends Error {
+  constructor() {
+    super("Orchestrator is shutting down; no new agent runs start");
+    this.name = "ConcurrencyDrainError";
+  }
+}
+
 export interface ConcurrencyLease {
   readonly [concurrencyLeaseBrand]: true;
 }
@@ -80,6 +92,14 @@ export interface ConcurrencyTracker {
 
   /** Diagnostic snapshot of the live counters. */
   snapshot(): ConcurrencySnapshot;
+
+  /**
+   * Stop granting slots before a graceful shutdown. Running agents keep their
+   * slots; queued and new {@link acquireWhenAvailable} calls reject with
+   * {@link ConcurrencyDrainError} so their workflows end without running an
+   * agent. Irreversible.
+   */
+  beginDrain(): void;
 }
 
 export interface ConcurrencyTrackerDeps {
@@ -161,6 +181,7 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
   let activeGlobal = 0;
   let draining = false;
   let drainRequested = false;
+  let shutdownDraining = false;
 
   /** Fetch the current concurrency limits for an agent, using the TTL cache. */
   async function loadLimits(projectId: ProjectId, agentId: AgentId): Promise<ConcurrencyLimits> {
@@ -192,8 +213,11 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
   }
 
   async function acquireSlot(projectId: ProjectId, agentId: AgentId, current?: PendingAcquisition): Promise<ConcurrencyLease | null> {
+    if (shutdownDraining) return null;
     const limits = await loadLimits(projectId, agentId);
-    if (await hasEarlierWaiter(limits, current) || !check(limits, projectId, agentId)) return null;
+    const blocked = await hasEarlierWaiter(limits, current);
+    // Draining may have begun during either await above.
+    if (shutdownDraining || blocked || !check(limits, projectId, agentId)) return null;
     activeGlobal += 1;
     perProject.set(projectId, (perProject.get(projectId) ?? 0) + 1);
     perIntegration.set(limits.integrationKey, (perIntegration.get(limits.integrationKey) ?? 0) + 1);
@@ -275,6 +299,7 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
   return {
     /** Check whether a new task can start without mutating counters. */
     async canStart(projectId, agentId): Promise<boolean> {
+      if (shutdownDraining) return false;
       const limits = await loadLimits(projectId, agentId);
       return !(await hasEarlierWaiter(limits)) && check(limits, projectId, agentId);
     },
@@ -288,6 +313,10 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
       return new Promise<ConcurrencyLease>((resolve, reject) => {
         if (signal?.aborted === true) {
           reject(toRejectionError(signal.reason));
+          return;
+        }
+        if (shutdownDraining) {
+          reject(new ConcurrencyDrainError());
           return;
         }
         const pending: PendingAcquisition = {
@@ -347,6 +376,17 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
       const ag: Record<string, number> = {};
       for (const [k, v] of perIntegration) if (v > 0) ag[k] = v;
       return { global: activeGlobal, perProject: proj, perAgent: ag };
+    },
+
+    beginDrain(): void {
+      if (shutdownDraining) return;
+      shutdownDraining = true;
+      const queued = pendingAcquisitions.filter((pending) => !pending.settled);
+      log.info({ activeGlobal, queued: queued.length }, "concurrency drain started; no new agent runs will start");
+      for (const pending of queued) {
+        settlePending(pending);
+        pending.reject(new ConcurrencyDrainError());
+      }
     },
   };
 }

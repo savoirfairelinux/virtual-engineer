@@ -12,6 +12,7 @@ Environment variables carry system and infrastructure settings only. All provide
 | `ADMIN_AUTH_SECRET` | required | Encrypts provider credentials at rest. Minimum 32 characters; generate with openssl rand -hex 32. |
 | `ADMIN_TRUST_PROXY` | false | Derive the client IP from X-Forwarded-For. Only behind a proxy that overwrites inbound forwarding headers. |
 | `AGENT_CONTAINER_IMAGE` | virtual-engineer-workspace:latest | Image the sandbox is created from. Must contain a sandbox user whose home is /sandbox. |
+| `SHUTDOWN_DRAIN_TIMEOUT_MS` | 900 000 | On shutdown, how long running agent cycles may finish before exit. No new cycle starts meanwhile; 0 exits immediately. |
 | `WORKSPACE_BASE_DIR` | /tmp/virtual-engineer/workspaces | Host scratch directory for the per-task workspace. No named volumes or bind mounts. |
 | `OPENSHELL_COMPUTE_DRIVER` | docker | Sandbox compute driver. kubernetes is experimental. |
 | `MAX_COMMITS_PER_CYCLE` | 10 | Upper bound on commits the agent may create in one cycle. |

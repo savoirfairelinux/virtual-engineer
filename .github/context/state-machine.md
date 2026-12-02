@@ -46,7 +46,7 @@ MERGED              → CLOSING | DONE | FAILED
 CLOSING             → DONE | FAILED
 
 REVIEW_PENDING      → REVIEW_RUNNING | REVIEW_FAILED
-REVIEW_RUNNING      → REVIEW_COMMENTING | REVIEW_FAILED
+REVIEW_RUNNING      → REVIEW_PENDING | REVIEW_COMMENTING | REVIEW_FAILED
 REVIEW_COMMENTING   → REVIEW_WATCHING | REVIEW_DONE | REVIEW_FAILED
 REVIEW_WATCHING     → REVIEW_RUNNING | REVIEW_DONE | REVIEW_FAILED
 
@@ -98,6 +98,7 @@ Implemented in [src/review/reviewOrchestrator.ts](../../src/review/reviewOrchest
 | Transition | Effect |
 |---|---|
 | `REVIEW_PENDING → REVIEW_RUNNING` | Load change details, build review prompt, run review agent |
+| `REVIEW_RUNNING → REVIEW_PENDING` | Requeue a review whose agent slot was still queued when graceful shutdown began; startup recovery runs it again |
 | `REVIEW_RUNNING → REVIEW_COMMENTING` | Parse result and prepare outbound comments / vote |
 | `REVIEW_COMMENTING → REVIEW_WATCHING` | Persist the review pass and wait for the next patchset/outcome |
 | `REVIEW_COMMENTING → REVIEW_DONE` | Finish immediately when the change is already terminal |

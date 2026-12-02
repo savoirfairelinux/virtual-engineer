@@ -252,6 +252,19 @@ describe("start.sh helpers", () => {
   );
 
   it.each([
+    { value: "", expected: "930" },
+    { value: "0", expected: "30" },
+    { value: "1500", expected: "32" },
+    { value: "0900000", expected: "930" },
+  ])("derives the orchestrator stop timeout from the drain window '$value'", ({ value, expected }) => {
+    expect(runHelper('orchestrator_stop_timeout "$1"', [value])).toBe(expected);
+  });
+
+  it.each(["-1", "15m", "1e3"])("rejects an invalid drain window: %s", (value) => {
+    expect(() => runHelper('orchestrator_stop_timeout "$1" 2>/dev/null', [value])).toThrow();
+  });
+
+  it.each([
     { clusterReady: "true", noNewPrivileges: "true", expected: "yes" },
     { clusterReady: "false", noNewPrivileges: "false", expected: "yes" },
     { clusterReady: "false", noNewPrivileges: "true", expected: "no" },
@@ -872,6 +885,16 @@ describe("OpenShell deployment contract", () => {
     expect(dockerfile).toContain("COPY package.json ./");
     expect(dockerfile).toMatch(/ENV VE_GIT_SHA=\$\{VE_GIT_SHA\}/);
     expect(dockerfile).toContain('org.opencontainers.image.revision="${VE_GIT_SHA}"');
+  });
+
+  it("lets running agent cycles drain before replacing the orchestrator", () => {
+    const script = readFileSync("scripts/start.sh", "utf8");
+
+    expect(script).toContain('--stop-timeout "$ORCH_STOP_TIMEOUT"');
+    expect(script).toContain('ORCH_STOP_TIMEOUT=$(orchestrator_stop_timeout "$SHUTDOWN_DRAIN_TIMEOUT_MS")');
+    expect(script).toContain('-e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"');
+    expect(script.indexOf('docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator'))
+      .toBeLessThan(script.indexOf("docker rm -f ve-orchestrator\nfi"));
   });
 
   it("fails closed with named-profile Keycloak OIDC", () => {

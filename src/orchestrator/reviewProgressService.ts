@@ -9,7 +9,7 @@ import type {
 } from "../interfaces.js";
 import { getLogger } from "../logger.js";
 import type { VcsConnector } from "../vcs/vcsConnector.js";
-import { isCiFeedbackComment } from "./feedbackProcessor.js";
+import { isCiFeedbackComment, retryFeedbackMetadata } from "./feedbackProcessor.js";
 
 const log = getLogger("review-progress");
 
@@ -38,7 +38,7 @@ function matchesChangeRow(change: ChangePerRepository, eventChangeId: string): b
 
 export interface ReviewProgressDependencies {
   getChangesForTask(taskId: TaskId): Promise<ChangePerRepository[]>;
-  transition(taskId: TaskId, state: TaskState): Promise<Task>;
+  transition(taskId: TaskId, state: TaskState, metadata?: Record<string, unknown>): Promise<Task>;
   updateChangeStatus(taskId: TaskId, changeRowId: string, status: string): Promise<void>;
   getTask(taskId: TaskId): Promise<Task | null>;
   resolveReviewConnector(task: Pick<Task, "taskId" | "projectId" | "externalChangeId">): Promise<ReviewConnector>;
@@ -204,7 +204,7 @@ export class ReviewProgressService {
       { taskId: task.taskId, feedbackCount: feedbackItems.length },
       "actionable feedback found, starting retry cycle"
     );
-    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE");
+    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE", retryFeedbackMetadata(feedbackItems));
     await this.dependencies.runAgentCycle(retryTask, feedbackItems);
 
     const updatedTask = await this.dependencies.getTask(task.taskId);
@@ -353,7 +353,7 @@ export class ReviewProgressService {
       { taskId: task.taskId, feedbackCount: allFeedback.length },
       "multi-repo feedback found, starting retry cycle"
     );
-    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE");
+    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE", retryFeedbackMetadata(allFeedback));
     await this.dependencies.runAgentCycle(retryTask, allFeedback);
 
     const updatedTask = await this.dependencies.getTask(task.taskId);

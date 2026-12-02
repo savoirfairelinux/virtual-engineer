@@ -3,11 +3,50 @@ import type {
   ReviewComment,
   ExternalChangeId,
   StateStore,
+  StateTransition,
   TaskId,
 } from "../interfaces.js";
 import { getLogger } from "../logger.js";
 
 const log = getLogger("feedback-processor");
+
+const RETRY_FEEDBACK_METADATA_KEY = "feedback";
+const FEEDBACK_SOURCES: ReadonlySet<string> = new Set<FeedbackItem["source"]>([
+  "review_comment",
+  "test_failure",
+  "lint_failure",
+  "ci_failure",
+]);
+
+/**
+ * Metadata for the transition into RETRY_CYCLE that persists the review
+ * feedback the cycle must address. Comments are marked processed before the
+ * cycle runs, so a cycle that never starts (shutdown drain, crash) can only
+ * recover them from here.
+ */
+export function retryFeedbackMetadata(feedback: readonly FeedbackItem[]): Record<string, unknown> {
+  return { [RETRY_FEEDBACK_METADATA_KEY]: feedback };
+}
+
+function isFeedbackItem(value: unknown): value is FeedbackItem {
+  if (typeof value !== "object" || value === null) return false;
+  const item = value as Record<string, unknown>;
+  return typeof item["source"] === "string"
+    && FEEDBACK_SOURCES.has(item["source"])
+    && typeof item["content"] === "string";
+}
+
+/** Review feedback persisted when the task entered its current RETRY_CYCLE. */
+export function pendingRetryFeedback(transitions: readonly StateTransition[]): FeedbackItem[] {
+  for (let index = transitions.length - 1; index >= 0; index -= 1) {
+    const transition = transitions[index];
+    // Same-state rows are pause/resume actions, not a new entry.
+    if (transition?.toState !== "RETRY_CYCLE" || transition.fromState === "RETRY_CYCLE") continue;
+    const feedback = transition.metadata[RETRY_FEEDBACK_METADATA_KEY];
+    return Array.isArray(feedback) ? feedback.filter(isFeedbackItem) : [];
+  }
+  return [];
+}
 
 /** True when a comment's id marks it as CI-failure-originated (`ci-run-*` from GitHub checks, `ci-failure-*` from Gerrit build messages). */
 export function isCiFeedbackComment(comment: ReviewComment): boolean {

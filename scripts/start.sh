@@ -24,6 +24,8 @@
 #   K3S_VERSION (default: v1.32.3+k3s1) fresh-install pin and minimum supported version
 #   AGENT_SANDBOX_VERSION (default: v0.5.1) pinned controller manifest version
 #   AGENT_SANDBOX_MANIFEST_SHA256 verified manifest digest for that version
+#   SHUTDOWN_DRAIN_TIMEOUT_MS (default: 900000) how long a restart waits for
+#     running agent cycles before stopping the orchestrator
 
 set -euo pipefail
 
@@ -65,7 +67,7 @@ while [[ $# -gt 0 ]]; do
     --no-k3s-install)
       K3S_INSTALL=false; shift ;;
     --help|-h)
-      sed -n '2,18p' "$0"; exit 0 ;;
+      sed -n '2,/^$/p' "$0"; exit 0 ;;
     *)
       error "Unknown argument: $1. Run ./scripts/start.sh --help" ;;
   esac
@@ -73,6 +75,11 @@ done
 DATA_DIR="${DATA_DIR:-$ROOT_DIR/data}"
 K3S_KUBECONFIG="${K3S_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 OPENSHELL_GW_LOCAL_PORT="${OPENSHELL_GW_LOCAL_PORT:-30808}"
+# The container gets this exact value (-e below) so its drain matches the
+# docker stop timeout even when the setting comes from the shell, not .env.
+SHUTDOWN_DRAIN_TIMEOUT_MS="${SHUTDOWN_DRAIN_TIMEOUT_MS:-$DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS}"
+ORCH_STOP_TIMEOUT=$(orchestrator_stop_timeout "$SHUTDOWN_DRAIN_TIMEOUT_MS") \
+  || error "Invalid shutdown drain timeout."
 REVIEW_DIFF_TMPFS_SIZE=$(normalize_review_diff_tmpfs_size "${REVIEW_DIFF_TMPFS_SIZE:-}") \
   || error "Invalid review diff tmpfs size."
 
@@ -840,10 +847,12 @@ DOCKER_RUN_ARGS=(
   -d
   --name ve-orchestrator
   --restart unless-stopped
+  --stop-timeout "$ORCH_STOP_TIMEOUT"
   --network host
   "${OIDC_DOCKER_HOST_ARGS[@]}"
   --env-file "$ROOT_DIR/.env"
   -e DATABASE_PATH=/app/data/virtual-engineer.db
+  -e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"
   -e GH_CONFIG_DIR=/ve-gh
   --security-opt label:disable
   -v /etc/localtime:/etc/localtime:ro
@@ -871,6 +880,11 @@ if should_reuse_container \
 fi
 
 if [[ -n "$RUNNING_ID" ]]; then
+  if [[ "$IS_RUNNING" == "true" ]]; then
+    info "Stopping ve-orchestrator; it lets running agent cycles finish first (up to ${ORCH_STOP_TIMEOUT}s)..."
+    docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator >/dev/null \
+      || warn "ve-orchestrator did not stop cleanly; removing it."
+  fi
   info "Removing existing ve-orchestrator container..."
   docker rm -f ve-orchestrator
 fi
