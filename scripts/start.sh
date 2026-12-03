@@ -522,6 +522,14 @@ else
   echo "$ORCH_HASH" > "$ORCH_MARKER"
 fi
 
+drain_orchestrator() {
+  if [[ "$(docker inspect --format='{{.State.Running}}' ve-orchestrator 2>/dev/null)" == "true" ]]; then
+    info "Stopping ve-orchestrator; it lets running agent cycles finish first (up to ${ORCH_STOP_TIMEOUT}s)..."
+    docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator >/dev/null \
+      || error "Could not stop ve-orchestrator cleanly; leaving the gateway and container unchanged."
+  fi
+}
+
 if [[ "$OPENSHELL_COMPUTE_DRIVER" == "kubernetes" ]]; then
 # ─── Locate helm (user-local install or system) ──────────────────────────────
 HELM_BIN=""
@@ -597,6 +605,7 @@ if KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" status openshell -n virtual-engineer
         -l 'app.kubernetes.io/name=openshell' -n virtual-engineer --timeout=5s >/dev/null 2>&1; then
   info "OpenShell gateway already deployed with current values — skipping Helm upgrade."
 else
+  drain_orchestrator
   info "Deploying OpenShell gateway via Helm into k3s (namespace: virtual-engineer)..."
   KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" upgrade --install openshell \
     "oci://ghcr.io/nvidia/openshell/helm-chart@${OPENSHELL_CHART_DIGEST}" \
@@ -623,6 +632,7 @@ else
 fi
 
 # Refresh the loopback-only gateway tunnel used by the Docker orchestrator.
+drain_orchestrator
 stop_managed_openshell_port_forward \
   "$OPENSHELL_PORT_FORWARD_PID" "$OPENSHELL_GW_LOCAL_PORT" "$ROOT_DIR" \
   || error "Could not stop the previous OpenShell gateway tunnel."
@@ -833,8 +843,7 @@ OPENSHELL_GATEWAY_ARGS=(
 )
 
 # ─── Idempotent container restart ─────────────────────────────────────────────
-# The tunnel is reconciled first so rerunning this script repairs a dead
-# gateway connection even when the current orchestrator image is still running.
+# Gateway reconciliation may already have stopped the old orchestrator.
 SSH_AGENT_ARGS=()
 if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
   info "SSH agent detected at $SSH_AUTH_SOCK — forwarding into container."
@@ -874,17 +883,13 @@ STORED_RUN_CONFIG_HASH=$(cat "$RUN_CONFIG_MARKER" 2>/dev/null || true)
 
 if should_reuse_container \
   "$IS_RUNNING" "$RUNNING_ID" "$LATEST_ID" "$STORED_RUN_CONFIG_HASH" "$RUN_CONFIG_HASH"; then
-  info "ve-orchestrator is already running the latest image; gateway tunnel refreshed."
+  info "ve-orchestrator is already running the latest image and configuration."
   info "Logs : docker logs -f ve-orchestrator"
   exit 0
 fi
 
 if [[ -n "$RUNNING_ID" ]]; then
-  if [[ "$IS_RUNNING" == "true" ]]; then
-    info "Stopping ve-orchestrator; it lets running agent cycles finish first (up to ${ORCH_STOP_TIMEOUT}s)..."
-    docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator >/dev/null \
-      || warn "ve-orchestrator did not stop cleanly; removing it."
-  fi
+  drain_orchestrator
   info "Removing existing ve-orchestrator container..."
   docker rm -f ve-orchestrator
 fi

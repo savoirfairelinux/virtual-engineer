@@ -106,6 +106,33 @@ function makeDependencies(
 }
 
 describe("ReviewProgressService", () => {
+  it.each(["task", "repository"] as const)("resolves saved %s comments on the original change after resuming", async (scope) => {
+    const task = makeTask({ state: "RETRY_CYCLE", externalChangeId: makeExternalChangeId("Inew") });
+    const comment = makeComment({ filePath: "src/app.ts", line: 42 });
+    const savedComment = { ...comment, updatedAt: comment.updatedAt.toISOString() };
+    const feedback: FeedbackItem[] = [{ source: "review_comment", content: comment.message }];
+    const connector: ReviewConnector = {
+      getChange: vi.fn(),
+      getChangeStatus: vi.fn(),
+      getUnresolvedComments: vi.fn(),
+      addChangeComment: vi.fn(),
+      resolveComments: vi.fn().mockResolvedValue(undefined),
+    };
+    const dependencies = makeDependencies(task, connector, {
+      getTask: vi.fn().mockResolvedValue({ ...task, state: "IN_REVIEW" }),
+    });
+
+    await new ReviewProgressService(dependencies).resumeRetry(task, {
+      feedback,
+      commentResolution: scope === "task"
+        ? { scope, changeId: "Ioriginal", comments: [savedComment] }
+        : { scope, changes: [{ change: { changeId: "Ioriginal", repoKey: "team/repo", integrationId: "" }, comments: [savedComment] }] },
+    });
+
+    expect(dependencies.runAgentCycle).toHaveBeenCalledExactlyOnceWith(task, feedback);
+    expect(connector.resolveComments).toHaveBeenCalledExactlyOnceWith("Ioriginal", [comment]);
+  });
+
   it("uses provider-neutral warnings for missing changes and status failures", async () => {
     const task = makeTask({ externalChangeId: null });
     const dependencies = makeDependencies(task, {} as ReviewConnector);

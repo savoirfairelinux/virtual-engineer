@@ -904,6 +904,7 @@ describe("Orchestrator", () => {
     expect(stateStore.transition).toHaveBeenNthCalledWith(1, task.taskId, "FEEDBACK_PROCESSING");
     expect(stateStore.transition).toHaveBeenNthCalledWith(2, task.taskId, "RETRY_CYCLE", {
       feedback: [expect.objectContaining({ source: "review_comment", content: comment.message })],
+      commentResolution: { scope: "task", changeId: task.externalChangeId, comments: [comment] },
     });
   });
 

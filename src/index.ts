@@ -583,16 +583,10 @@ async function main(): Promise<void> {
     // Queued runs end without starting an agent; running ones finish their
     // whole workflow, including review publication after the sandbox exits.
     concurrencyTracker.beginDrain();
-    const running = taskLifecycleCoordinator.activeTaskCount();
-    if (running > 0 && config.shutdownDrainTimeoutMs > 0) {
+    const drainDeadline = Date.now() + config.shutdownDrainTimeoutMs;
+    if (config.shutdownDrainTimeoutMs > 0) {
       drainAbort = new AbortController();
-      log.info({ running, timeoutMs: config.shutdownDrainTimeoutMs }, "waiting for running task workflows before exiting");
-      const idle = await taskLifecycleCoordinator.waitForIdle(config.shutdownDrainTimeoutMs, drainAbort.signal);
-      if (idle) {
-        log.info("running task workflows finished");
-      } else {
-        log.warn({ running: taskLifecycleCoordinator.activeTaskCount() }, "task workflows still running at shutdown; they will be retried after restart");
-      }
+      log.info({ running: taskLifecycleCoordinator.activeTaskCount(), timeoutMs: config.shutdownDrainTimeoutMs }, "draining task workflows before exiting");
     }
     // Still null while startup recovery is pending; it stops itself on completion.
     runtimeRecovery?.stop();
@@ -603,6 +597,20 @@ async function main(): Promise<void> {
       log.error({ err }, "integration stream reconcile failed during shutdown");
     });
     await integrationStreamEvents.stopAll();
+
+    // Close intake before checking for idle: handlers already in flight can
+    // register task operations even after agent slot acquisition was disabled.
+    if (drainAbort) {
+      const idle = await taskLifecycleCoordinator.waitForIdle(drainDeadline - Date.now(), drainAbort.signal);
+      if (idle) {
+        log.info("running task workflows finished");
+      } else {
+        log.warn(
+          { running: taskLifecycleCoordinator.activeTaskCount() },
+          "task workflows still running at shutdown; startup marks tasks left in AGENT_RUNNING or REVIEW_RUNNING failed, and automatic retry is not guaranteed"
+        );
+      }
+    }
 
     try {
       setLogContextResolver(null);

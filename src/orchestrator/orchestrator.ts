@@ -27,7 +27,7 @@ import {
   type Task,
 } from "../domain/tasks.js";
 import { getLogger } from "../logger.js";
-import { FeedbackProcessor, pendingRetryFeedback } from "./feedbackProcessor.js";
+import { FeedbackProcessor, pendingRetryMetadata } from "./feedbackProcessor.js";
 import { TaskLifecycleCoordinator } from "./taskLifecycleCoordinator.js";
 import { ConcurrencyDrainError } from "./concurrencyTracker.js";
 import {
@@ -616,8 +616,10 @@ export class Orchestrator {
           await this.runFromContextBuilding(task);
           break;
         case "AGENT_RUNNING":
-        case "RETRY_CYCLE":
           await this.runAgentCycle(task);
+          break;
+        case "RETRY_CYCLE":
+          await this.reviewProgressService.resumeRetry(task, pendingRetryMetadata(await this.stateStore.getStateTransitions(task.taskId)));
           break;
         case "IN_REVIEW":
           await this.checkReviewProgress(task);
@@ -1302,8 +1304,6 @@ export class Orchestrator {
 
   /**
    * Collect prior agent-cycle failure logs as feedback items for the next cycle.
-   * A RETRY_CYCLE resumed without in-memory review feedback (after a shutdown
-   * drain or restart) reloads the feedback persisted when it was entered.
    */
   private async buildPriorFeedback(task: Task, reviewFeedback: FeedbackItem[] = []): Promise<FeedbackItem[]> {
     const cycles = await this.stateStore.getAgentCycles(task.taskId);
@@ -1315,10 +1315,7 @@ export class Orchestrator {
         content: lastCycle.result.agentLogs.slice(0, 3000),
       });
     }
-    const pendingReviewFeedback = reviewFeedback.length === 0 && task.state === "RETRY_CYCLE"
-      ? pendingRetryFeedback(await this.stateStore.getStateTransitions(task.taskId))
-      : reviewFeedback;
-    return [...feedback, ...pendingReviewFeedback];
+    return [...feedback, ...reviewFeedback];
   }
 
   /**

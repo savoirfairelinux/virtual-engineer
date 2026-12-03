@@ -36,16 +36,20 @@ function isFeedbackItem(value: unknown): value is FeedbackItem {
     && typeof item["content"] === "string";
 }
 
-/** Review feedback persisted when the task entered its current RETRY_CYCLE. */
-export function pendingRetryFeedback(transitions: readonly StateTransition[]): FeedbackItem[] {
+/** Metadata persisted when the task entered its current RETRY_CYCLE. */
+export function pendingRetryMetadata(transitions: readonly StateTransition[]): Record<string, unknown> {
   for (let index = transitions.length - 1; index >= 0; index -= 1) {
     const transition = transitions[index];
     // Same-state rows are pause/resume actions, not a new entry.
     if (transition?.toState !== "RETRY_CYCLE" || transition.fromState === "RETRY_CYCLE") continue;
-    const feedback = transition.metadata[RETRY_FEEDBACK_METADATA_KEY];
-    return Array.isArray(feedback) ? feedback.filter(isFeedbackItem) : [];
+    return transition.metadata;
   }
-  return [];
+  return {};
+}
+
+export function pendingRetryFeedback(metadata: Record<string, unknown>): FeedbackItem[] {
+  const feedback = metadata[RETRY_FEEDBACK_METADATA_KEY];
+  return Array.isArray(feedback) ? feedback.filter(isFeedbackItem) : [];
 }
 
 /** True when a comment's id marks it as CI-failure-originated (`ci-run-*` from GitHub checks, `ci-failure-*` from Gerrit build messages). */

@@ -1376,13 +1376,14 @@ describe("Orchestrator — Phase 4 project mode", () => {
     expect(retryContext.instructionsPromptId).toBe("instructions-feedback");
   });
 
-  it("gives a review-feedback cycle drained at shutdown its feedback after the restart", async () => {
+  it.each(["success", "failed"] as const)("restores feedback after shutdown and only resolves its original threads on success (%s)", async (result) => {
     let state: TaskState = "IN_REVIEW";
     const transitions: StateTransition[] = [];
     const stateStore = makeStateStore({
       getTask: vi.fn(async () => makeTask({ state, cycleCount: 1 })),
       transition: vi.fn(async (taskId, to, metadata = {}) => {
-        transitions.push({ id: transitions.length + 1, taskId, fromState: state, toState: to, metadata, createdAt: new Date() });
+        const persistedMetadata: StateTransition["metadata"] = JSON.parse(JSON.stringify(metadata));
+        transitions.push({ id: transitions.length + 1, taskId, fromState: state, toState: to, metadata: persistedMetadata, createdAt: new Date() });
         state = to;
         return makeTask({ taskId, state: to, cycleCount: 1 });
       }),
@@ -1405,6 +1406,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       ]),
     });
     const ws = makeWorkspaceRunner();
+    if (result === "failed") vi.mocked(ws.runAgent).mockRejectedValue(new Error("Agent failed"));
     const agentRecord = makeAgentRecord({ integrationId: "copilot-project" });
     const projectAgent = {
       name: "project-agent",
@@ -1417,7 +1419,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       pushDirect: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
       getChangeStatus: vi.fn().mockResolvedValue("OPEN"),
       getUnresolvedComments: vi.fn().mockResolvedValue([
-        { id: "c-1", author: "reviewer", message: "Rename foo to bar", unresolved: true, patchset: 1, updatedAt: new Date() },
+        { id: "c-1", author: "reviewer", message: "Rename foo to bar", filePath: "src/a.ts", line: 12, unresolved: true, patchset: 1, updatedAt: new Date() },
       ]),
       resolveComments: vi.fn(),
       buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main", topic: "VE-task-id" }),
@@ -1452,6 +1454,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     expect(state).toBe("RETRY_CYCLE");
     expect(ws.runAgent).not.toHaveBeenCalled();
+    expect(connector.resolveComments).not.toHaveBeenCalled();
 
     const afterRestart = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith());
     await afterRestart.resumeStalledCodeGenTask(makeTaskId("t-1"));
@@ -1460,6 +1463,14 @@ describe("Orchestrator — Phase 4 project mode", () => {
     expect(context.priorFeedback).toEqual([
       expect.objectContaining({ source: "review_comment", content: "[root] Rename foo to bar" }),
     ]);
+    if (result === "success") {
+      expect(state).toBe("IN_REVIEW");
+      expect(connector.resolveComments).toHaveBeenCalledExactlyOnceWith("17", [
+        expect.objectContaining({ id: "c-1", filePath: "src/a.ts", line: 12, updatedAt: expect.any(Date) }),
+      ]);
+    } else {
+      expect(connector.resolveComments).not.toHaveBeenCalled();
+    }
   });
 
   it("project-mode runAgentCycle records NO_CHANGE for a clean repo (best-effort)", async () => {
@@ -1947,9 +1958,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     await (orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task);
 
-    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", {
+    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", expect.objectContaining({
       feedback: [expect.objectContaining({ source: "ci_failure", content: expect.stringContaining("Build Failed") })],
-    });
+    }));
     expect(runAgentCycle).toHaveBeenCalled();
   });
 
@@ -2070,9 +2081,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await expect((orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task)).resolves.toBeUndefined();
 
     expect(reviewConnector.getChangeStatus).toHaveBeenCalledWith("17");
-    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", {
+    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", expect.objectContaining({
       feedback: [expect.objectContaining({ content: expect.stringContaining("Please fix this") })],
-    });
+    }));
   });
 
   it("project-mode multi-commit push stores each commit at its correct index with its own Change-Id", async () => {

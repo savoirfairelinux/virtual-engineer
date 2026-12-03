@@ -893,8 +893,10 @@ describe("OpenShell deployment contract", () => {
     expect(script).toContain('--stop-timeout "$ORCH_STOP_TIMEOUT"');
     expect(script).toContain('ORCH_STOP_TIMEOUT=$(orchestrator_stop_timeout "$SHUTDOWN_DRAIN_TIMEOUT_MS")');
     expect(script).toContain('-e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"');
-    expect(script.indexOf('docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator'))
-      .toBeLessThan(script.indexOf("docker rm -f ve-orchestrator\nfi"));
+    expect(script).toContain('docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator');
+    expect(script).toMatch(/drain_orchestrator\n  info "Deploying OpenShell gateway via Helm/);
+    expect(script).toMatch(/drain_orchestrator\nstop_managed_openshell_port_forward/);
+    expect(script).toMatch(/drain_orchestrator\n  info "Removing existing ve-orchestrator container/);
   });
 
   it("fails closed with named-profile Keycloak OIDC", () => {
