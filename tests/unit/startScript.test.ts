@@ -887,7 +887,7 @@ describe("OpenShell deployment contract", () => {
     expect(dockerfile).toContain('org.opencontainers.image.revision="${VE_GIT_SHA}"');
   });
 
-  it("lets running agent cycles drain before replacing the orchestrator", () => {
+  it("lets running agent cycles drain before changing the gateway or replacing the orchestrator", () => {
     const script = readFileSync("scripts/start.sh", "utf8");
 
     expect(script).toContain('--stop-timeout "$ORCH_STOP_TIMEOUT"');
@@ -896,6 +896,7 @@ describe("OpenShell deployment contract", () => {
     expect(script).toContain('docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator');
     expect(script).toMatch(/drain_orchestrator\n  info "Deploying OpenShell gateway via Helm/);
     expect(script).toMatch(/drain_orchestrator\nstop_managed_openshell_port_forward/);
+    expect(script).toMatch(/else\n  drain_orchestrator\n  stop_managed_openshell_port_forward/);
     expect(script).toMatch(/drain_orchestrator\n  info "Removing existing ve-orchestrator container/);
   });
 

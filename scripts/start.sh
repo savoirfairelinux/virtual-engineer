@@ -709,6 +709,7 @@ if ! docker run --rm --network host \
   error "OpenShell gateway tunnel or mTLS authentication failed. See ${DATA_DIR}/openshell-port-forward.log"
 fi
 else
+  drain_orchestrator
   stop_managed_openshell_port_forward \
     "$OPENSHELL_PORT_FORWARD_PID" "$OPENSHELL_GW_LOCAL_PORT" "$ROOT_DIR" \
     || error "Could not stop the previous OpenShell gateway tunnel."
