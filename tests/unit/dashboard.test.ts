@@ -24,21 +24,26 @@ describe("renderAdminDashboardHtml", () => {
     vi.resetModules();
   });
 
-  it("uses the Vite-built Virtual Engineer logo as the favicon", async () => {
+  it("uses the Vite-built brand favicons", async () => {
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
       "index.html": { file: "assets/index-test.js", css: ["assets/index-test.css"] },
-      "icons/virtual_engineer.png": { file: "assets/virtual_engineer-test.png" },
+      "brand/favicon.ico": { file: "assets/favicon-test.ico" },
+      "brand/favicon.svg": { file: "assets/favicon-test.svg" },
+      "brand/apple-touch-icon.png": { file: "assets/apple-touch-icon-test.png" },
     }));
     const { renderAdminDashboardHtml: renderBuiltDashboard } = await import("../../src/admin/dashboard.js");
 
     const html = renderBuiltDashboard();
-    expect(html.split("</head>")[0]).toContain('<link rel="icon" type="image/png" href="/admin-ui/assets/virtual_engineer-test.png" />');
+    const head = html.split("</head>")[0];
+    expect(head).toContain('<link rel="icon" href="/admin-ui/assets/favicon-test.ico" sizes="16x16 32x32 48x48 64x64" />');
+    expect(head).toContain('<link rel="icon" type="image/svg+xml" href="/admin-ui/assets/favicon-test.svg" />');
+    expect(head).toContain('<link rel="apple-touch-icon" href="/admin-ui/assets/apple-touch-icon-test.png" />');
     expect(html).toContain('src="/admin-ui/assets/index-test.js"');
     expect(html).toContain('href="/admin-ui/assets/index-test.css"');
   });
 
-  it("omits the favicon when the logo is absent from the build manifest", async () => {
+  it("omits favicons when they are absent from the build manifest", async () => {
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
       "index.html": { file: "assets/index-test.js" },

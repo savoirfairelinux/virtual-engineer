@@ -51,14 +51,25 @@ export function renderAdminDashboardHtml(options?: {
   const entry = manifest?.["index.html"];
   const jsFile  = entry ? `/admin-ui/${entry.file}` : null;
   const cssFiles: string[] = entry?.css?.map((f) => `/admin-ui/${f}`) ?? [];
-  const faviconFile = manifest?.["icons/virtual_engineer.png"]?.file;
+  const assetHref = (key: string): string | null => {
+    const file = manifest?.[key]?.file;
+    return file ? `/admin-ui/${file}` : null;
+  };
+  const faviconIco = assetHref("brand/favicon.ico");
+  const faviconSvg = assetHref("brand/favicon.svg");
+  const appleTouchIcon = assetHref("brand/apple-touch-icon.png");
+  const iconLinks = [
+    faviconIco && `<link rel="icon" href="${faviconIco}" sizes="16x16 32x32 48x48 64x64" />`,
+    faviconSvg && `<link rel="icon" type="image/svg+xml" href="${faviconSvg}" />`,
+    appleTouchIcon && `<link rel="apple-touch-icon" href="${appleTouchIcon}" />`,
+  ].filter(Boolean);
 
   return `<!doctype html>
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    ${faviconFile ? `<link rel="icon" type="image/png" href="/admin-ui/${faviconFile}" />` : ""}
+    ${iconLinks.join("\n    ")}
     <title>Virtual Engineer — Admin</title>
     ${cssFiles.map((f) => `<link rel="stylesheet" href="${f}" />`).join("\n    ")}
   </head>
