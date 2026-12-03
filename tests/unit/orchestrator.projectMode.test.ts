@@ -1376,7 +1376,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     expect(retryContext.instructionsPromptId).toBe("instructions-feedback");
   });
 
-  it.each(["success", "failed"] as const)("restores feedback after shutdown and only resolves its original threads on success (%s)", async (result) => {
+  it.each(["success", "failed", "automatic retry"] as const)("restores feedback after shutdown and only resolves its original threads on success (%s)", async (result) => {
     let state: TaskState = "IN_REVIEW";
     const transitions: StateTransition[] = [];
     const stateStore = makeStateStore({
@@ -1448,22 +1448,31 @@ describe("Orchestrator — Phase 4 project mode", () => {
     });
 
     const drainingTracker = createConcurrencyTracker({ agentStore: { getAgentById: async () => agentRecord } });
-    drainingTracker.beginDrain();
+    if (result === "automatic retry") {
+      vi.mocked(ws.runAgent).mockImplementationOnce(async () => {
+        drainingTracker.beginDrain();
+        return { status: "failed", modifiedFiles: [], summary: "Agent failed", agentLogs: "", metadata: {} };
+      });
+    } else {
+      drainingTracker.beginDrain();
+    }
     const beforeShutdown = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith(drainingTracker));
     await beforeShutdown.handleReviewEvent(makeExternalChangeId("17"), makeTaskId("t-1"));
 
     expect(state).toBe("RETRY_CYCLE");
-    expect(ws.runAgent).not.toHaveBeenCalled();
+    expect(ws.runAgent).toHaveBeenCalledTimes(result === "automatic retry" ? 1 : 0);
     expect(connector.resolveComments).not.toHaveBeenCalled();
 
     const afterRestart = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith());
     await afterRestart.resumeStalledCodeGenTask(makeTaskId("t-1"));
 
-    const context = vi.mocked(ws.runAgent).mock.calls[0]?.[1] as import("../../src/interfaces.js").TaskContext;
+    const context = vi.mocked(ws.runAgent).mock.calls.at(-1)?.[1];
+    expect(ws.runAgent).toHaveBeenCalledTimes(result === "automatic retry" ? 2 : 1);
+    if (!context) throw new Error("Missing resumed agent context");
     expect(context.priorFeedback).toEqual([
       expect.objectContaining({ source: "review_comment", content: "[root] Rename foo to bar" }),
     ]);
-    if (result === "success") {
+    if (result !== "failed") {
       expect(state).toBe("IN_REVIEW");
       expect(connector.resolveComments).toHaveBeenCalledExactlyOnceWith("17", [
         expect.objectContaining({ id: "c-1", filePath: "src/a.ts", line: 12, updatedAt: expect.any(Date) }),

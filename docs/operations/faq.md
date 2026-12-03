@@ -10,6 +10,8 @@ Yes. The orchestrator, SQLite database, OpenShell gateway, and sandboxes all run
 
 SQLite runs in WAL mode and the state machine is persisted. A graceful restart (`start.sh` or `docker stop`) gives running agent workflows up to `SHUTDOWN_DRAIN_TIMEOUT_MS` to finish. With Kubernetes compute, `start.sh` stops the orchestrator before refreshing the OpenShell gateway tunnel. Queued work can resume, but startup marks tasks left in `AGENT_RUNNING` or `REVIEW_RUNNING` as failed after a crash or an interrupted drain. Automatic retry is not guaranteed.
 
+The admin API and dashboard close before the orchestrator waits for running workflows. Monitor the drain through process logs (for containers, `docker logs -f ve-orchestrator`).
+
 ## Can the agent merge its own changes?
 
 No. It proposes changes and votes on review; merging follows your existing branch protection.

@@ -681,6 +681,7 @@ export class Orchestrator {
     if (task.state === "AGENT_RUNNING" && task.cycleCount > 0 && existingRunningCycle === undefined) {
       task = await this.stateStore.transition(task.taskId, "RETRY_CYCLE", undefined, "AGENT_RUNNING");
     }
+    const isRetryCycle = task.state === "RETRY_CYCLE";
     try {
       if (projectIdForCycle && this.projectMode?.concurrencyTracker) {
         const project = await this.projectMode.projectStore.getProjectById(projectIdForCycle);
@@ -913,7 +914,10 @@ export class Orchestrator {
           return;
         }
 
-        pendingRetry = await this.stateStore.transition(task.taskId, "RETRY_CYCLE");
+        const retryMetadata = isRetryCycle
+          ? pendingRetryMetadata(await this.stateStore.getStateTransitions(task.taskId))
+          : undefined;
+        pendingRetry = await this.stateStore.transition(task.taskId, "RETRY_CYCLE", retryMetadata);
       } else {
         const hasAgentCommits = agentResult.commits != null && agentResult.commits.length > 0;
 
@@ -984,7 +988,7 @@ export class Orchestrator {
       }
     }
     if (pendingRetry) {
-      await this.runAgentCycle(pendingRetry);
+      await this.runAgentCycle(pendingRetry, reviewFeedback);
     }
   }
 

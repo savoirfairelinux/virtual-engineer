@@ -154,6 +154,7 @@ Status polling uses the separate per-task `reviewPollCooldowns` map for `IN_REVI
 - aggregates repository-tagged feedback, applies the project `reactToCiFailures` policy before deduplication, enforces the current runtime cycle limit, and invokes the orchestrator-owned retry callback
 - preserves each comment's `reviewSystem` while aggregating mixed-provider feedback and prefixing content with its repository key
 - resolves processed comments only after the retry returns the task to `IN_REVIEW`; connector lookup, CI lookup, status polling, and comment-resolution failures remain non-fatal where they were before extraction
+- carries the saved feedback and original comment targets through automatic retries of failed agent cycles so shutdown between attempts does not lose them
 
 ## Runtime wiring
 
@@ -161,7 +162,7 @@ Status polling uses the separate per-task `reviewPollCooldowns` map for `IN_REVI
 
 After the admin server binds successfully, `runtimeStartup.ts` enforces startup order: recover active reviews, resume code-generation tasks, run one best-effort workspace reconciliation, then start periodic reconciliation. Its lifecycle handle stops the reconciler idempotently during shutdown.
 
-Shutdown (SIGTERM/SIGINT) stops polling, blocks recurrence and new agent slots, and shuts down the admin server and event streams before checking lifecycle idleness. With a positive `SHUTDOWN_DRAIN_TIMEOUT_MS`, it waits for tracked operations (including work registered during intake shutdown and review publication after a slot is released) within the remaining drain window before closing the store. A second signal cancels the lifecycle wait. The signal handlers are registered before startup recovery, so workflows recovery resumes can drain too; recovery that completes during shutdown stops its sandbox reconciler and starts no polling. Startup marks tasks still in `AGENT_RUNNING` / `REVIEW_RUNNING` failed and does not guarantee a retry.
+Shutdown (SIGTERM/SIGINT) stops polling, blocks recurrence and new agent slots, and shuts down the admin server and event streams before checking lifecycle idleness. The admin API and dashboard are unavailable during the wait; use process or container logs to monitor the drain. With a positive `SHUTDOWN_DRAIN_TIMEOUT_MS`, it waits for tracked operations (including work registered during intake shutdown and review publication after a slot is released) within the remaining drain window before closing the store. A second signal cancels the lifecycle wait. The signal handlers are registered before startup recovery, so workflows recovery resumes can drain too; recovery that completes during shutdown stops its sandbox reconciler and starts no polling. Startup marks tasks still in `AGENT_RUNNING` / `REVIEW_RUNNING` failed and does not guarantee a retry.
 
 ## Configuration dependencies
 
