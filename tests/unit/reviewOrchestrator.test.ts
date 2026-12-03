@@ -4,6 +4,7 @@ import {
   buildReviewSystemPrompt,
 } from "../../src/review/reviewOrchestrator.js";
 import { TaskLifecycleCoordinator } from "../../src/orchestrator/taskLifecycleCoordinator.js";
+import { ConcurrencyDrainError } from "../../src/orchestrator/concurrencyTracker.js";
 import { AgentWorkerProtocolError } from "../../src/workspace/agentWorkerProtocol.js";
 import { computeCommentHash, computeThreadReplyHash } from "../../src/review/commentHash.js";
 import {
@@ -2581,6 +2582,32 @@ describe("ReviewOrchestrator.runReview â failure paths", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("requeues a review whose slot was still queued when shutdown began", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner } = makeWorkspaceRunner();
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn().mockRejectedValue(new ConcurrencyDrainError()),
+      release: vi.fn(),
+    };
+    const orch = new ReviewOrchestrator(makeDeps(mocks, runner, {
+      concurrencyTracker: concurrencyTracker as never,
+      lifecycleCoordinator: new TaskLifecycleCoordinator(),
+    }));
+
+    await expect(orch.runReview(initial.taskId)).resolves.toBeUndefined();
+
+    expect(mocks.store.transition).toHaveBeenCalledWith(
+      initial.taskId, "REVIEW_PENDING", { reason: "shutdown-before-agent-start" }, "REVIEW_RUNNING",
+    );
+    expect(mocks.store.transition).not.toHaveBeenCalledWith(initial.taskId, "REVIEW_FAILED");
+    expect(mocks.store.saveAgentCycle).toHaveBeenCalledWith(initial.taskId, expect.any(Number), expect.objectContaining({
+      metadata: expect.objectContaining({ deferredByShutdown: true }),
+    }));
+    expect(runner.createWorkspace).not.toHaveBeenCalled();
+    expect(concurrencyTracker.release).not.toHaveBeenCalled();
   });
 
   it("cancels a queued review through the shared lifecycle coordinator", async () => {

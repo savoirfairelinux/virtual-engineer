@@ -137,6 +137,7 @@ Status polling uses the separate per-task `reviewPollCooldowns` map for `IN_REVI
 - `ConcurrencyTracker` gates code-generation cycles and review diff retrieval/workspace/agent execution, keyed by `agents.integrationId` and limited by `agents.maxConcurrent` plus the global `app_concurrency` cap
 - it does **not** gate `PollingLoop` or `startTaskForProject`; slots are acquired before cycle preparation and released after the workspace is destroyed (before review posting)
 - `acquire()` returns an opaque lease (or `null` at capacity), and `release()` consumes that exact lease once. `acquireWhenAvailable()` adds an abortable wait ordered by an optional creation-time `priority` (the task's `createdAt` epoch milliseconds): a lower-priority (older) waiter is served before a higher-priority (newer) one even if the newer task called `acquireWhenAvailable` first, so recovery and concurrent triggers cannot let a newer task jump the queue. Callers that omit `priority` default to the lowest precedence, preserving FIFO-by-call-order. Earlier compatible waiters still take priority over direct acquisitions. `isWaiting(taskId)` reports only an unsettled in-memory waiter for admin UI visibility, without changing the task state or persisting a queue position. Releases never re-read mutable agent configuration, so overlapping cycles and integration reassignment cannot decrement the wrong integration counter.
+- `beginDrain()` (graceful shutdown) stops granting slots for good: `canStart()` is false, `acquire()` returns `null`, and queued or new `acquireWhenAvailable()` calls reject with `ConcurrencyDrainError` (also when draining begins mid-acquisition). Running agents keep their slots. A coding cycle that gets this error returns without changing its task state; a review requeues its task `REVIEW_RUNNING → REVIEW_PENDING`. Either way startup recovery resumes the task. `ReviewProgressService` records feedback and the original comment resolution targets in the `RETRY_CYCLE` transition metadata because `FeedbackProcessor` marks the comments processed first. Recovery loads that metadata, supplies the feedback to the retry, and resolves the original comments on their recorded changes only if the task returns to `IN_REVIEW`.
 
 ## `feedbackProcessor.ts`
 
@@ -153,12 +154,15 @@ Status polling uses the separate per-task `reviewPollCooldowns` map for `IN_REVI
 - aggregates repository-tagged feedback, applies the project `reactToCiFailures` policy before deduplication, enforces the current runtime cycle limit, and invokes the orchestrator-owned retry callback
 - preserves each comment's `reviewSystem` while aggregating mixed-provider feedback and prefixing content with its repository key
 - resolves processed comments only after the retry returns the task to `IN_REVIEW`; connector lookup, CI lookup, status polling, and comment-resolution failures remain non-fatal where they were before extraction
+- carries the saved feedback and original comment targets through automatic retries of failed agent cycles so shutdown between attempts does not lose them
 
 ## Runtime wiring
 
 `src/index.ts` creates the orchestrator once, then refreshes its runtime dependencies in place through `refreshRuntimeDependencies()` when integrations change. This updates connectors, VCS behavior, and admin-facing runtime summaries without restarting the process.
 
 After the admin server binds successfully, `runtimeStartup.ts` enforces startup order: recover active reviews, resume code-generation tasks, run one best-effort workspace reconciliation, then start periodic reconciliation. Its lifecycle handle stops the reconciler idempotently during shutdown.
+
+Shutdown (SIGTERM/SIGINT) stops polling, blocks recurrence and new agent slots, and shuts down the admin server and event streams before checking lifecycle idleness. The admin API and dashboard are unavailable during the wait; use process or container logs to monitor the drain. With a positive `SHUTDOWN_DRAIN_TIMEOUT_MS`, it waits for tracked operations (including work registered during intake shutdown and review publication after a slot is released) within the remaining drain window before closing the store. A second signal cancels the lifecycle wait. The signal handlers are registered before startup recovery, so workflows recovery resumes can drain too; recovery that completes during shutdown stops its sandbox reconciler and starts no polling. Startup marks tasks still in `AGENT_RUNNING` / `REVIEW_RUNNING` failed and does not guarantee a retry.
 
 ## Configuration dependencies
 

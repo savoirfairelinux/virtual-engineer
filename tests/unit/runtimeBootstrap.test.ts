@@ -4,6 +4,8 @@ import type { LogContextResolver, LogEntityKind } from "../../src/logger.js";
 import type { AgentAdapter, AgentRecord, AgentResult, PromptStore, ReviewConnector, Integration, ProjectRecord, ProviderId, DomainCapability, TicketConnector, Task, WorkspaceRunner } from "../../src/interfaces.js";
 import type { PluginManager } from "../../src/plugins/pluginManager.js";
 import { buildRuntimeDependencies, configureAgentAdapters } from "../../src/bootstrap/runtimeBuilder.js";
+import { makeTaskId } from "../../src/domain/identifiers.js";
+import type { TaskLifecycleCoordinator } from "../../src/orchestrator/taskLifecycleCoordinator.js";
 
 type ConnectorByType = Partial<Record<ProviderId, TicketConnector | ReviewConnector | AgentAdapter | null>>;
 
@@ -41,6 +43,7 @@ const baseConfig: AppConfig = {
   maxRetryAttempts: 5,
   maxCommitsPerCycle: 10,
   agentTimeoutMs: 60_000,
+  shutdownDrainTimeoutMs: 0,
   ticketCloseMaxRetries: 5,
   ticketCloseRetryMinTimeoutMs: 5_000,
   agentContainerImage: "virtual-engineer-workspace:latest",
@@ -260,7 +263,11 @@ async function importRuntime(
     return options.vcsConnectorsByProvider?.[integration.provider] ?? { pushRepo: vi.fn() };
   });
 
-  const Orchestrator = vi.fn().mockImplementation(function () {
+  let lifecycle: TaskLifecycleCoordinator | undefined;
+  const Orchestrator = vi.fn().mockImplementation(function (
+    _config, _store, _workspace, _ticket, _review, _projectMode, coordinator: TaskLifecycleCoordinator
+  ) {
+    lifecycle = coordinator;
     return {
       resumeActiveTasks: vi.fn().mockResolvedValue(undefined),
       updateRuntime: vi.fn(),
@@ -484,6 +491,7 @@ async function importRuntime(
       stateStore,
       setLogContextResolver,
       onSigterm,
+      lifecycle,
       pluginManagerInstance,
       ReviewOrchestrator,
       GerritSshReviewProvider,
@@ -521,10 +529,35 @@ describe("runtime bootstrap provider selection", () => {
         expect(runtime.stateStore.close).toHaveBeenCalledTimes(1);
         expect(exitSpy).toHaveBeenCalledWith(0);
       });
+
       expect(runtime.setLogContextResolver).toHaveBeenNthCalledWith(2, null);
       expect(runtime.setLogContextResolver).toHaveBeenCalledBefore(runtime.stateStore.close);
     } finally {
       exitSpy.mockRestore();
+    }
+  });
+
+  it("drains work that starts during intake teardown even if shutdown starts idle", async () => {
+    const runtime = await importRuntime({}, {}, { configOverrides: { shutdownDrainTimeoutMs: 5_000 } });
+    const lifecycle = runtime.lifecycle;
+    if (!lifecycle) throw new Error("Missing task lifecycle coordinator");
+    let finishOperation!: () => void;
+    const operation = new Promise<void>((resolve) => { finishOperation = resolve; });
+    let task: Promise<void> | undefined;
+    runtime.integrationStreamEventsInstance.stopAll.mockImplementationOnce(async () => {
+      task = lifecycle.runTask(makeTaskId("late-task"), () => operation);
+      await Promise.resolve();
+    });
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    try {
+      runtime.onSigterm();
+      await vi.waitFor(() => expect(task).toBeDefined());
+      expect(runtime.stateStore.close).not.toHaveBeenCalled();
+    } finally {
+      finishOperation();
+      await task;
+      await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(0));
     }
   });
 

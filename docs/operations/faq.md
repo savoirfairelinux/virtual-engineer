@@ -8,7 +8,9 @@ Yes. The orchestrator, SQLite database, OpenShell gateway, and sandboxes all run
 
 ## What happens if a cycle crashes mid-run?
 
-SQLite runs in WAL mode and the state machine is persisted, so coding tasks resume at their last recorded state after a restart. AGENT_RUNNING restarts from scratch, since the sandbox is ephemeral.
+SQLite runs in WAL mode and the state machine is persisted. A graceful restart (`start.sh` or `docker stop`) gives running agent workflows up to `SHUTDOWN_DRAIN_TIMEOUT_MS` to finish. `start.sh` stops the orchestrator before changing its OpenShell gateway or connection profile, for either compute driver. Queued work can resume, but startup marks tasks left in `AGENT_RUNNING` or `REVIEW_RUNNING` as failed after a crash or an interrupted drain. Automatic retry is not guaranteed.
+
+The admin API and dashboard close before the orchestrator waits for running workflows. Monitor the drain through process logs (for containers, `docker logs -f ve-orchestrator`).
 
 ## Can the agent merge its own changes?
 

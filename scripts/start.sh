@@ -24,6 +24,8 @@
 #   K3S_VERSION (default: v1.32.3+k3s1) fresh-install pin and minimum supported version
 #   AGENT_SANDBOX_VERSION (default: v0.5.1) pinned controller manifest version
 #   AGENT_SANDBOX_MANIFEST_SHA256 verified manifest digest for that version
+#   SHUTDOWN_DRAIN_TIMEOUT_MS (default: 900000) how long a restart waits for
+#     running agent cycles before stopping the orchestrator
 
 set -euo pipefail
 
@@ -65,7 +67,7 @@ while [[ $# -gt 0 ]]; do
     --no-k3s-install)
       K3S_INSTALL=false; shift ;;
     --help|-h)
-      sed -n '2,18p' "$0"; exit 0 ;;
+      sed -n '2,/^$/p' "$0"; exit 0 ;;
     *)
       error "Unknown argument: $1. Run ./scripts/start.sh --help" ;;
   esac
@@ -73,6 +75,11 @@ done
 DATA_DIR="${DATA_DIR:-$ROOT_DIR/data}"
 K3S_KUBECONFIG="${K3S_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 OPENSHELL_GW_LOCAL_PORT="${OPENSHELL_GW_LOCAL_PORT:-30808}"
+# The container gets this exact value (-e below) so its drain matches the
+# docker stop timeout even when the setting comes from the shell, not .env.
+SHUTDOWN_DRAIN_TIMEOUT_MS="${SHUTDOWN_DRAIN_TIMEOUT_MS:-$DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS}"
+ORCH_STOP_TIMEOUT=$(orchestrator_stop_timeout "$SHUTDOWN_DRAIN_TIMEOUT_MS") \
+  || error "Invalid shutdown drain timeout."
 REVIEW_DIFF_TMPFS_SIZE=$(normalize_review_diff_tmpfs_size "${REVIEW_DIFF_TMPFS_SIZE:-}") \
   || error "Invalid review diff tmpfs size."
 
@@ -515,6 +522,14 @@ else
   echo "$ORCH_HASH" > "$ORCH_MARKER"
 fi
 
+drain_orchestrator() {
+  if [[ "$(docker inspect --format='{{.State.Running}}' ve-orchestrator 2>/dev/null)" == "true" ]]; then
+    info "Stopping ve-orchestrator; it lets running agent cycles finish first (up to ${ORCH_STOP_TIMEOUT}s)..."
+    docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator >/dev/null \
+      || error "Could not stop ve-orchestrator cleanly; leaving the gateway and container unchanged."
+  fi
+}
+
 if [[ "$OPENSHELL_COMPUTE_DRIVER" == "kubernetes" ]]; then
 # ─── Locate helm (user-local install or system) ──────────────────────────────
 HELM_BIN=""
@@ -590,6 +605,7 @@ if KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" status openshell -n virtual-engineer
         -l 'app.kubernetes.io/name=openshell' -n virtual-engineer --timeout=5s >/dev/null 2>&1; then
   info "OpenShell gateway already deployed with current values — skipping Helm upgrade."
 else
+  drain_orchestrator
   info "Deploying OpenShell gateway via Helm into k3s (namespace: virtual-engineer)..."
   KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" upgrade --install openshell \
     "oci://ghcr.io/nvidia/openshell/helm-chart@${OPENSHELL_CHART_DIGEST}" \
@@ -616,6 +632,7 @@ else
 fi
 
 # Refresh the loopback-only gateway tunnel used by the Docker orchestrator.
+drain_orchestrator
 stop_managed_openshell_port_forward \
   "$OPENSHELL_PORT_FORWARD_PID" "$OPENSHELL_GW_LOCAL_PORT" "$ROOT_DIR" \
   || error "Could not stop the previous OpenShell gateway tunnel."
@@ -692,6 +709,7 @@ if ! docker run --rm --network host \
   error "OpenShell gateway tunnel or mTLS authentication failed. See ${DATA_DIR}/openshell-port-forward.log"
 fi
 else
+  drain_orchestrator
   stop_managed_openshell_port_forward \
     "$OPENSHELL_PORT_FORWARD_PID" "$OPENSHELL_GW_LOCAL_PORT" "$ROOT_DIR" \
     || error "Could not stop the previous OpenShell gateway tunnel."
@@ -826,8 +844,7 @@ OPENSHELL_GATEWAY_ARGS=(
 )
 
 # ─── Idempotent container restart ─────────────────────────────────────────────
-# The tunnel is reconciled first so rerunning this script repairs a dead
-# gateway connection even when the current orchestrator image is still running.
+# Gateway reconciliation may already have stopped the old orchestrator.
 SSH_AGENT_ARGS=()
 if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
   info "SSH agent detected at $SSH_AUTH_SOCK — forwarding into container."
@@ -840,10 +857,12 @@ DOCKER_RUN_ARGS=(
   -d
   --name ve-orchestrator
   --restart unless-stopped
+  --stop-timeout "$ORCH_STOP_TIMEOUT"
   --network host
   "${OIDC_DOCKER_HOST_ARGS[@]}"
   --env-file "$ROOT_DIR/.env"
   -e DATABASE_PATH=/app/data/virtual-engineer.db
+  -e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"
   -e GH_CONFIG_DIR=/ve-gh
   --security-opt label:disable
   -v /etc/localtime:/etc/localtime:ro
@@ -865,12 +884,13 @@ STORED_RUN_CONFIG_HASH=$(cat "$RUN_CONFIG_MARKER" 2>/dev/null || true)
 
 if should_reuse_container \
   "$IS_RUNNING" "$RUNNING_ID" "$LATEST_ID" "$STORED_RUN_CONFIG_HASH" "$RUN_CONFIG_HASH"; then
-  info "ve-orchestrator is already running the latest image; gateway tunnel refreshed."
+  info "ve-orchestrator is already running the latest image and configuration."
   info "Logs : docker logs -f ve-orchestrator"
   exit 0
 fi
 
 if [[ -n "$RUNNING_ID" ]]; then
+  drain_orchestrator
   info "Removing existing ve-orchestrator container..."
   docker rm -f ve-orchestrator
 fi

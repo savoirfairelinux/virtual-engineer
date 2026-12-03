@@ -27,8 +27,9 @@ import {
   type Task,
 } from "../domain/tasks.js";
 import { getLogger } from "../logger.js";
-import { FeedbackProcessor } from "./feedbackProcessor.js";
+import { FeedbackProcessor, pendingRetryMetadata } from "./feedbackProcessor.js";
 import { TaskLifecycleCoordinator } from "./taskLifecycleCoordinator.js";
+import { ConcurrencyDrainError } from "./concurrencyTracker.js";
 import {
   ReviewProgressService,
   type ReviewProgressDependencies,
@@ -145,8 +146,10 @@ export class Orchestrator {
     this.reviewProgressService = new ReviewProgressService({
       getChangesForTask: (taskId): ReturnType<ReviewProgressDependencies["getChangesForTask"]> =>
         this.stateStore.getChangesForTask(taskId),
-      transition: (taskId, state): ReturnType<ReviewProgressDependencies["transition"]> =>
-        this.stateStore.transition(taskId, state),
+      transition: (taskId, state, metadata): ReturnType<ReviewProgressDependencies["transition"]> =>
+        metadata === undefined
+          ? this.stateStore.transition(taskId, state)
+          : this.stateStore.transition(taskId, state, metadata),
       updateChangeStatus: (taskId, changeRowId, status): ReturnType<ReviewProgressDependencies["updateChangeStatus"]> =>
         this.stateStore.updateChangePerRepositoryStatusById(taskId, changeRowId, status),
       getTask: (taskId): ReturnType<ReviewProgressDependencies["getTask"]> =>
@@ -613,8 +616,10 @@ export class Orchestrator {
           await this.runFromContextBuilding(task);
           break;
         case "AGENT_RUNNING":
-        case "RETRY_CYCLE":
           await this.runAgentCycle(task);
+          break;
+        case "RETRY_CYCLE":
+          await this.reviewProgressService.resumeRetry(task, pendingRetryMetadata(await this.stateStore.getStateTransitions(task.taskId)));
           break;
         case "IN_REVIEW":
           await this.checkReviewProgress(task);
@@ -676,6 +681,7 @@ export class Orchestrator {
     if (task.state === "AGENT_RUNNING" && task.cycleCount > 0 && existingRunningCycle === undefined) {
       task = await this.stateStore.transition(task.taskId, "RETRY_CYCLE", undefined, "AGENT_RUNNING");
     }
+    const isRetryCycle = task.state === "RETRY_CYCLE";
     try {
       if (projectIdForCycle && this.projectMode?.concurrencyTracker) {
         const project = await this.projectMode.projectStore.getProjectById(projectIdForCycle);
@@ -692,6 +698,10 @@ export class Orchestrator {
             );
           } catch (err) {
             if (signal.aborted === true) return;
+            if (err instanceof ConcurrencyDrainError) {
+              log.info({ taskId: task.taskId, state: task.state }, "shutdown began before the agent cycle started; startup recovery resumes it with its persisted feedback");
+              return;
+            }
             throw err;
           }
         }
@@ -904,7 +914,10 @@ export class Orchestrator {
           return;
         }
 
-        pendingRetry = await this.stateStore.transition(task.taskId, "RETRY_CYCLE");
+        const retryMetadata = isRetryCycle
+          ? pendingRetryMetadata(await this.stateStore.getStateTransitions(task.taskId))
+          : undefined;
+        pendingRetry = await this.stateStore.transition(task.taskId, "RETRY_CYCLE", retryMetadata);
       } else {
         const hasAgentCommits = agentResult.commits != null && agentResult.commits.length > 0;
 
@@ -975,7 +988,7 @@ export class Orchestrator {
       }
     }
     if (pendingRetry) {
-      await this.runAgentCycle(pendingRetry);
+      await this.runAgentCycle(pendingRetry, reviewFeedback);
     }
   }
 
@@ -1293,7 +1306,9 @@ export class Orchestrator {
     }
   }
 
-  /** Collect prior agent-cycle failure logs as feedback items for the next cycle. */
+  /**
+   * Collect prior agent-cycle failure logs as feedback items for the next cycle.
+   */
   private async buildPriorFeedback(task: Task, reviewFeedback: FeedbackItem[] = []): Promise<FeedbackItem[]> {
     const cycles = await this.stateStore.getAgentCycles(task.taskId);
     const feedback: FeedbackItem[] = [];

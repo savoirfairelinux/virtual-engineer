@@ -40,7 +40,7 @@ import { evaluateExistingReviewTask } from "./reviewRetriggerGuard.js";
 import { processReviewStderrLine } from "./reviewStderrEvents.js";
 import { AgentWorkerProtocolError } from "../workspace/agentWorkerProtocol.js";
 import { shouldSkipReviewPosting, selectRepliesToPost } from "./reviewPostingGate.js";
-import type { ConcurrencyLease, ConcurrencyTracker } from "../orchestrator/concurrencyTracker.js";
+import { ConcurrencyDrainError, type ConcurrencyLease, type ConcurrencyTracker } from "../orchestrator/concurrencyTracker.js";
 import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoordinator.js";
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { isReviewBranchSelected } from "../domain/reviewRepository.js";
@@ -1386,6 +1386,24 @@ export class ReviewOrchestrator {
           "review patchset changed during analysis; restarting with latest revision",
         );
         return this.runReviewPass(taskId, options, supersededRetries + 1, true, lifecycleSignal);
+      }
+      if (err instanceof ConcurrencyDrainError) {
+        // No agent ran: requeue instead of leaving REVIEW_RUNNING, which
+        // startup reconciliation would fail as orphaned.
+        await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, {
+          status: "failed",
+          modifiedFiles: [],
+          summary: err.message,
+          agentLogs: "",
+          agentEvents: collectedEvents,
+          metadata: { reviewMode: true, error: err.message, cancelled: true, deferredByShutdown: true },
+        }).catch((saveErr: unknown) =>
+          log.warn({ err: saveErr, taskId }, "failed to save deferred review cycle")
+        );
+        clearTaskEventBuffer(taskId);
+        await this.deps.stateStore.transition(taskId, "REVIEW_PENDING", { reason: "shutdown-before-agent-start" }, "REVIEW_RUNNING");
+        log.info({ taskId }, "shutdown began before the review agent started; requeued for startup recovery");
+        return;
       }
       if (err instanceof ReviewCancelledError || lifecycleSignal?.aborted === true) {
         const message = "Review stopped because task is no longer active";

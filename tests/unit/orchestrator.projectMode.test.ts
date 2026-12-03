@@ -33,9 +33,12 @@ import {
   type ProjectRecord,
   type ProjectPushTargetRecord,
   type ResolvedAgentConfig,
+  type StateTransition,
   type Task,
+  type TaskState,
 } from "../../src/interfaces.js";
 import type { VcsConnector } from "../../src/vcs/vcsConnector.js";
+import { createConcurrencyTracker, type ConcurrencyTracker } from "../../src/orchestrator/concurrencyTracker.js";
 import { PluginManager } from "../../src/plugins/pluginManager.js";
 import { registerBuiltinPlugins } from "../../src/plugins/init.js";
 import { decryptToken, encryptToken } from "../../src/utils/encryption.js";
@@ -1005,7 +1008,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     await (orch as unknown as { runAgentCycle: (current: Task) => Promise<void> }).runAgentCycle(task);
 
-    expect(stateStore.transition).not.toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(vi.mocked(stateStore.transition).mock.calls.map(([, state]) => state)).not.toContain("RETRY_CYCLE");
     expect(stateStore.setFailureReason).toHaveBeenCalledWith(
       task.taskId,
       "Prompt exceeds the model context window (1,107,212 > 872,000 tokens). " +
@@ -1371,6 +1374,112 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(retryTask);
     const retryContext = vi.mocked(ws.runAgent).mock.calls[0]?.[1] as import("../../src/interfaces.js").TaskContext;
     expect(retryContext.instructionsPromptId).toBe("instructions-feedback");
+  });
+
+  it.each(["success", "failed", "automatic retry"] as const)("restores feedback after shutdown and only resolves its original threads on success (%s)", async (result) => {
+    let state: TaskState = "IN_REVIEW";
+    const transitions: StateTransition[] = [];
+    const stateStore = makeStateStore({
+      getTask: vi.fn(async () => makeTask({ state, cycleCount: 1 })),
+      transition: vi.fn(async (taskId, to, metadata = {}) => {
+        const persistedMetadata: StateTransition["metadata"] = JSON.parse(JSON.stringify(metadata));
+        transitions.push({ id: transitions.length + 1, taskId, fromState: state, toState: to, metadata: persistedMetadata, createdAt: new Date() });
+        state = to;
+        return makeTask({ taskId, state: to, cycleCount: 1 });
+      }),
+      getStateTransitions: vi.fn(async () => [...transitions]),
+      getChangesForTask: vi.fn().mockResolvedValue([
+        {
+          id: "chg-1",
+          taskId: makeTaskId("t-1"),
+          repoKey: "root",
+          changeId: "17",
+          reviewUrl: "u-root",
+          status: "OPEN",
+          integrationId: "vcs-1",
+          reviewSystem: "gerrit",
+          commitIndex: 1,
+          subjectHash: "abc",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]),
+    });
+    const ws = makeWorkspaceRunner();
+    if (result === "failed") vi.mocked(ws.runAgent).mockRejectedValue(new Error("Agent failed"));
+    const agentRecord = makeAgentRecord({ integrationId: "copilot-project" });
+    const projectAgent = {
+      name: "project-agent",
+      buildContainerSpec: vi.fn(() => ({ image: "x:latest", env: {}, command: [] })),
+      execute: vi.fn(),
+    } as unknown as AgentAdapter;
+    const connector = {
+      clone: vi.fn(),
+      push: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
+      pushDirect: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
+      getChangeStatus: vi.fn().mockResolvedValue("OPEN"),
+      getUnresolvedComments: vi.fn().mockResolvedValue([
+        { id: "c-1", author: "reviewer", message: "Rename foo to bar", filePath: "src/a.ts", line: 12, unresolved: true, patchset: 1, updatedAt: new Date() },
+      ]),
+      resolveComments: vi.fn(),
+      buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main", topic: "VE-task-id" }),
+      useChangeIdContinuity: true,
+      reviewSystemLabel: "gerrit",
+    } as unknown as VcsConnector;
+    const projectModeWith = (concurrencyTracker?: ConcurrencyTracker): ProjectModeDeps => ({
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [
+          makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs-1", repoKey: "root" }),
+        ]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: vi.fn(async () => agentRecord),
+      },
+      pluginManager: {
+        getConnectorForIntegration: vi.fn((integrationId: string) => {
+          if (integrationId === "copilot-project") return projectAgent;
+          if (integrationId === "redmine-int") return makeRedmine();
+          return null;
+        }),
+      } as unknown as ProjectModeDeps["pluginManager"],
+      resolveVcsForIntegration: vi.fn(async () => connector),
+      ...(concurrencyTracker !== undefined ? { concurrencyTracker } : {}),
+    });
+
+    const drainingTracker = createConcurrencyTracker({ agentStore: { getAgentById: async () => agentRecord } });
+    if (result === "automatic retry") {
+      vi.mocked(ws.runAgent).mockImplementationOnce(async () => {
+        drainingTracker.beginDrain();
+        return { status: "failed", modifiedFiles: [], summary: "Agent failed", agentLogs: "", metadata: {} };
+      });
+    } else {
+      drainingTracker.beginDrain();
+    }
+    const beforeShutdown = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith(drainingTracker));
+    await beforeShutdown.handleReviewEvent(makeExternalChangeId("17"), makeTaskId("t-1"));
+
+    expect(state).toBe("RETRY_CYCLE");
+    expect(ws.runAgent).toHaveBeenCalledTimes(result === "automatic retry" ? 1 : 0);
+    expect(connector.resolveComments).not.toHaveBeenCalled();
+
+    const afterRestart = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith());
+    await afterRestart.resumeStalledCodeGenTask(makeTaskId("t-1"));
+
+    const context = vi.mocked(ws.runAgent).mock.calls.at(-1)?.[1];
+    expect(ws.runAgent).toHaveBeenCalledTimes(result === "automatic retry" ? 2 : 1);
+    if (!context) throw new Error("Missing resumed agent context");
+    expect(context.priorFeedback).toEqual([
+      expect.objectContaining({ source: "review_comment", content: "[root] Rename foo to bar" }),
+    ]);
+    if (result !== "failed") {
+      expect(state).toBe("IN_REVIEW");
+      expect(connector.resolveComments).toHaveBeenCalledExactlyOnceWith("17", [
+        expect.objectContaining({ id: "c-1", filePath: "src/a.ts", line: 12, updatedAt: expect.any(Date) }),
+      ]);
+    } else {
+      expect(connector.resolveComments).not.toHaveBeenCalled();
+    }
   });
 
   it("project-mode runAgentCycle records NO_CHANGE for a clean repo (best-effort)", async () => {
@@ -1801,7 +1910,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await (orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task);
 
     expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "IN_REVIEW");
-    expect(stateStore.transition).not.toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(vi.mocked(stateStore.transition).mock.calls.map(([, state]) => state)).not.toContain("RETRY_CYCLE");
     expect(runAgentCycle).not.toHaveBeenCalled();
   });
 
@@ -1858,7 +1967,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     await (orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task);
 
-    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", expect.objectContaining({
+      feedback: [expect.objectContaining({ source: "ci_failure", content: expect.stringContaining("Build Failed") })],
+    }));
     expect(runAgentCycle).toHaveBeenCalled();
   });
 
@@ -1979,7 +2090,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await expect((orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task)).resolves.toBeUndefined();
 
     expect(reviewConnector.getChangeStatus).toHaveBeenCalledWith("17");
-    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", expect.objectContaining({
+      feedback: [expect.objectContaining({ content: expect.stringContaining("Please fix this") })],
+    }));
   });
 
   it("project-mode multi-commit push stores each commit at its correct index with its own Change-Id", async () => {
