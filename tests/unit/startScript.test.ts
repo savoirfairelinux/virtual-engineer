@@ -972,6 +972,15 @@ describe("OpenShell deployment contract", () => {
     expect(script).toContain('use_published_image "${VE_IMAGE_REPO}:${VE_IMAGE_TAG}" virtual-engineer:latest');
   });
 
+  it("reuses saved local images in rollback mode", () => {
+    const script = readFileSync("scripts/start.sh", "utf8");
+
+    expect(script).toContain('if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then');
+    expect(script).toContain("Saved rollback agent image ${image} is unavailable.");
+    expect(script).toContain("Saved rollback orchestrator image virtual-engineer:latest is unavailable.");
+    expect(script).toContain("Reusing saved rollback orchestrator image.");
+  });
+
   it("stamps the orchestrator image with version, commit, and build date", () => {
     const script = readFileSync("scripts/start.sh", "utf8");
     const dockerfile = readFileSync("Dockerfile.orchestrator", "utf8");

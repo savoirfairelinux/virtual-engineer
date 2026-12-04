@@ -140,6 +140,8 @@ case "$1" in
     echo absent > "$state/container" ;;
   image)
     if [[ -n "\${FAKE_MISSING_RELEASE_IMAGES:-}" && "$*" == *:0.4.0* ]]; then exit 1; fi ;;
+  tag)
+    if [[ -n "\${FAKE_ROLLBACK_TAG_FAILS:-}" && "$*" == *"ve-rollback virtual-engineer:latest"* ]]; then exit 1; fi ;;
   pull)
     if [[ -n "\${FAKE_MISSING_RELEASE_IMAGES:-}" ]]; then exit 1; fi ;;
 esac
@@ -148,6 +150,7 @@ exit 0
 
 const FAKE_CURL = `#!/usr/bin/env bash
 for arg; do url="$arg"; done
+printf 'curl %s\\n' "$url" >> "$FAKE_STATE/log"
 case "$url" in
   */health)
     if [[ "$(cat "$FAKE_STATE/version")" == "\${FAKE_UNHEALTHY_VERSION:-none}" ]]; then exit 22; fi ;;
@@ -164,7 +167,19 @@ cd "$(dirname "$0")/.."
 source scripts/start-lib.sh
 load_dotenv .env
 version="\${VE_IMAGE_TAG:-0.3.0}"
-printf 'start-mode %s\\n' "$([[ -n "\${VE_IMAGE_TAG:-}" ]] && echo image || echo build)" >> "$FAKE_STATE/log"
+if [[ -e "/proc/$$/fd/9" ]]; then
+  echo start-lock-inherited >> "$FAKE_STATE/log"
+else
+  echo start-lock-closed >> "$FAKE_STATE/log"
+fi
+if [[ "\${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+  mode=reuse
+elif [[ -n "\${VE_IMAGE_TAG:-}" ]]; then
+  mode=image
+else
+  mode=build
+fi
+printf 'start-mode %s\\n' "$mode" >> "$FAKE_STATE/log"
 printf 'start %s\\n' "$version" >> "$FAKE_STATE/log"
 printf '%s\\n' "$version" > "$FAKE_STATE/version"
 echo running > "$FAKE_STATE/container"
@@ -213,7 +228,7 @@ function createFixture(): Fixture {
 
   mkdirSync(join(deploy, "data"));
   writeFileSync(join(deploy, "data", "virtual-engineer.db"), "original\n");
-  writeFileSync(join(deploy, ".env"), "ADMIN_API_PORT=3100\n");
+  writeFileSync(join(deploy, ".env"), "ADMIN_API_PORT=3100\nVE_UPDATE_HEALTH_TIMEOUT=1\n");
   writeFileSync(join(state, "version"), "0.3.0\n");
   writeFileSync(join(state, "log"), "");
   writeFileSync(join(bin, "docker"), FAKE_DOCKER);
@@ -231,7 +246,6 @@ function runUpdate(fixture: Fixture, args: string[], env: Record<string, string>
       PATH: `${fixture.bin}:${process.env["PATH"] ?? ""}`,
       HOME: fixture.deploy,
       FAKE_STATE: fixture.state,
-      VE_UPDATE_HEALTH_TIMEOUT: "1",
       ...env,
     },
   });
@@ -253,6 +267,13 @@ function dockerLog(fixture: Fixture): string[] {
 describe("update.sh", () => {
   it("pulls first, stops the orchestrator, then starts the release from its tag", () => {
     const fixture = createFixture();
+    writeFileSync(
+      join(fixture.deploy, ".env"),
+      "ADMIN_API_PORT=3100\nVE_UPDATE_HEALTH_TIMEOUT=1\nVE_UPDATE_KEEP_BACKUPS=1\n",
+    );
+    const backupsDir = join(fixture.deploy, "data", "backups");
+    mkdirSync(join(backupsDir, "update-20000101T000000Z"), { recursive: true });
+    mkdirSync(join(backupsDir, "update-20010101T000000Z"), { recursive: true });
 
     const result = runUpdate(fixture, ["0.4.0"]);
 
@@ -267,13 +288,14 @@ describe("update.sh", () => {
     expect(firstImageCheck).toBeGreaterThanOrEqual(0);
     expect(stop).toBeGreaterThan(firstImageCheck);
     expect(start).toBeGreaterThan(stop);
+    expect(log).toContain("start-lock-closed");
     const agentChecks = log.slice(0, stop).filter((line) => line.includes("image inspect docker.io/sflinux/virtual-engineer-workspace:"));
     expect(agentChecks).toContain("docker image inspect docker.io/sflinux/virtual-engineer-workspace:0.4.0");
     expect(agentChecks).toContain("docker image inspect docker.io/sflinux/virtual-engineer-workspace:0.4.0-claude");
     expect(log).toContain("docker tag virtual-engineer:latest virtual-engineer:ve-rollback");
-    const backups = readdirSync(join(fixture.deploy, "data", "backups"));
+    const backups = readdirSync(backupsDir);
     expect(backups).toHaveLength(1);
-    expect(readFileSync(join(fixture.deploy, "data", "backups", backups[0]!, "database", "virtual-engineer.db"), "utf8")).toBe("original\n");
+    expect(readFileSync(join(backupsDir, backups[0]!, "database", "virtual-engineer.db"), "utf8")).toBe("original\n");
   });
 
   it("restores the database, .env, checkout and images when the release is unhealthy", () => {
@@ -289,7 +311,11 @@ describe("update.sh", () => {
     expect(readFileSync(join(fixture.deploy, "data", "virtual-engineer.db"), "utf8")).toBe("original\n");
     const log = dockerLog(fixture);
     expect(log).toContain("docker tag virtual-engineer:ve-rollback virtual-engineer:latest");
-    expect(log.slice(-2)).toEqual(["start-mode build", "start 0.3.0"]);
+    expect(log.filter((line) => line.startsWith("start")).slice(-3)).toEqual([
+      "start-lock-closed",
+      "start-mode reuse",
+      "start 0.3.0",
+    ]);
     expect(readFileSync(join(fixture.state, "version"), "utf8").trim()).toBe("0.3.0");
   });
 
@@ -303,7 +329,67 @@ describe("update.sh", () => {
     expect(readStatus(fixture)).toMatchObject({ state: "rolled_back" });
     expect(readFileSync(join(fixture.deploy, ".env"), "utf8")).not.toContain("VE_IMAGE_TAG");
     expect(readFileSync(join(fixture.deploy, "data", ".orchestrator-image-hash"), "utf8")).toBe("image:sha256:previous\n");
-    expect(dockerLog(fixture).slice(-2)).toEqual(["start-mode image", "start 0.3.0"]);
+    expect(dockerLog(fixture).filter((line) => line.startsWith("start")).slice(-2))
+      .toEqual(["start-mode image", "start 0.3.0"]);
+  });
+
+  it("does not restart after a rollback image tag cannot be restored", () => {
+    const fixture = createFixture();
+
+    const result = runUpdate(fixture, ["0.4.0"], {
+      FAKE_UNHEALTHY_VERSION: "0.4.0",
+      FAKE_ROLLBACK_TAG_FAILS: "1",
+    });
+
+    expect(result.status).toBe(1);
+    expect(readStatus(fixture)).toMatchObject({ state: "failed" });
+    expect(readStatus(fixture)["message"]).toContain("Restoring the snapshot");
+    expect(dockerLog(fixture).some((line) => line === "start 0.3.0")).toBe(false);
+  });
+
+  it("rejects updates before pulling images when the admin API is disabled", () => {
+    const fixture = createFixture();
+    writeFileSync(join(fixture.deploy, ".env"), "ADMIN_API_PORT=3100\nADMIN_API_ENABLED=false\n");
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("ADMIN_API_ENABLED=false");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker pull"))).toBe(false);
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+  });
+
+  it("uses VE_RELEASES_API from .env and lets the process environment override it", () => {
+    const fixture = createFixture();
+    writeFileSync(
+      join(fixture.deploy, ".env"),
+      "ADMIN_API_PORT=3100\nVE_RELEASES_API=https://mirror.example/releases/latest\n",
+    );
+
+    const fromDotenv = runUpdate(fixture, ["--check"]);
+    expect(fromDotenv.status).toBe(0);
+    expect(dockerLog(fixture)).toContain("curl https://mirror.example/releases/latest");
+
+    writeFileSync(join(fixture.state, "log"), "");
+    const fromEnvironment = runUpdate(fixture, ["--check"], {
+      VE_RELEASES_API: "https://override.example/releases/latest",
+    });
+    expect(fromEnvironment.status).toBe(0);
+    expect(dockerLog(fixture)).toContain("curl https://override.example/releases/latest");
+  });
+
+  it("uses VE_UPDATE_REMOTE from .env and lets the process environment override it", () => {
+    const fixture = createFixture();
+    writeFileSync(join(fixture.deploy, ".env"), "ADMIN_API_PORT=3100\nVE_UPDATE_REMOTE=missing-remote\n");
+
+    const fromDotenv = runUpdate(fixture, ["0.4.0"]);
+    expect(fromDotenv.status).toBe(1);
+    expect(fromDotenv.output).toContain("not found on missing-remote");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+
+    const fromEnvironment = runUpdate(fixture, ["0.4.0"], { VE_UPDATE_REMOTE: "origin" });
+    expect(fromEnvironment.status).toBe(0);
+    expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
   });
 
   it("leaves the database alone when the rollback cannot remove the new orchestrator", () => {
@@ -380,6 +466,44 @@ describe("update.sh", () => {
     expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
   });
 
+  it("preserves an admin request when another updater holds the lock", () => {
+    const fixture = createFixture();
+    const request = join(fixture.deploy, "data", "update.request");
+    writeFileSync(request, "version=0.4.0\nrequested_by=admin\n");
+    writeFileSync(join(fixture.bin, "flock"), "#!/usr/bin/env bash\nexit 1\n");
+    chmodSync(join(fixture.bin, "flock"), 0o755);
+
+    const result = runUpdate(fixture, ["--from-request"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("Another update is already running.");
+    expect(existsSync(request)).toBe(true);
+  });
+
+  it("marks an admin request in progress before removing its request file", () => {
+    const fixture = createFixture();
+    const request = join(fixture.deploy, "data", "update.request");
+    const observedStatus = join(fixture.state, "status-before-request-removal");
+    writeFileSync(request, "version=0.4.0\nrequested_by=admin\n");
+    writeFileSync(
+      join(fixture.bin, "rm"),
+      `#!/usr/bin/env bash
+for target; do
+  if [[ "$target" == */update.request ]]; then
+    sed -n 's/^state=//p' "\${target%/*}/update.status" > "$FAKE_STATE/status-before-request-removal"
+  fi
+done
+exec /bin/rm "$@"
+`,
+    );
+    chmodSync(join(fixture.bin, "rm"), 0o755);
+
+    const result = runUpdate(fixture, ["--from-request"]);
+
+    expect(result.status, result.output).toBe(0);
+    expect(readFileSync(observedStatus, "utf8").trim()).toBe("preparing");
+  });
+
   it("refuses to update a checkout with local changes", () => {
     const fixture = createFixture();
     writeFileSync(join(fixture.deploy, "package.json"), "{}\n");
@@ -413,7 +537,7 @@ describe("update.sh", () => {
     expect(readStatus(fixture)).toMatchObject({ state: "rolled_back", from: "0.3.0", to: "0.4.0" });
     expect(readStatus(fixture)["message"]).toContain("database was left untouched");
     expect(readFileSync(join(fixture.deploy, "data", "virtual-engineer.db"), "utf8")).toBe("original\n");
-    expect(dockerLog(fixture).at(-1)).toBe("start 0.3.0");
+    expect(dockerLog(fixture).filter((line) => line.startsWith("start")).at(-1)).toBe("start 0.3.0");
   });
 
   it.skipIf(process.getuid?.() === 0)("keeps the live database when its backup is incomplete", () => {
