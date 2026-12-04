@@ -919,23 +919,50 @@ describe("OpenShell deployment contract", () => {
   });
 
   it("publishes release images under the names start.sh pulls, for every agent engine", () => {
+    const bake = readFileSync("docker-bake.hcl", "utf8");
     const workflow = readFileSync(".github/workflows/publish-images.yml", "utf8");
     const release = readFileSync(".github/workflows/release-please.yml", "utf8");
-    const catalog = runHelper('printf "%s " "${AGENT_ENGINE_CATALOG[@]}"').split(" ");
+    const catalog = runHelper('printf "%s " "${AGENT_ENGINE_CATALOG[@]}"').trim().split(" ");
     const orchestratorRepo = runHelper('printf "%s" "$DEFAULT_VE_IMAGE_REPO"');
     const agentRepo = runHelper('printf "%s" "$DEFAULT_VE_AGENT_IMAGE_REPO"');
-    const published = [...workflow.matchAll(/- image: (\S+)/g)].map((match) => `docker.io/savoirfairelinux/${match[1]}`);
+    const registry = /variable "REGISTRY" \{\s*default = "([^"]+)"/.exec(bake)?.[1];
+    const bakeEngines = /variable "AGENT_ENGINE_CATALOG" \{\s*default = (\[[^\]]*\])/.exec(bake)?.[1];
 
-    expect(workflow).toContain("REGISTRY: docker.io");
-    expect(workflow).toContain("NAMESPACE: savoirfairelinux");
-    const expected = [
-      `${orchestratorRepo}:1.0.0`,
-      ...catalog.map((engine) => runHelper('agent_engine_image "$1" "$2"', [`${agentRepo}:1.0.0`, engine])),
-    ].map((image) => image.replace(/:1\.0\.0$/, ""));
-    expect(published.sort()).toEqual(expected.sort());
-    expect(workflow).toContain("INSTALL_OPENSHELL=true");
+    expect(JSON.parse(bakeEngines ?? "[]")).toEqual(catalog);
+    expect(bake).toContain('tags       = ["${REGISTRY}/virtual-engineer:${VERSION}"]');
+    expect(`${registry}/virtual-engineer`).toBe(orchestratorRepo);
+    expect(bake).toContain('tags       = ["${REGISTRY}/virtual-engineer-workspace:${agent_tag(engine)}"]');
+    expect(`${registry}/virtual-engineer-workspace`).toBe(agentRepo);
+    expect(bake).toContain('result = engine == "copilot" ? VERSION : "${VERSION}-${engine}"');
+    expect(runHelper('published_agent_image "$1" 1.0.0 copilot', [agentRepo])).toBe(`${agentRepo}:1.0.0`);
+    expect(runHelper('published_agent_image "$1" 1.0.0 claude', [agentRepo])).toBe(`${agentRepo}:1.0.0-claude`);
+    expect(bake).toContain('INSTALL_OPENSHELL = "true"');
+    expect(workflow).toContain("uses: docker/bake-action@v6");
+    expect(workflow).toContain("source: .");
+    expect(workflow).toContain("files: docker-bake.hcl");
     expect(release).toContain("uses: ./.github/workflows/publish-images.yml");
     expect(release).toContain("if: needs.release-please.outputs.release_created == 'true'");
+  });
+
+  it("adds the agent worker last in every agent image target", () => {
+    const dockerfile = readFileSync("Dockerfile.agent", "utf8");
+    const catalog = runHelper('printf "%s " "${AGENT_ENGINE_CATALOG[@]}"').trim().split(" ");
+    const stages = new Map(
+      dockerfile.split(/^(?=FROM )/m).map((stage) => {
+        const instructions = stage.split("\n").filter((line) => line.trim() !== "" && !line.startsWith("#"));
+        return [/^FROM \S+ AS (\S+)/.exec(stage)?.[1] ?? "", instructions] as const;
+      }),
+    );
+
+    for (const engine of catalog) {
+      const target = engine === "copilot" ? "workspace" : engine;
+      expect(stages.get(target)?.[0], target).toBe(`FROM base AS ${target}`);
+      expect(stages.get(target)?.slice(-2), target).toEqual([
+        "COPY --link --from=worker-deps /deps/ /",
+        "COPY --link --from=worker-build /worker/ /",
+      ]);
+    }
+    expect(stages.get("base")?.join("\n")).not.toContain("agent-worker");
   });
 
   it("pulls instead of building in release-image mode", () => {

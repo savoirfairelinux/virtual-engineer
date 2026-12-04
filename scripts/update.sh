@@ -286,7 +286,7 @@ prefetch_images() {
   if [[ "$agent_base" != *@* ]]; then
     engines=$(resolve_agent_engines "$1" "$(dotenv_value "$ENV_FILE" AGENT_ENGINES)") || return 1
     for engine in $engines; do
-      images+=("$(agent_engine_image "${agent_repo}:${TARGET_VERSION}" "$engine")")
+      images+=("$(published_agent_image "$agent_repo" "$TARGET_VERSION" "$engine")")
     done
   fi
   for image in "${images[@]}"; do

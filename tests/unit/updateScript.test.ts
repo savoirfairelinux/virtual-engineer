@@ -267,6 +267,9 @@ describe("update.sh", () => {
     expect(firstImageCheck).toBeGreaterThanOrEqual(0);
     expect(stop).toBeGreaterThan(firstImageCheck);
     expect(start).toBeGreaterThan(stop);
+    const agentChecks = log.slice(0, stop).filter((line) => line.includes("image inspect docker.io/savoirfairelinux/virtual-engineer-workspace:"));
+    expect(agentChecks).toContain("docker image inspect docker.io/savoirfairelinux/virtual-engineer-workspace:0.4.0");
+    expect(agentChecks).toContain("docker image inspect docker.io/savoirfairelinux/virtual-engineer-workspace:0.4.0-claude");
     expect(log).toContain("docker tag virtual-engineer:latest virtual-engineer:ve-rollback");
     const backups = readdirSync(join(fixture.deploy, "data", "backups"));
     expect(backups).toHaveLength(1);

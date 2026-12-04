@@ -81,7 +81,7 @@ These launcher settings are not part of `AppConfig`:
 | `REVIEW_DIFF_TMPFS_SIZE` | `2g` | Size limit for the orchestrator's `/tmp/ve-review-diffs` tmpfs, shared by concurrent Gerrit diff fetches. Accepts a positive integer followed by `m` (MiB) or `g` (GiB); empty uses the default, zero and malformed values fail before startup side effects. |
 | `VE_IMAGE_TAG` | _(empty)_ | Release version (`X.Y.Z` or `vX.Y.Z`). When set, the launcher pulls the published orchestrator and agent-engine images for that release and tags them under the local names instead of building this checkout; an image already present is reused offline. `scripts/update.sh` sets it. Empty builds locally. |
 | `VE_IMAGE_REPO` | `docker.io/savoirfairelinux/virtual-engineer` | Orchestrator image repository for `VE_IMAGE_TAG`. |
-| `VE_AGENT_IMAGE_REPO` | `docker.io/savoirfairelinux/virtual-engineer-workspace` | Copilot agent image repository for `VE_IMAGE_TAG`; other engines use `<repo>-<engine>`. |
+| `VE_AGENT_IMAGE_REPO` | `docker.io/savoirfairelinux/virtual-engineer-workspace` | Agent image repository for `VE_IMAGE_TAG`, shared by every engine: Copilot is tagged `<version>`, other engines `<version>-<engine>`. |
 
 `scripts/update.sh` (see [architecture.md](architecture.md#deployment)) reads the
 same `.env` plus `VE_UPDATE_REMOTE` (Git remote with release tags, default

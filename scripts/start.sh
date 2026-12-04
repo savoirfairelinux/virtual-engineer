@@ -463,7 +463,7 @@ for engine in "${AGENT_ENGINES_TO_BUILD[@]}"; do
   # the image id for published images.
   if [[ -n "$VE_IMAGE_TAG" ]]; then
     use_published_image \
-      "$(agent_engine_image "${VE_AGENT_IMAGE_REPO}:${VE_IMAGE_TAG}" "$engine")" "$image" \
+      "$(published_agent_image "$VE_AGENT_IMAGE_REPO" "$VE_IMAGE_TAG" "$engine")" "$image" \
       || error "Could not pull the ${engine} agent image for release ${VE_IMAGE_TAG}."
     expected_marker="image:$(docker image inspect "$image" --format '{{.Id}}')"
   else

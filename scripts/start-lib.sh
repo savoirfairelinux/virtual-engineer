@@ -374,9 +374,20 @@ should_reuse_container() {
 
 # ─── Published release images ────────────────────────────────────────────────
 # With VE_IMAGE_TAG set, start.sh pulls release images instead of building
-# them. Keep in sync with .github/workflows/publish-images.yml.
+# them. Keep in sync with docker-bake.hcl.
 DEFAULT_VE_IMAGE_REPO="docker.io/savoirfairelinux/virtual-engineer"
 DEFAULT_VE_AGENT_IMAGE_REPO="docker.io/savoirfairelinux/virtual-engineer-workspace"
+
+# Prints the published image of an agent engine: every engine shares one
+# repository, tagged <version> for Copilot and <version>-<engine> otherwise.
+published_agent_image() {
+  local repo="$1" version="$2" engine="$3"
+  if [[ "$engine" == "copilot" ]]; then
+    printf '%s:%s\n' "$repo" "$version"
+  else
+    printf '%s:%s-%s\n' "$repo" "$version" "$engine"
+  fi
+}
 
 # Prints a release version without its leading "v"; rejects anything but X.Y.Z.
 normalize_release_version() {
