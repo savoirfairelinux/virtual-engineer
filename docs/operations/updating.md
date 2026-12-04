@@ -21,7 +21,12 @@ The update runs these steps:
 5. It checks out the release tag, sets `VE_IMAGE_TAG` in `.env`, and runs `start.sh`.
 6. It waits for `/health` and the new version.
 
-If anything fails after the orchestrator stops, the script removes the new orchestrator container, restores the database, `.env`, checkout, and images, then restarts the previous version with the images it ran (published release images or local builds). If Docker does not confirm the container is gone, the database is left as it is and the update reports the failure. Downgrades and checkouts with local changes are refused. Progress goes to `data/update.status` and `data/update.log`; the last three backups are kept.
+If anything fails after the orchestrator stops, the script removes the new orchestrator container, restores the database, `.env`, checkout, and images, then restarts the previous version with the images it ran (published release images or saved local images, without rebuilding from the checkout). If Docker does not confirm the container is gone, the database is left as it is and the update reports the failure. Updates require `ADMIN_API_ENABLED=true` so `/health` can verify both versions. Downgrades and checkouts with local changes are refused. Progress goes to `data/update.status` and `data/update.log`; the last three backups are kept.
+
+`VE_RELEASES_API`, `VE_UPDATE_REMOTE`, `VE_UPDATE_HEALTH_TIMEOUT`, and
+`VE_UPDATE_KEEP_BACKUPS` can be set in `.env`; matching shell environment
+values take precedence. `VE_RELEASES_API` is also used by the Admin Updates
+panel so both update paths check the same release source.
 
 After an update the checkout is on the release tag. To return to building from a branch, remove `VE_IMAGE_TAG` from `.env`, check out the branch, and run `./scripts/start.sh`.
 

@@ -87,7 +87,9 @@ These launcher settings are not part of `AppConfig`:
 same `.env` plus `VE_UPDATE_REMOTE` (Git remote with release tags, default
 `origin`), `VE_UPDATE_HEALTH_TIMEOUT` (seconds, default 300),
 `VE_UPDATE_KEEP_BACKUPS` (default 3) and `VE_RELEASES_API` (latest-release
-endpoint, default the GitHub API).
+endpoint, default the GitHub API). `VE_RELEASES_API` also configures the
+release checker used by the Admin API and Updates panel; shell environment
+values override `.env` for the host updater.
 
 This remains RAM-backed storage (potentially swapped), not a disk quota. Size it
 for available memory and concurrent reviews; Git shallow fetches can still be

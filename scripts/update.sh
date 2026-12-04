@@ -18,7 +18,7 @@
 # database, .env, Git checkout and images are restored and the previous version
 # restarted.
 #
-# Optional environment variables:
+# Optional environment variables (shell values override matching entries in .env):
 #   DATA_DIR                   (default: ./data)
 #   VE_UPDATE_REMOTE           Git remote holding release tags (default: origin)
 #   VE_UPDATE_HEALTH_TIMEOUT   seconds to wait for /health (default: 300)
@@ -36,10 +36,14 @@ info()  { echo "[INFO]  $*"; }
 warn()  { echo "[WARN]  $*" >&2; }
 
 ENV_FILE="$ROOT_DIR/.env"
-RELEASES_API="${VE_RELEASES_API:-https://api.github.com/repos/savoirfairelinux/virtual-engineer/releases/latest}"
-REMOTE="${VE_UPDATE_REMOTE:-origin}"
-HEALTH_TIMEOUT="${VE_UPDATE_HEALTH_TIMEOUT:-300}"
-KEEP_BACKUPS="${VE_UPDATE_KEEP_BACKUPS:-3}"
+RELEASES_API=$(dotenv_value "$ENV_FILE" VE_RELEASES_API)
+RELEASES_API="${RELEASES_API:-https://api.github.com/repos/savoirfairelinux/virtual-engineer/releases/latest}"
+REMOTE=$(dotenv_value "$ENV_FILE" VE_UPDATE_REMOTE)
+REMOTE="${REMOTE:-origin}"
+HEALTH_TIMEOUT=$(dotenv_value "$ENV_FILE" VE_UPDATE_HEALTH_TIMEOUT)
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"
+KEEP_BACKUPS=$(dotenv_value "$ENV_FILE" VE_UPDATE_KEEP_BACKUPS)
+KEEP_BACKUPS="${KEEP_BACKUPS:-3}"
 SERVICE_NAME="virtual-engineer-updater"
 
 CURRENT_VERSION=""
@@ -231,7 +235,8 @@ restore_snapshot() {
     if [[ -f "$marker" ]]; then cp -p "$marker" "$data_dir/" || return 1; fi
   done
   for image in "${ROLLBACK_IMAGES[@]}"; do
-    docker tag "$(rollback_image_tag "$image")" "$image" || warn "Could not restore ${image}."
+    docker tag "$(rollback_image_tag "$image")" "$image" \
+      || { warn "Could not restore ${image}."; return 1; }
   done
   git -C "$ROOT_DIR" checkout --quiet "$PREVIOUS_REF" || return 1
 }
@@ -241,7 +246,7 @@ start_previous_version() {
   if [[ -n "$PREVIOUS_IMAGE_TAG" ]]; then
     VE_IMAGE_TAG="$PREVIOUS_IMAGE_TAG" ./scripts/start.sh
   else
-    env -u VE_IMAGE_TAG ./scripts/start.sh
+    env -u VE_IMAGE_TAG VE_ROLLBACK_REUSE_IMAGES=1 ./scripts/start.sh
   fi
 }
 
@@ -311,11 +316,15 @@ adopt_orchestrator_ssh_agent() {
 }
 
 run_update() {
-  local data_dir="$1" host port url state was_running=0 stopped=1 running_label
+  local data_dir="$1" host port url state was_running=0 stopped=1 running_label admin_api_enabled
 
   [[ -f "$ENV_FILE" ]] || fail "Missing ${ENV_FILE}; run ./scripts/start.sh once first."
   git -C "$ROOT_DIR" diff --quiet HEAD -- \
     || fail "The checkout has local changes to tracked files; commit or stash them first."
+  admin_api_enabled=$(dotenv_value "$ENV_FILE" ADMIN_API_ENABLED)
+  if [[ "${admin_api_enabled,,}" == "false" ]]; then
+    fail "ADMIN_API_ENABLED=false disables the /health endpoint required to verify updates."
+  fi
   adopt_orchestrator_ssh_agent
 
   set_status preparing "Fetching release v${TARGET_VERSION}..."
@@ -401,7 +410,7 @@ main() {
 
   exec 9>"$data_dir/.update.lock"
   flock -n 9 || { echo "[ERROR] Another update is already running." >&2; return 1; }
-  exec > >(tee "$data_dir/update.log") 2>&1
+  exec > >(tee "$data_dir/update.log" 9>&-) 2>&1
 
   STATUS_PATH="$data_dir/$UPDATE_STATUS_FILE"
   CURRENT_VERSION=$(running_version)
@@ -421,7 +430,7 @@ main() {
   if [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_lt "$TARGET_VERSION" "$CURRENT_VERSION"; then
     fail "Refusing to downgrade from ${CURRENT_VERSION} to ${TARGET_VERSION}: the database may already use newer migrations. Restore a backup from ${data_dir}/backups instead."
   fi
-  run_update "$data_dir"
+  (exec 9>&-; run_update "$data_dir")
 }
 
 main "$@"; exit $?

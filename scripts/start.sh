@@ -469,6 +469,19 @@ for engine in "${AGENT_ENGINES_TO_BUILD[@]}"; do
   else
     expected_marker="$AGENT_HASH"
   fi
+  if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+    docker image inspect "$image" >/dev/null 2>&1 \
+      || error "Saved rollback agent image ${image} is unavailable."
+    if [[ "$OPENSHELL_COMPUTE_DRIVER" != "docker" ]] \
+       && ! agent_image_present_in_k3s "$image"; then
+      info "Importing saved rollback image ${image} into k3s containerd..."
+      if ! docker save "$image" | sudo k3s ctr -n k8s.io images import - >/dev/null; then
+        error "Could not import saved rollback agent image ${image} into k3s."
+      fi
+    fi
+    info "Reusing saved rollback agent image ${image}."
+    continue
+  fi
   if [[ "$(cat "$marker" 2>/dev/null || true)" == "$expected_marker" ]] \
      && agent_image_present_in_runtime "$image"; then
     info "Agent image ${image} up to date — skipping build."
@@ -530,7 +543,11 @@ ORCH_HASH=$(printf '%s\n%s\n%s\n%s\n' "$OPENSHELL_VERSION" "$OPENSHELL_INSTALLER
   tsconfig.json tsconfig.admin-ui.json tsconfig.admin-ui-tests.json vite.admin.config.ts)" \
   | sha256sum | cut -d' ' -f1)
 ORCH_MARKER="${DATA_DIR}/.orchestrator-image-hash"
-if [[ -n "$VE_IMAGE_TAG" ]]; then
+if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+  docker image inspect virtual-engineer:latest >/dev/null 2>&1 \
+    || error "Saved rollback orchestrator image virtual-engineer:latest is unavailable."
+  info "Reusing saved rollback orchestrator image."
+elif [[ -n "$VE_IMAGE_TAG" ]]; then
   use_published_image "${VE_IMAGE_REPO}:${VE_IMAGE_TAG}" virtual-engineer:latest \
     || error "Could not pull the orchestrator image for release ${VE_IMAGE_TAG}."
   # A non-hash marker forces a rebuild if this checkout later returns to local builds.

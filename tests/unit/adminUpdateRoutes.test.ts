@@ -138,6 +138,25 @@ describe("release checker", () => {
     return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   }
 
+  it("uses VE_RELEASES_API when no explicit release URL is supplied", async () => {
+    const previousUrl = process.env["VE_RELEASES_API"];
+    const releaseUrl = "https://mirror.example/releases/latest";
+    const releasePage = "https://mirror.example/releases/v0.4.0";
+    process.env["VE_RELEASES_API"] = releaseUrl;
+    const fetchImpl = vi.fn(async () => response(200, {
+      tag_name: "v0.4.0", html_url: releasePage,
+    }));
+
+    try {
+      const result = await createReleaseChecker({ fetch: fetchImpl as unknown as typeof fetch }).latest();
+      expect(fetchImpl).toHaveBeenCalledWith(releaseUrl, expect.any(Object));
+      expect(result.release?.url).toBe(releasePage);
+    } finally {
+      if (previousUrl === undefined) delete process.env["VE_RELEASES_API"];
+      else process.env["VE_RELEASES_API"] = previousUrl;
+    }
+  });
+
   it("caches the latest release and refreshes on demand", async () => {
     let now = 0;
     const fetchImpl = vi.fn(async () => response(200, {
@@ -167,12 +186,13 @@ describe("release checker", () => {
     const result = await checker.latest();
 
     expect(result.release?.version).toBe("0.4.0");
-    expect(result.error).toMatch(/Could not reach GitHub/);
+    expect(result.error).toMatch(/Could not reach the configured release source/);
   });
 
   it.each([
     { tag_name: "latest", html_url: "https://github.com/x" },
-    { tag_name: "v1.2.3", html_url: "https://evil.example/v1.2.3" },
+    { tag_name: "v1.2.3", html_url: "http://mirror.example/v1.2.3" },
+    { tag_name: "v1.2.3", html_url: "https://user:pass@mirror.example/v1.2.3" },
   ])("rejects an unexpected release payload %#", async (body) => {
     const checker = createReleaseChecker({ fetch: (async () => response(200, body)) as unknown as typeof fetch });
     expect(await checker.latest()).toMatchObject({ release: null, error: expect.any(String) });

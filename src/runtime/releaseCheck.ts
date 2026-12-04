@@ -38,13 +38,19 @@ function parseRelease(body: unknown): ReleaseInfo | null {
   const { tag_name: tag, html_url: url, published_at: publishedAt } = body as Record<string, unknown>;
   if (typeof tag !== "string") return null;
   const version = tag.replace(/^v/, "");
-  if (!isReleaseVersion(version) || typeof url !== "string" || !url.startsWith("https://github.com/")) return null;
+  if (!isReleaseVersion(version) || typeof url !== "string") return null;
+  try {
+    const releaseUrl = new URL(url);
+    if (releaseUrl.protocol !== "https:" || !releaseUrl.hostname || releaseUrl.username || releaseUrl.password) return null;
+  } catch {
+    return null;
+  }
   return { version, url, publishedAt: typeof publishedAt === "string" ? publishedAt : undefined };
 }
 
 export function createReleaseChecker(options: ReleaseCheckerOptions = {}): ReleaseChecker {
   const fetchImpl = options.fetch ?? fetch;
-  const url = options.url ?? LATEST_RELEASE_URL;
+  const url = options.url ?? (process.env["VE_RELEASES_API"] || LATEST_RELEASE_URL);
   const now = options.now ?? Date.now;
   let cached: ReleaseCheckResult | undefined;
   let inFlight: Promise<ReleaseCheckResult> | undefined;
@@ -63,7 +69,7 @@ export function createReleaseChecker(options: ReleaseCheckerOptions = {}): Relea
       log.warn({ err }, "could not check for a newer release");
       return {
         release: cached?.release ?? null,
-        error: "Could not reach GitHub to check for releases.",
+        error: "Could not reach the configured release source.",
         checkedAt: now(),
       };
     }
