@@ -16,7 +16,7 @@
 # the layers that changed.
 
 variable "REGISTRY" {
-  default = "docker.io/savoirfairelinux"
+  default = "docker.io/sflinux"
 }
 
 variable "VERSION" {

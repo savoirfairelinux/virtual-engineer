@@ -2,7 +2,7 @@
 
 Move a `start.sh` deployment to a new release, from the host or from System settings.
 
-Every release publishes ready-built images to Docker Hub, so an update pulls images instead of rebuilding them. The orchestrator is `savoirfairelinux/virtual-engineer:<version>`; the agent images share `savoirfairelinux/virtual-engineer-workspace`, tagged `<version>` for Copilot and `<version>-<engine>` for the other engines. Only the engines the deployment uses are pulled, and only the layers a release changed are downloaded.
+Every release publishes ready-built images to Docker Hub, so an update pulls images instead of rebuilding them. The orchestrator is `sflinux/virtual-engineer:<version>`; the agent images share `sflinux/virtual-engineer-workspace`, tagged `<version>` for Copilot and `<version>-<engine>` for the other engines. Only the engines the deployment uses are pulled, and only the layers a release changed are downloaded.
 
 ## From the host
 

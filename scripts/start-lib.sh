@@ -375,8 +375,8 @@ should_reuse_container() {
 # ─── Published release images ────────────────────────────────────────────────
 # With VE_IMAGE_TAG set, start.sh pulls release images instead of building
 # them. Keep in sync with docker-bake.hcl.
-DEFAULT_VE_IMAGE_REPO="docker.io/savoirfairelinux/virtual-engineer"
-DEFAULT_VE_AGENT_IMAGE_REPO="docker.io/savoirfairelinux/virtual-engineer-workspace"
+DEFAULT_VE_IMAGE_REPO="docker.io/sflinux/virtual-engineer"
+DEFAULT_VE_AGENT_IMAGE_REPO="docker.io/sflinux/virtual-engineer-workspace"
 
 # Prints the published image of an agent engine: every engine shares one
 # repository, tagged <version> for Copilot and <version>-<engine> otherwise.

@@ -19,7 +19,7 @@
 #   VE_IMAGE_TAG   release version (e.g. 0.4.0): pull published images instead
 #                  of building from this checkout (set by scripts/update.sh)
 #   VE_IMAGE_REPO / VE_AGENT_IMAGE_REPO  published image repositories
-#                  (default: docker.io/savoirfairelinux/virtual-engineer[-workspace])
+#                  (default: docker.io/sflinux/virtual-engineer[-workspace])
 #   K3S_KUBECONFIG (default: /etc/rancher/k3s/k3s.yaml)  k3s admin kubeconfig path
 #   OPENSHELL_OIDC_ISSUER external Keycloak realm issuer URL; omit with the
 #     client secret to use the managed local Keycloak
