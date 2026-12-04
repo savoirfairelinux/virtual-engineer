@@ -237,6 +237,50 @@ describe("start.sh agent engine selection", () => {
 
 describe("start.sh helpers", () => {
   it.each([
+    { value: "0.4.0", expected: "0.4.0" },
+    { value: "v1.12.3", expected: "1.12.3" },
+  ])("normalizes release version $value", ({ value, expected }) => {
+    expect(runHelper('normalize_release_version "$1"', [value])).toBe(expected);
+  });
+
+  it.each(["", "latest", "1.2", "01.2.3", "1.2.3-rc.1", "1.2.3;id", "../1.2.3"])(
+    "rejects a release version that is not an immutable X.Y.Z tag: '%s'",
+    (value) => {
+      expect(() => runHelper('normalize_release_version "$1" 2>/dev/null', [value])).toThrow();
+    },
+  );
+
+  it.each([
+    { present: true, pullFails: false, expected: ["image inspect repo/ve:1.0.0", "tag repo/ve:1.0.0 ve:latest"] },
+    { present: false, pullFails: false, expected: ["image inspect repo/ve:1.0.0", "pull repo/ve:1.0.0", "tag repo/ve:1.0.0 ve:latest"] },
+    { present: false, pullFails: true, expected: ["image inspect repo/ve:1.0.0", "pull repo/ve:1.0.0"] },
+  ])("reuses a local release image and pulls only when missing (present=$present, pullFails=$pullFails)", ({ present, pullFails, expected }) => {
+    const binDir = mkdtempSync(join(tmpdir(), "ve-start-bin-"));
+    tempDirs.push(binDir);
+    const logFile = join(binDir, "docker.log");
+    writeFileSync(
+      join(binDir, "docker"),
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${logFile}"
+case "$1" in
+  image) exit ${present ? 0 : 1} ;;
+  pull) exit ${pullFails ? 1 : 0} ;;
+esac
+`,
+    );
+    chmodSync(join(binDir, "docker"), 0o755);
+    const run = (): string => runHelper(
+      'use_published_image repo/ve:1.0.0 ve:latest && printf ok',
+      [],
+      { PATH: `${binDir}:${process.env["PATH"] ?? ""}` },
+    );
+
+    if (pullFails) expect(run).toThrow();
+    else expect(run()).toMatch(/ok$/);
+    expect(readFileSync(logFile, "utf8").trim().split("\n")).toEqual(expected);
+  });
+
+  it.each([
     { value: "", expected: "2g" },
     { value: "512m", expected: "512m" },
     { value: "4g", expected: "4g" },
@@ -872,6 +916,69 @@ describe("OpenShell deployment contract", () => {
 
     expect(calculateHash("abc1234")).toBe(calculateHash("abc1234"));
     expect(calculateHash("def5678")).not.toBe(calculateHash("abc1234"));
+  });
+
+  it("publishes release images under the names start.sh pulls, for every agent engine", () => {
+    const bake = readFileSync("docker-bake.hcl", "utf8");
+    const workflow = readFileSync(".github/workflows/publish-images.yml", "utf8");
+    const release = readFileSync(".github/workflows/release-please.yml", "utf8");
+    const catalog = runHelper('printf "%s " "${AGENT_ENGINE_CATALOG[@]}"').trim().split(" ");
+    const orchestratorRepo = runHelper('printf "%s" "$DEFAULT_VE_IMAGE_REPO"');
+    const agentRepo = runHelper('printf "%s" "$DEFAULT_VE_AGENT_IMAGE_REPO"');
+    const registry = /variable "REGISTRY" \{\s*default = "([^"]+)"/.exec(bake)?.[1];
+    const bakeEngines = /variable "AGENT_ENGINE_CATALOG" \{\s*default = (\[[^\]]*\])/.exec(bake)?.[1];
+
+    expect(JSON.parse(bakeEngines ?? "[]")).toEqual(catalog);
+    expect(bake).toContain('tags       = ["${REGISTRY}/virtual-engineer:${VERSION}"]');
+    expect(`${registry}/virtual-engineer`).toBe(orchestratorRepo);
+    expect(bake).toContain('tags       = ["${REGISTRY}/virtual-engineer-workspace:${agent_tag(engine)}"]');
+    expect(`${registry}/virtual-engineer-workspace`).toBe(agentRepo);
+    expect(bake).toContain('result = engine == "copilot" ? VERSION : "${VERSION}-${engine}"');
+    expect(runHelper('published_agent_image "$1" 1.0.0 copilot', [agentRepo])).toBe(`${agentRepo}:1.0.0`);
+    expect(runHelper('published_agent_image "$1" 1.0.0 claude', [agentRepo])).toBe(`${agentRepo}:1.0.0-claude`);
+    expect(bake).toContain('INSTALL_OPENSHELL = "true"');
+    expect(workflow).toContain("uses: docker/bake-action@v6");
+    expect(workflow).toContain("source: .");
+    expect(workflow).toContain("files: docker-bake.hcl");
+    expect(release).toContain("uses: ./.github/workflows/publish-images.yml");
+    expect(release).toContain("if: needs.release-please.outputs.release_created == 'true'");
+  });
+
+  it("adds the agent worker last in every agent image target", () => {
+    const dockerfile = readFileSync("Dockerfile.agent", "utf8");
+    const catalog = runHelper('printf "%s " "${AGENT_ENGINE_CATALOG[@]}"').trim().split(" ");
+    const stages = new Map(
+      dockerfile.split(/^(?=FROM )/m).map((stage) => {
+        const instructions = stage.split("\n").filter((line) => line.trim() !== "" && !line.startsWith("#"));
+        return [/^FROM \S+ AS (\S+)/.exec(stage)?.[1] ?? "", instructions] as const;
+      }),
+    );
+
+    for (const engine of catalog) {
+      const target = engine === "copilot" ? "workspace" : engine;
+      expect(stages.get(target)?.[0], target).toBe(`FROM base AS ${target}`);
+      expect(stages.get(target)?.slice(-2), target).toEqual([
+        "COPY --link --from=worker-deps /deps/ /",
+        "COPY --link --from=worker-build /worker/ /",
+      ]);
+    }
+    expect(stages.get("base")?.join("\n")).not.toContain("agent-worker");
+  });
+
+  it("pulls instead of building in release-image mode", () => {
+    const script = readFileSync("scripts/start.sh", "utf8");
+
+    expect(script).toContain('if [[ -z "$VE_IMAGE_TAG" ]]; then\n    info "Building agent image ${image}..."');
+    expect(script).toContain('use_published_image "${VE_IMAGE_REPO}:${VE_IMAGE_TAG}" virtual-engineer:latest');
+  });
+
+  it("reuses saved local images in rollback mode", () => {
+    const script = readFileSync("scripts/start.sh", "utf8");
+
+    expect(script).toContain('if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then');
+    expect(script).toContain("Saved rollback agent image ${image} is unavailable.");
+    expect(script).toContain("Saved rollback orchestrator image virtual-engineer:latest is unavailable.");
+    expect(script).toContain("Reusing saved rollback orchestrator image.");
   });
 
   it("stamps the orchestrator image with version, commit, and build date", () => {
