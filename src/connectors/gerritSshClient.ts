@@ -444,7 +444,7 @@ export class GerritSshClient {
     // posting a fresh resolved comment if the lookup is unavailable or finds nothing.
     const replyIds = await this.lookupCommentIdsForReply(info.url, info.number, patchset);
 
-    const commentsByFile: Record<string, Array<{ message: string; line?: number; unresolved: boolean; in_reply_to?: string }>> = {};
+    const commentsByFile: Record<string, Array<{ message: string; line?: number; unresolved: boolean; in_reply_to?: string; is_ai: true }>> = {};
     for (const comment of comments) {
       const key = comment.filePath ?? "/PATCHSET_LEVEL";
       if (!commentsByFile[key]) commentsByFile[key] = [];
@@ -454,6 +454,7 @@ export class GerritSshClient {
         ...(comment.line !== undefined ? { line: comment.line } : {}),
         unresolved: false,
         ...(inReplyTo !== undefined ? { in_reply_to: inReplyTo } : {}),
+        is_ai: true,
       });
     }
 

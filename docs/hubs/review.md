@@ -29,5 +29,6 @@ webhook / Gerrit stream-event / review-assignment poll
 - Routing is integration-scoped end to end, so two review integrations cannot collide on one change number.
 - Review runs download nothing, so review-time edits are discarded.
 - A follow-up patchset re-enters `REVIEW_RUNNING` from `REVIEW_WATCHING` instead of creating a second task.
+- On Gerrit 3.15 and later, VE's comments, replies, and votes carry Gerrit's AI marker. On any Gerrit version, when a human answers a VE thread with the one-click **Disagree**, **Done**, or **Ack** reply, VE treats the thread as closed and does not reply.
 
 See also [First review project](../start/first-review.md), [Tune review output](../guides/tune-review.md), [prompts](../concepts/prompts.md).

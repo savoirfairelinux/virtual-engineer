@@ -713,10 +713,11 @@ describe("GerritSshClient", () => {
       expect(reviewCall.args).toContain("42,2");
 
       const input = JSON.parse(reviewCall.stdinData) as {
-        comments: Record<string, Array<{ unresolved: boolean }>>;
+        comments: Record<string, Array<{ unresolved: boolean; is_ai?: boolean }>>;
       };
       expect(input.comments["src/main.ts"]).toHaveLength(2);
       expect(input.comments["src/main.ts"]?.[0]?.unresolved).toBe(false);
+      expect(input.comments["src/main.ts"]?.every((c) => c.is_ai === true)).toBe(true);
     });
 
     it("is a no-op when comments array is empty", async () => {
