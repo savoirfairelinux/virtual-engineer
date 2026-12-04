@@ -58,15 +58,27 @@ export interface GerritDiscussionComment {
   isOwn: boolean;
   /** Comment body (preamble stripped for change-level messages). */
   message: string;
-  /** File path for inline comments, or null for change-level messages. */
+  /** File path for inline comments, or null for change-level and patchset-level comments. */
   file: string | null;
+  /** True when Gerrit anchored this inline comment to /PATCHSET_LEVEL. */
+  patchsetLevel?: boolean;
   /** 1-based line for inline comments, or null. */
   line: number | null;
   /** Patchset the comment belongs to (0 for change-level messages). */
   patchSet: number;
-  /** Comment timestamp in epoch milliseconds. */
-  timestampMs: number;
+  /**
+   * Comment timestamp in epoch milliseconds, or null for inline comments: SSH
+   * omits it there, but returns each line's comments in chronological order.
+   */
+  timestampMs: number | null;
 }
+
+/**
+ * Inline comments as Gerrit's SSH query really emits them (PatchSetCommentAttribute):
+ * only file, line, reviewer and message, sorted by file, patchset, side, line, then
+ * write time.
+ */
+const SshInlineCommentSchema = SshCommentSchema.extend({ timestamp: z.number().optional() });
 
 /** Strip the "Patch Set N: [label]\n\n" preamble Gerrit prepends to every review message. */
 export const PREAMBLE_RE = /^Patch Set \d+:[^\n]*\n\n/;
@@ -434,7 +446,7 @@ export class GerritSshClient {
     // posting a fresh resolved comment if the lookup is unavailable or finds nothing.
     const replyIds = await this.lookupCommentIdsForReply(info.url, info.number, patchset);
 
-    const commentsByFile: Record<string, Array<{ message: string; line?: number; unresolved: boolean; in_reply_to?: string }>> = {};
+    const commentsByFile: Record<string, Array<{ message: string; line?: number; unresolved: boolean; in_reply_to?: string; is_ai: true }>> = {};
     for (const comment of comments) {
       const key = comment.filePath ?? "/PATCHSET_LEVEL";
       if (!commentsByFile[key]) commentsByFile[key] = [];
@@ -444,6 +456,7 @@ export class GerritSshClient {
         ...(comment.line !== undefined ? { line: comment.line } : {}),
         unresolved: false,
         ...(inReplyTo !== undefined ? { in_reply_to: inReplyTo } : {}),
+        is_ai: true,
       });
     }
 
@@ -522,19 +535,22 @@ export class GerritSshClient {
     for (const row of rows) {
       const record = row as Record<string, unknown>;
 
-      const rawComments = (record["currentPatchSet"] as Record<string, unknown> | undefined)?.["comments"];
+      const currentPatchSet = record["currentPatchSet"] as Record<string, unknown> | undefined;
+      const currentPatchSetNumber = typeof currentPatchSet?.["number"] === "number" ? currentPatchSet["number"] : 0;
+      const rawComments = currentPatchSet?.["comments"];
       if (Array.isArray(rawComments)) {
         for (const raw of rawComments) {
-          const c = SshCommentSchema.safeParse(raw);
+          const c = SshInlineCommentSchema.safeParse(raw);
           if (!c.success) continue;
           result.push({
             author: c.data.reviewer?.username ?? c.data.reviewer?.email ?? c.data.reviewer?.name ?? "unknown",
             isOwn: c.data.reviewer?.username === this.config.user,
             message: c.data.message,
             file: c.data.file && c.data.file !== "/PATCHSET_LEVEL" ? c.data.file : null,
+            ...(c.data.file === "/PATCHSET_LEVEL" ? { patchsetLevel: true } : {}),
             line: c.data.line ?? null,
-            patchSet: c.data.patchSet ?? 0,
-            timestampMs: c.data.timestamp * 1000,
+            patchSet: c.data.patchSet ?? currentPatchSetNumber,
+            timestampMs: c.data.timestamp !== undefined ? c.data.timestamp * 1000 : null,
           });
         }
       }

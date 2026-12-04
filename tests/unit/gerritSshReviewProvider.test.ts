@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { makeExternalChangeId } from "../../src/interfaces.js";
 import type { InlineReviewComment } from "../../src/interfaces.js";
+import type { GerritDiscussionComment } from "../../src/connectors/gerritSshClient.js";
 
 // ─── GerritSshClient mock ─────────────────────────────────────────────────────
 
@@ -679,6 +680,29 @@ describe("GerritSshReviewProvider", () => {
       expect((fileComments[1] as Record<string, unknown>)["message"]).toBe("Line 20: Consider refactoring");
     });
 
+    it("marks the vote and every inline comment as AI-generated", async () => {
+      mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
+      mockReviewJson.mockResolvedValueOnce(undefined);
+
+      await makeProvider().postReviewWithComments(
+        CHANGE_ID,
+        3,
+        [
+          { file: "src/main.ts", line: 10, message: "Use const here", severity: "warning" },
+          { file: "src/util.ts", line: 0, message: "File note", severity: "suggestion" },
+        ],
+        "Summary",
+        -1,
+      );
+
+      const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
+      expect(input["is_ai"]).toBe(true);
+      const grouped = input["comments"] as Record<string, Array<Record<string, unknown>>>;
+      const all = Object.values(grouped).flat();
+      expect(all).toHaveLength(2);
+      expect(all.every((c) => c["is_ai"] === true)).toBe(true);
+    });
+
     it("posts a neutral review with a zero Code-Review label", async () => {
       mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
       mockReviewJson.mockResolvedValueOnce(undefined);
@@ -708,6 +732,24 @@ describe("GerritSshReviewProvider", () => {
       const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
       expect(input["message"]).toBe("LGTM");
       expect(input["comments"]).toBeUndefined();
+    });
+
+    it("marks inline comments as AI-generated without a vote flag", async () => {
+      mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
+      mockReviewJson.mockResolvedValueOnce(undefined);
+
+      await makeProvider().postReviewComments(
+        CHANGE_ID,
+        3,
+        [{ file: "src/main.ts", line: 4, message: "Leak", severity: "error" }],
+        "",
+      );
+
+      const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
+      expect(input["is_ai"]).toBeUndefined();
+      expect((input["comments"] as Record<string, unknown[]>)["src/main.ts"]).toEqual([
+        { line: 4, message: "[error] Line 4: Leak", unresolved: true, is_ai: true },
+      ]);
     });
   });
 
@@ -784,6 +826,7 @@ describe("GerritSshReviewProvider", () => {
       const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
       expect(input["labels"]).toEqual({ "Code-Review": -1 });
       expect(input["message"]).toBe("Needs work");
+      expect(input["is_ai"]).toBe(true);
     });
   });
 
@@ -835,6 +878,92 @@ describe("GerritSshReviewProvider", () => {
       expect(change?.comments[0]?.author).toBe("bob");
     });
 
+    const inlineThread = (lastAuthor: string, lastIsOwn: boolean, lastMessage: string): GerritDiscussionComment[] => [
+      { author: "ve-bot", isOwn: true, message: "[warning] Line 5: Possible leak", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 1000 },
+      { author: lastAuthor, isOwn: lastIsOwn, message: lastMessage, file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 2000 },
+    ];
+
+    it.each(["Disagree.", "Done", "Ack", "Acknowledged", "Fix applied.", "  Done\n"])(
+      "treats a human %j quick reply as closing the thread",
+      async (reply) => {
+        mockGetDiscussionComments.mockResolvedValueOnce(inlineThread("alice", false, reply));
+
+        const [thread] = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+        expect(thread?.resolved).toBe(true);
+      },
+    );
+
+    it.each([
+      ["a human reply with reasoning", "alice", false, "Disagree: the buffer is freed in close()."],
+      ["VE's own quick-reply text", "ve-bot", true, "Done"],
+    ])("keeps the thread open for %s", async (_label, author, isOwn, message) => {
+      mockGetDiscussionComments.mockResolvedValueOnce(inlineThread(author, isOwn, message));
+
+      const [thread] = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(thread?.resolved).toBe(false);
+    });
+
+    it("reopens a thread when a human comments after a closing quick reply", async () => {
+      mockGetDiscussionComments.mockResolvedValueOnce([
+        ...inlineThread("alice", false, "Disagree."),
+        { author: "bob", isOwn: false, message: "Why is this safe?", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 3000 },
+      ]);
+
+      const [thread] = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(thread?.resolved).toBe(false);
+    });
+
+    it("keeps Gerrit's chronological order for SSH inline comments without timestamps", async () => {
+      mockGetDiscussionComments.mockResolvedValueOnce([
+        { author: "ve-bot", isOwn: true, message: "[warning] Leak", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: null },
+        { author: "alice", isOwn: false, message: "Disagree.", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: null },
+      ]);
+
+      const [thread] = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(thread?.comments.map((c) => c.message)).toEqual(["[warning] Leak", "Disagree."]);
+      expect(thread?.resolved).toBe(true);
+    });
+
+    it("keeps patchset-level replies separate from dated change messages", async () => {
+      mockGetDiscussionComments.mockResolvedValueOnce([
+        {
+          author: "ve-bot",
+          isOwn: true,
+          message: "Review summary.",
+          file: null,
+          line: null,
+          patchSet: 3,
+          timestampMs: 1000,
+        },
+        {
+          author: "alice",
+          isOwn: false,
+          message: "Disagree.",
+          file: null,
+          line: null,
+          patchSet: 3,
+          timestampMs: null,
+          patchsetLevel: true,
+        },
+      ]);
+
+      const threads = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(threads).toHaveLength(2);
+      expect(threads.find((thread) => thread.threadId === "gerrit-change")).toMatchObject({
+        resolved: false,
+        comments: [{ message: "Review summary.", isOwn: true }],
+      });
+      expect(threads.find((thread) => thread.threadId === "gerrit-patchset")).toMatchObject({
+        resolved: true,
+        comments: [{ message: "Disagree.", isOwn: false }],
+      });
+    });
+
     it("postThreadReply posts a change message for the change-level thread", async () => {
       mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
       mockReviewJson.mockResolvedValueOnce(undefined);
@@ -843,7 +972,24 @@ describe("GerritSshReviewProvider", () => {
 
       const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
       expect(input["message"]).toBe("Thanks for the note.");
+      expect(input["is_ai"]).toBe(true);
       expect(input["comments"]).toBeUndefined();
+    });
+
+    it("postThreadReply posts a patchset-level comment at Gerrit's patchset anchor", async () => {
+      mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
+      mockReviewJson.mockResolvedValueOnce(undefined);
+
+      await makeProvider().postThreadReply(CHANGE_ID, 3, "gerrit-patchset", "Patchset-level reply.");
+
+      const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<
+        string,
+        Record<string, Array<{ message: string; unresolved: boolean; is_ai: boolean }>> | unknown
+      >;
+      expect(input["comments"]).toEqual({
+        "/PATCHSET_LEVEL": [{ message: "Patchset-level reply.", unresolved: false, is_ai: true }],
+      });
+      expect(input["message"]).toBeUndefined();
     });
 
     it("postThreadReply posts an inline comment for a file:line thread", async () => {
@@ -854,7 +1000,7 @@ describe("GerritSshReviewProvider", () => {
 
       const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
       const grouped = input["comments"] as Record<string, Array<{ line: number; message: string }>>;
-      expect(grouped["src/a.ts"]).toEqual([{ line: 5, message: "Inline reply.", unresolved: false }]);
+      expect(grouped["src/a.ts"]).toEqual([{ line: 5, message: "Inline reply.", unresolved: false, is_ai: true }]);
       expect(input["message"]).toBeUndefined();
     });
   });
