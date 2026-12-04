@@ -928,6 +928,42 @@ describe("GerritSshReviewProvider", () => {
       expect(thread?.resolved).toBe(true);
     });
 
+    it("keeps patchset-level replies separate from dated change messages", async () => {
+      mockGetDiscussionComments.mockResolvedValueOnce([
+        {
+          author: "ve-bot",
+          isOwn: true,
+          message: "Review summary.",
+          file: null,
+          line: null,
+          patchSet: 3,
+          timestampMs: 1000,
+        },
+        {
+          author: "alice",
+          isOwn: false,
+          message: "Disagree.",
+          file: null,
+          line: null,
+          patchSet: 3,
+          timestampMs: null,
+          patchsetLevel: true,
+        },
+      ]);
+
+      const threads = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(threads).toHaveLength(2);
+      expect(threads.find((thread) => thread.threadId === "gerrit-change")).toMatchObject({
+        resolved: false,
+        comments: [{ message: "Review summary.", isOwn: true }],
+      });
+      expect(threads.find((thread) => thread.threadId === "gerrit-patchset")).toMatchObject({
+        resolved: true,
+        comments: [{ message: "Disagree.", isOwn: false }],
+      });
+    });
+
     it("postThreadReply posts a change message for the change-level thread", async () => {
       mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
       mockReviewJson.mockResolvedValueOnce(undefined);
@@ -936,7 +972,24 @@ describe("GerritSshReviewProvider", () => {
 
       const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
       expect(input["message"]).toBe("Thanks for the note.");
+      expect(input["is_ai"]).toBe(true);
       expect(input["comments"]).toBeUndefined();
+    });
+
+    it("postThreadReply posts a patchset-level comment at Gerrit's patchset anchor", async () => {
+      mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
+      mockReviewJson.mockResolvedValueOnce(undefined);
+
+      await makeProvider().postThreadReply(CHANGE_ID, 3, "gerrit-patchset", "Patchset-level reply.");
+
+      const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<
+        string,
+        Record<string, Array<{ message: string; unresolved: boolean; is_ai: boolean }>> | unknown
+      >;
+      expect(input["comments"]).toEqual({
+        "/PATCHSET_LEVEL": [{ message: "Patchset-level reply.", unresolved: false, is_ai: true }],
+      });
+      expect(input["message"]).toBeUndefined();
     });
 
     it("postThreadReply posts an inline comment for a file:line thread", async () => {

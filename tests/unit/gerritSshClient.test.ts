@@ -675,7 +675,7 @@ describe("GerritSshClient", () => {
 
       const result = await makeClient().getDiscussionComments("I8473");
 
-      expect(result[0]!.file).toBeNull();
+      expect(result[0]).toMatchObject({ file: null, patchsetLevel: true });
     });
 
     it("skips system messages and empty bodies", async () => {

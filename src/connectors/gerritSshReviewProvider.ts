@@ -38,6 +38,8 @@ const execFileAsync = promisify(execFile);
 const GERRIT_LINE_PREFIX = "gerrit-line:";
 /** Sentinel thread id for the single change-level discussion bucket. */
 const GERRIT_CHANGE_THREAD_ID = "gerrit-change";
+/** Sentinel thread id for patchset-level comments anchored at /PATCHSET_LEVEL. */
+const GERRIT_PATCHSET_THREAD_ID = "gerrit-patchset";
 /**
  * Exact replies posted by the Gerrit UI's one-click thread actions. Each one
  * resolves the thread, which SSH cannot report, so a thread whose latest
@@ -545,8 +547,8 @@ export class GerritSshReviewProvider implements ReviewProvider {
    * Fetch open discussion threads via SSH and group them by location.
    *
    * SSH exposes neither comment UUIDs nor a resolved flag, so threads are keyed
-   * by file+line (or a single change-level bucket) and replies are posted as a
-   * fresh comment at the same location rather than a true in_reply_to thread.
+   * by file+line, patchset-level anchor, or change-level message, and replies
+   * are posted at the same location rather than a true in_reply_to thread.
    * A thread counts as resolved only when its latest comment is a human
    * one-click closing reply (see GERRIT_CLOSING_QUICK_REPLIES); otherwise
    * eligibility is deduped by the reply ledger.
@@ -555,7 +557,11 @@ export class GerritSshReviewProvider implements ReviewProvider {
     const comments = await this.sshClient.getDiscussionComments(String(changeId), signal);
     const groups = new Map<string, GerritDiscussionComment[]>();
     for (const c of comments) {
-      const key = c.file === null ? GERRIT_CHANGE_THREAD_ID : `${GERRIT_LINE_PREFIX}${c.file}:${c.line ?? 0}`;
+      const key = c.patchsetLevel
+        ? GERRIT_PATCHSET_THREAD_ID
+        : c.file === null
+          ? GERRIT_CHANGE_THREAD_ID
+          : `${GERRIT_LINE_PREFIX}${c.file}:${c.line ?? 0}`;
       const list = groups.get(key);
       if (list) list.push(c);
       else groups.set(key, [c]);
@@ -587,8 +593,9 @@ export class GerritSshReviewProvider implements ReviewProvider {
 
   /**
    * Post a reply to a discussion thread. Inline threads receive a new comment at
-   * the same file+line; the change-level thread receives a change message. SSH
-   * cannot set in_reply_to, so Gerrit renders the reply alongside the original.
+   * the same file+line or patchset-level anchor; the change-level thread
+   * receives an AI-marked change message. SSH cannot set in_reply_to, so Gerrit
+   * renders the reply alongside the original.
    */
   async postThreadReply(
     changeId: ExternalChangeId,
@@ -601,8 +608,13 @@ export class GerritSshReviewProvider implements ReviewProvider {
     const changeSpec = `${details.changeNumber},${revision}`;
 
     const reviewInput: Record<string, unknown> = {};
-    if (threadId === GERRIT_CHANGE_THREAD_ID || !threadId.startsWith(GERRIT_LINE_PREFIX)) {
+    if (threadId === GERRIT_PATCHSET_THREAD_ID) {
+      reviewInput["comments"] = {
+        "/PATCHSET_LEVEL": [{ message, unresolved: false, is_ai: true }],
+      };
+    } else if (threadId === GERRIT_CHANGE_THREAD_ID || !threadId.startsWith(GERRIT_LINE_PREFIX)) {
       reviewInput["message"] = message;
+      reviewInput["is_ai"] = true;
     } else {
       const key = threadId.slice(GERRIT_LINE_PREFIX.length);
       const sep = key.lastIndexOf(":");

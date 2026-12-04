@@ -58,8 +58,10 @@ export interface GerritDiscussionComment {
   isOwn: boolean;
   /** Comment body (preamble stripped for change-level messages). */
   message: string;
-  /** File path for inline comments, or null for change-level messages. */
+  /** File path for inline comments, or null for change-level and patchset-level comments. */
   file: string | null;
+  /** True when Gerrit anchored this inline comment to /PATCHSET_LEVEL. */
+  patchsetLevel?: boolean;
   /** 1-based line for inline comments, or null. */
   line: number | null;
   /** Patchset the comment belongs to (0 for change-level messages). */
@@ -545,6 +547,7 @@ export class GerritSshClient {
             isOwn: c.data.reviewer?.username === this.config.user,
             message: c.data.message,
             file: c.data.file && c.data.file !== "/PATCHSET_LEVEL" ? c.data.file : null,
+            ...(c.data.file === "/PATCHSET_LEVEL" ? { patchsetLevel: true } : {}),
             line: c.data.line ?? null,
             patchSet: c.data.patchSet ?? currentPatchSetNumber,
             timestampMs: c.data.timestamp !== undefined ? c.data.timestamp * 1000 : null,
