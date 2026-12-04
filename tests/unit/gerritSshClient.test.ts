@@ -637,6 +637,22 @@ describe("GerritSshClient", () => {
       expect(result[1]!.isOwn).toBe(true);
     });
 
+    it("keeps inline comments in Gerrit's shape, which has no timestamp or patchSet", async () => {
+      // Gerrit's PatchSetCommentAttribute only carries file, line, reviewer and message,
+      // sorted by file, patchset, side, line, then write time.
+      const ownComment = { file: "src/main.ts", line: 12, reviewer: { username: "ve" }, message: "[warning] Leak" };
+      const disagree = { file: "src/main.ts", line: 12, reviewer: { username: "alice" }, message: "Disagree." };
+      execFileResults = [{ stdout: sshNdjson(makeRow([ownComment, disagree])), stderr: "" }];
+
+      const result = await makeClient().getDiscussionComments("I8473");
+
+      expect(result.map((c) => [c.author, c.isOwn, c.message, c.timestampMs])).toEqual([
+        ["ve", true, "[warning] Leak", null],
+        ["alice", false, "Disagree.", null],
+      ]);
+      expect(result[0]).toMatchObject({ file: "src/main.ts", line: 12, patchSet: 3 });
+    });
+
     it("maps top-level change messages with file/line null and strips the preamble", async () => {
       execFileResults = [{ stdout: sshNdjson(makeRow([], [CHANGE_MESSAGE])), stderr: "" }];
 

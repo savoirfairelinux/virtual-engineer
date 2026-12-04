@@ -546,7 +546,8 @@ export class GerritSshReviewProvider implements ReviewProvider {
 
     const threads: ReviewDiscussionThread[] = [];
     for (const [threadId, list] of groups) {
-      list.sort((a, b) => a.timestampMs - b.timestampMs);
+      // Stable sort: SSH inline comments have no timestamp and already arrive in order.
+      list.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
       const first = list[0];
       if (!first) continue;
       threads.push({
