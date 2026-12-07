@@ -156,6 +156,12 @@ measured zero and missing provider usage.
 - `uq_pvc_project_source_local` is the identity over `(project_id, source_path, NULL-normalized local_path)`. The SQLite expression uses `CASE WHEN local_path IS NULL THEN '' ELSE local_path END`, which is equivalent to `COALESCE(local_path, '')` but remains compatible with the pinned drizzle-kit generator. One manifest routinely declares several components — every kas layer of a Yocto workspace is declared by the same `.config.yaml` — so the declaring path alone would collapse them into a single row.
 - `replaceProjectVendorComponents` deletes and re-inserts in one transaction, so a rejected batch leaves the previous set intact; `listProjectVendorComponents` orders by `source_path`. `deleteProject` removes the project's rows.
 
+## MCP Servers
+
+- `mcp_servers` (TEXT `id` PK) stores admin-registered remote MCP servers: unique `name` (`uq_mcp_servers_name`; a lower-case slug that is also the MCP server key agents see, never starting with `ve-`), `description`, `transport` (`http` only), `url` (HTTPS), `headers_json` (header name to value encrypted with `encryptToken`), `tools_json` (`[{ name, access: "read" | "write", enabled }]`, every tool the server may expose), `coding_access` / `review_access` (`none | read | write`, default `read`, the ceiling for each agent type), `enabled`, and timestamps. Added by migration `0010_bitter_roulette.sql`.
+- `agent_mcp_servers` records the servers an agent selected: composite PK `(agent_id, mcp_server_id)`, both foreign keys `ON DELETE CASCADE`, `allow_write` (0/1) unlocking write tools up to the server ceiling, and `created_at`; `idx_agent_mcp_servers_server` indexes the server side.
+- `McpServerStore` (`src/state/stores/mcpServerStore.ts`): `listMcpServers` (by name), `getMcpServerById`, `createMcpServer`, `updateMcpServer`, `deleteMcpServer` (removes the selections in the same transaction), `getAgentMcpServers` (joined with the servers, by name), `setAgentMcpServers` (replaces an agent's selections in one transaction), and `countAgentsByMcpServer`. The store keeps header values as given; encryption and masking belong to the admin routes and decryption to `resolveAgentMcpServers()`.
+
 ## Migration Path
 
 - `src/state/schema.ts` is the declarative schema source. `npm run db:generate` writes immutable SQL plus metadata under the version-controlled `drizzle/` directory; every schema, index, or constraint change must commit a newly generated migration. Never edit an already-applied migration.

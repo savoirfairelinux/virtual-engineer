@@ -58,6 +58,8 @@ function openMemoryDatabase(): Database.Database {
 /** Strip every tracked migration after the frozen bridge so the fixture looks ledgerless-legacy. */
 function removePostBridgeSchema(raw: Database.Database): void {
   raw.exec(`
+    DROP TABLE agent_mcp_servers;
+    DROP TABLE mcp_servers;
     DROP TABLE user_identity_groups;
     DROP TABLE auth_source_group_mappings;
     DROP TABLE user_identities;
