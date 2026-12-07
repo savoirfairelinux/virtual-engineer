@@ -1,4 +1,39 @@
-import type { ApiPlugin, PluginField, ReviewDepth, ReviewStrategy } from "../../types.js";
+import type { ApiMcpServerOption, ApiPlugin, McpServerAccess, PluginField, ReviewDepth, ReviewStrategy } from "../../types.js";
+
+/** Agent providers whose sessions can use MCP servers. */
+export const MCP_SERVER_PROVIDERS: readonly string[] = ["copilot", "claude"];
+
+export interface McpServerSelection {
+  id: string;
+  allowWrite: boolean;
+}
+
+export function mcpServerCeiling(server: ApiMcpServerOption, type: "coding" | "review"): McpServerAccess {
+  return type === "review" ? server.reviewAccess : server.codingAccess;
+}
+
+/** Servers the agent form offers for this agent type, provider and strategy. */
+export function availableMcpServers(
+  servers: readonly ApiMcpServerOption[],
+  agent: { type: "coding" | "review"; provider: string | undefined; reviewStrategy: ReviewStrategy },
+): ApiMcpServerOption[] {
+  if (agent.provider === undefined || !MCP_SERVER_PROVIDERS.includes(agent.provider)) return [];
+  if (agent.type === "review" && agent.reviewStrategy !== "ve_direct") return [];
+  return servers.filter((server) => server.enabled && mcpServerCeiling(server, agent.type) !== "none");
+}
+
+/** Keep only selections still offered, and write unlocks only where the server allows them. */
+export function mcpSelectionsForSave(
+  selections: readonly McpServerSelection[],
+  available: readonly ApiMcpServerOption[],
+  type: "coding" | "review",
+): McpServerSelection[] {
+  return selections.flatMap((selection) => {
+    const server = available.find(({ id }) => id === selection.id);
+    if (server === undefined) return [];
+    return [{ id: selection.id, allowWrite: selection.allowWrite && mcpServerCeiling(server, type) === "write" }];
+  });
+}
 
 export interface ReviewFormFields {
   type: "coding" | "review";

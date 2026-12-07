@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AgentFormModal } from "../../../src/admin/ui/views/ConfigView/AgentFormModal.js";
-import type { ApiIntegration, ApiPlugin, ApiPrompt } from "../../../src/admin/ui/types.js";
+import type { ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt } from "../../../src/admin/ui/types.js";
 
 const copilotIntegration: ApiIntegration = {
   id: "copilot-1",
@@ -403,5 +403,45 @@ describe("AgentFormModal model discovery", () => {
     expect(screen.queryByText(hidden)).toBeNull();
     if (visible) expect(screen.getByText(visible)).toBeTruthy();
     else expect(screen.queryByText("Tool authorization")).toBeNull();
+  });
+});
+
+describe("AgentFormModal MCP servers", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("offers the servers open to the agent type and saves the selection with its write unlock", async () => {
+    const tracker: ApiMcpServerOption = {
+      id: "mcp-tracker", name: "tracker", description: "Issue tracker", enabled: true,
+      tools: [{ name: "search", access: "read", enabled: true }, { name: "create_issue", access: "write", enabled: true }],
+      codingAccess: "write", reviewAccess: "read",
+    };
+    const closed: ApiMcpServerOption = { ...tracker, id: "mcp-closed", name: "closed", codingAccess: "none" };
+    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<AgentFormModal
+      agent={{
+        id: "agent-1", name: "Coder", type: "coding", integrationId: "copilot-cached",
+        enabled: true, maxConcurrent: 1, model: null, reviewStrategy: "ve_direct",
+        systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
+        modelConfig: {}, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+      }}
+      integrations={[cachedCopilotIntegration]}
+      plugins={[copilotPlugin]}
+      prompts={prompts}
+      mcpServerOptions={[tracker, closed]}
+      onClose={vi.fn()}
+      onSaved={vi.fn()}
+    />);
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Use MCP server tracker" }));
+    expect(screen.queryByRole("checkbox", { name: "Use MCP server closed" })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Allow write tools on tracker" }));
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/admin/agents/agent-1", expect.objectContaining({ method: "PUT" })));
+    const put = fetchMock.mock.calls.find(([input]) => String(input) === "/api/admin/agents/agent-1");
+    expect(JSON.parse(String(put?.[1]?.body))).toMatchObject({ mcpServers: [{ id: "mcp-tracker", allowWrite: true }] });
   });
 });

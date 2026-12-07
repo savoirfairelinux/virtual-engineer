@@ -45,6 +45,7 @@ refused stored target never reaches credential resolution or workspace cloning.
 | VCS (shared) | `vcsConnector`, `vcsFactory`, `gitRunner`, `nodeGitRunner`, `baseTicketConnector`, `changeIdentityRepair` |
 | Agents / shared + Copilot | `providerOptions`, `toolAuthorization`, `toolAuthorizationValidation`, `agentStderrPipeline`, `copilotAdapter` (+ `.promptInjection`), `containerSpecBuilders` (cross-provider contract, per-engine image), `agentEngines`, `copilotWorker`, `mcpSubmission`, `copilotConnectionValidator`, `copilotOAuthService`, `copilotModelsService`, `providerAuthService`, `agentEventTypes` (+ `.normalization`), `workerCommitProtocol`, `workerPromptLoader`, `promptSkillIntegrity`, `workerCopilotProvider`, `workerClaudeProvider`, `workerNetworkGuard`, `workerToolAuthorization`, `workerSkills` |
 | Agents / Claude | `claudeAdapter`, `claudeDescriptor`, `claudeOAuth`, `claudeWorker`, `claudeConnectionValidator` |
+| MCP servers | `mcpServerStore` (store and selection rules), `adminMcpServerRoutes` (CRUD, header encryption and masking), `admin-ui/mcpServersSection`, plus MCP cases in `adminAgentsRoutes`, `admin-ui/agentFormModal`, `admin-ui/guidedTour`, and `databaseMigrations` |
 | Agents / Aider | `aiderAdapter`, `aiderDescriptor`, `aiderConnectionValidator`, `aiderModelsService`, `aiderWorker` |
 | Agents / Goose | `gooseAdapter`, `gooseDescriptor`, `gooseConnectionValidator`, `gooseModelsService`, `gooseWorker` |
 | Agents / Codex | `codexAdapter`, `codexDescriptor`, `codexConnectionValidator`, `codexModelsService`, `workerCodexProvider` |
