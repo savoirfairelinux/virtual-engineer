@@ -155,6 +155,7 @@ describe("GerritSshClient", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe("query", () => {
@@ -610,7 +611,7 @@ describe("GerritSshClient", () => {
       message: "Patch Set 3:\n\n(1 comment)\n\nOverall looks reasonable.",
     };
 
-    function makeRow(comments: unknown[] = [], changeMessages?: unknown[]): unknown {
+    function makeRow(comments: unknown[] = [], changeMessages?: unknown[]): Record<string, unknown> {
       return {
         number: 42,
         status: "NEW",
@@ -637,6 +638,90 @@ describe("GerritSshClient", () => {
       expect(result[1]!.isOwn).toBe(true);
     });
 
+    it("uses Gerrit REST metadata to retain inline side and chronological order", async () => {
+      execFileResults = [{
+        stdout: sshNdjson({
+          ...makeRow([
+            { ...INLINE, message: "Disagree." },
+            { ...INLINE, reviewer: { username: "bob" }, message: "Why is this unsafe?" },
+          ]),
+          url: "https://gerrit.test/c/42",
+        }),
+        stderr: "",
+      }];
+      const restComments = {
+        "src/main.ts": [
+          {
+            id: "revision-comment",
+            line: 12,
+            side: "REVISION",
+            message: "Disagree.",
+            updated: "2026-12-04 18:00:00.000000000",
+            author: { username: "alice" },
+          },
+          {
+            id: "parent-comment",
+            line: 12,
+            side: "PARENT",
+            message: "Why is this unsafe?",
+            updated: "2026-12-04 18:01:00.000000000",
+            author: { username: "bob" },
+          },
+        ],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+        ok: true,
+        text: vi.fn().mockResolvedValue(`)]}'\n${JSON.stringify(restComments)}`),
+      }));
+
+      const result = await makeClient().getDiscussionComments("I8473");
+
+      expect(result.map((comment) => [comment.message, comment.side])).toEqual([
+        ["Disagree.", "REVISION"],
+        ["Why is this unsafe?", "PARENT"],
+      ]);
+      expect(result.map((comment) => comment.timestampMs)).toEqual([
+        Date.parse("2026-12-04T18:00:00.000Z"),
+        Date.parse("2026-12-04T18:01:00.000Z"),
+      ]);
+    });
+
+    it("propagates caller cancellation during the REST metadata lookup", async () => {
+      execFileResults = [{
+        stdout: sshNdjson({
+          ...makeRow([INLINE]),
+          url: "https://gerrit.test/c/42",
+        }),
+        stderr: "",
+      }];
+      const controller = new AbortController();
+      const fetchMock = vi.fn(() => {
+        controller.abort();
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(makeClient().getDiscussionComments("I8473", controller.signal))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps inline comments in Gerrit's shape, which has no timestamp or patchSet", async () => {
+      // Gerrit's PatchSetCommentAttribute only carries file, line, reviewer and message,
+      // sorted by file, patchset, side, line, then write time.
+      const ownComment = { file: "src/main.ts", line: 12, reviewer: { username: "ve" }, message: "[warning] Leak" };
+      const disagree = { file: "src/main.ts", line: 12, reviewer: { username: "alice" }, message: "Disagree." };
+      execFileResults = [{ stdout: sshNdjson(makeRow([ownComment, disagree])), stderr: "" }];
+
+      const result = await makeClient().getDiscussionComments("I8473");
+
+      expect(result.map((c) => [c.author, c.isOwn, c.message, c.timestampMs])).toEqual([
+        ["ve", true, "[warning] Leak", null],
+        ["alice", false, "Disagree.", null],
+      ]);
+      expect(result[0]).toMatchObject({ file: "src/main.ts", line: 12, patchSet: 3 });
+    });
+
     it("maps top-level change messages with file/line null and strips the preamble", async () => {
       execFileResults = [{ stdout: sshNdjson(makeRow([], [CHANGE_MESSAGE])), stderr: "" }];
 
@@ -659,7 +744,7 @@ describe("GerritSshClient", () => {
 
       const result = await makeClient().getDiscussionComments("I8473");
 
-      expect(result[0]!.file).toBeNull();
+      expect(result[0]).toMatchObject({ file: null, patchsetLevel: true });
     });
 
     it("skips system messages and empty bodies", async () => {
@@ -697,10 +782,11 @@ describe("GerritSshClient", () => {
       expect(reviewCall.args).toContain("42,2");
 
       const input = JSON.parse(reviewCall.stdinData) as {
-        comments: Record<string, Array<{ unresolved: boolean }>>;
+        comments: Record<string, Array<{ unresolved: boolean; is_ai?: boolean }>>;
       };
       expect(input.comments["src/main.ts"]).toHaveLength(2);
       expect(input.comments["src/main.ts"]?.[0]?.unresolved).toBe(false);
+      expect(input.comments["src/main.ts"]?.every((c) => c.is_ai === true)).toBe(true);
     });
 
     it("is a no-op when comments array is empty", async () => {
