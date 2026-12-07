@@ -1,16 +1,14 @@
 /**
  * Deep review: a staged alternative to the single review run.
  *
- * An intent stage checks what the change is meant to do; four specialist
- * stages, told what the intent stage raised, cover one aspect each; a final
- * stage merges and orders their candidate findings and produces the complete
- * review. This module only orchestrates: the caller supplies `runStage`, which
- * owns slots, workspaces, the sandbox run, and parsing.
+ * Intent selects relevant specialists; targeted verification can resolve
+ * merge-critical uncertainty before the final stage produces the review.
  */
-import type { InlineReviewComment, ReviewAgentResult } from "../interfaces.js";
-import { ONION_LAYERS, PANEL_SPECIALISTS, rankerInstructions, withOuterNotes, type SpecialistId } from "./deepReviewPrompts.js";
+import type { InlineReviewComment, ReviewAgentResult, ReviewDiscussionThread } from "../interfaces.js";
+import { ONION_LAYERS, PANEL_SPECIALISTS, rankerInstructions, verifierInstructions, withOuterNotes, type SpecialistId } from "./deepReviewPrompts.js";
 
-export type DeepStageId = "intent" | SpecialistId | "rank";
+const VERIFICATION_STAGES = ["verify-1", "verify-2"] as const;
+export type DeepStageId = "intent" | SpecialistId | typeof VERIFICATION_STAGES[number] | "rank";
 
 export interface DeepStageRequest {
   stageId: DeepStageId;
@@ -45,6 +43,7 @@ export interface DeepReviewInput {
   runStage: (request: DeepStageRequest) => Promise<DeepStageOutput>;
   /** Keep only finding-stage comments that could be posted (in the diff, at or above the severity floor). */
   selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
+  priorThreads?: readonly ReviewDiscussionThread[] | undefined;
   /** Runs before the final stage; throw to stop the pass, for example when the change moved on. */
   beforeRank?: (() => Promise<void>) | undefined;
   emit?: ((type: string, data: Record<string, unknown>) => void) | undefined;
@@ -62,6 +61,28 @@ interface StageRun {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function planSpecialists(summary: string | undefined): typeof PANEL_SPECIALISTS {
+  const plans = summary?.split("\n").filter((line) => line.trim().startsWith("SPECIALISTS:")) ?? [];
+  if (plans.length !== 1) return PANEL_SPECIALISTS;
+  const ids = plans[0]?.trim().slice("SPECIALISTS:".length).trim().split(/\s*,\s*/) ?? [];
+  if (ids.length === 1 && ids[0] === "none") return [];
+  if (!ids.every((id) => PANEL_SPECIALISTS.some((specialist) => specialist.id === id))) return PANEL_SPECIALISTS;
+  return PANEL_SPECIALISTS.filter((specialist) => ids.includes(specialist.id));
+}
+
+function verificationQuestions(runs: readonly { run: StageRun }[]): string[] {
+  const questions = new Set<string>();
+  for (const { run } of runs) {
+    for (const line of run.output?.result.summary.split("\n") ?? []) {
+      const match = /^VERIFY:\s*(.+)$/.exec(line.trim());
+      const question = match?.[1]?.trim().slice(0, 700);
+      if (question) questions.add(question);
+      if (questions.size === VERIFICATION_STAGES.length) return [...questions];
+    }
+  }
+  return [...questions];
 }
 
 /** Concatenate comments in stage order, dropping exact repeats of (file, line, message). */
@@ -90,11 +111,12 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
     instructions: string,
     context: DeepStageRequest["context"],
     countComments: (output: DeepStageOutput) => number,
+    maxAttempts = MAX_ATTEMPTS,
   ): Promise<StageRun & { record: DeepStageRecord }> => {
     const startedAt = now();
     const errors: string[] = [];
     let attempts = 0;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       input.signal.throwIfAborted();
       attempts = attempt;
       emit("review.stage_started", { stageId, attempt });
@@ -132,7 +154,7 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
   const intentComments = candidatesOf.get("intent") ?? [];
 
   // allSettled: every specialist ends, and cleans up, before an abort propagates.
-  const specialists = await Promise.allSettled(PANEL_SPECIALISTS.map((specialist) =>
+  const specialists = await Promise.allSettled(planSpecialists(intent.output?.result.summary).map((specialist) =>
     runFindingStage(specialist.id, withOuterNotes(specialist.instructions, intentComments))));
   const findingRuns: Array<{ id: DeepStageId; run: StageRun }> = [{ id: "intent", run: intent }];
   for (const settled of specialists) {
@@ -149,8 +171,21 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
 
   const candidates = mergeCandidates(findingRuns.map(({ id }) => candidatesOf.get(id) ?? []));
 
+  const questions = verificationQuestions(findingRuns);
+  if (questions.length > 0) await input.beforeRank?.();
+  const verified = await Promise.allSettled(VERIFICATION_STAGES.flatMap((id, index) => {
+    const question = questions[index];
+    return question === undefined ? [] : [runStage(id, verifierInstructions(question), "finding", () => 0, 1)];
+  }));
+  const notes = verified.map((stage, index) => {
+    if (stage.status === "rejected") throw stage.reason;
+    records.push(stage.value.record);
+    const verdict = stage.value.output?.result.summary.trim().slice(0, 1800) || "No verification result; reassess independently.";
+    return `${questions[index]}\n${verdict}`;
+  });
+
   await input.beforeRank?.();
-  const rank = await runStage("rank", rankerInstructions(candidates), "full", (output) => output.result.comments.length);
+  const rank = await runStage("rank", rankerInstructions(candidates, notes, input.priorThreads), "full", (output) => output.result.comments.length);
   records.push(rank.record);
   if (rank.output === undefined) {
     throw new Error(`Deep review final stage failed: ${rank.errors.at(-1) ?? "unknown error"}`);

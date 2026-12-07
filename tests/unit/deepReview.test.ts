@@ -33,7 +33,7 @@ describe("deep review stage prompts", () => {
     expect(PANEL_SPECIALISTS.map((specialist) => specialist.id)).toEqual(["logic", "state", "contracts", "maintainability"]);
     expect(ONION_LAYERS[0]?.instructions).toMatch(/^# Review Workflow\n\n- Inspect enough surrounding code/);
     expect(ONION_LAYERS[0]?.instructions).toContain("## Scope of this pass: intent and scope");
-    expect(PANEL_SPECIALISTS[3]?.instructions).toContain("Give convention findings severity `info`, or `nit` when purely cosmetic.");
+    expect(PANEL_SPECIALISTS[3]?.instructions).toContain("Skip style");
     expect(rankerInstructions([])).toContain("# Consolidation Workflow");
     expect(rankerInstructions([])).toMatch(/## Candidate findings\n\n\(none\)$/);
     expect(withOuterNotes("base", [])).toBe("base");
@@ -41,6 +41,52 @@ describe("deep review stage prompts", () => {
 });
 
 describe("runDeepReview", () => {
+  it("runs only selected specialists and caps separate verification without dropping candidates on verifier failure", async () => {
+    const candidate = comment("start.sh", 8, "Upgrade fails on an existing database");
+    const firstQuestion = "start.sh:8 Does a legacy install fail to start?";
+    const { calls, run } = pipeline(async (request) => {
+      if (request.stageId === "intent") return output([], `SPECIALISTS: state, contracts\nVERIFY: ${firstQuestion}`);
+      if (request.stageId === "state") {
+        return output([candidate], `VERIFY: ${firstQuestion}\nVERIFY: restore.sh:5 Is interrupted recovery possible?\nVERIFY: ignored third question`);
+      }
+      if (request.stageId === "verify-1") return output([], "Confirmed: startup rejects the existing database.");
+      if (request.stageId === "verify-2") throw new Error("provider unavailable");
+      return output();
+    });
+
+    await run;
+
+    expect(calls.map((call) => call.stageId)).toEqual(["intent", "state", "contracts", "verify-1", "verify-2", "rank"]);
+    expect(calls.find((call) => call.stageId === "verify-1")?.instructions).toContain(firstQuestion);
+    const final = calls.at(-1)?.instructions ?? "";
+    expect(final).toContain("Confirmed: startup rejects the existing database.");
+    expect(final).toContain("No verification result; reassess independently.");
+    expect(final).toContain(candidate.message);
+    expect(final).not.toContain("ignored third question");
+  });
+
+  it("can skip every specialist for a non-runtime change", async () => {
+    const { calls, run } = pipeline(async () => output([], "SPECIALISTS: none"));
+    await run;
+    expect(calls.map((call) => call.stageId)).toEqual(["intent", "rank"]);
+  });
+
+  it("provides links only for open findings from other reviewers", () => {
+    const original = { author: "another-reviewer", message: "Existing finding", isOwn: false, url: "https://example.com/open" };
+    const open = {
+      threadId: "external-open", file: "start.sh", line: 8, resolved: false,
+      comments: [original],
+    };
+    const prompt = rankerInstructions([], [], [
+      open,
+      { ...open, threadId: "external-resolved", resolved: true, comments: [{ ...original, url: "https://example.com/resolved" }] },
+      { ...open, threadId: "own-open", comments: [{ ...original, isOwn: true, url: "https://example.com/own" }] },
+    ]);
+    expect(prompt).toContain("https://example.com/open");
+    expect(prompt).not.toContain("https://example.com/resolved");
+    expect(prompt).not.toContain("https://example.com/own");
+  });
+
   it("runs intent, then the specialists with the intent notes, then the final stage", async () => {
     const intentNote = comment("a.c", 3, "does more than the message says");
     const records: DeepStageRecord[] = [];

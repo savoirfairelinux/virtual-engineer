@@ -3482,7 +3482,7 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     ["control flow and data", "logic"],
     ["state, lifetime, and concurrency", "state"],
     ["contracts and integration", "contracts"],
-    ["conventions, tests, and documentation", "maintainability"],
+    ["regression coverage and operational guidance", "maintainability"],
   ] as const;
 
   function stageOf(prompt: string): string {
