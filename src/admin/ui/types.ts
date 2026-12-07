@@ -137,6 +137,7 @@ export interface ApiMcpServer extends ApiMcpServerOption {
   headers: Record<string, string>;
   agentCount: number;
 }
+export type ReviewCodeTool = "code_graph" | "git_history";
 
 export interface ReviewStrategyDescriptor {
   id: "copilot_native";
@@ -260,6 +261,7 @@ export interface ApiAgent {
   reviewStrategy: ReviewStrategy;
   reviewDepth?: ReviewDepth;
   mcpServers?: Array<{ id: string; allowWrite: boolean }>;
+  reviewCodeTools?: ReviewCodeTool[];
   systemPromptId: string | null;
   instructionsPromptId: string | null;
   feedbackInstructionsPromptId: string | null;

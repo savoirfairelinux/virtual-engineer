@@ -57,6 +57,9 @@ export type AgentType = "coding" | "review";
 export type ReviewStrategy = "ve_direct" | "copilot_native" | "goose_native" | "codex_native" | "opencode_native";
 /** How a review agent runs a pass: one agent run, or the staged deep pipeline. */
 export type ReviewDepth = "standard" | "deep";
+/** Read-only code-intelligence tools a review agent can call inside its sandbox. */
+export const REVIEW_CODE_TOOLS = ["code_graph", "git_history"] as const;
+export type ReviewCodeTool = (typeof REVIEW_CODE_TOOLS)[number];
 export type ProjectType = "coding" | "review";
 export type PushTargetRole = "primary" | "submodule" | "dependency" | "related";
 
@@ -706,6 +709,8 @@ export interface ReviewWorkspaceInput {
   abortSignal?: AbortSignal | undefined;
   /** Admin-registered MCP servers this run may call, limited to their allowed tools. */
   mcpServers?: ResolvedMcpServer[] | undefined;
+  /** Agent-owned code-intelligence tools prepared in the sandbox before the session. */
+  reviewCodeTools?: readonly ReviewCodeTool[] | undefined;
 
   // ── Aider (agent_execution) ────────────────────────────────────────────────
   /** Aider LLM backend selector (openai | anthropic | ollama | openrouter | deepseek | openai_compat). */
