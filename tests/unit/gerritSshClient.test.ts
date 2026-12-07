@@ -155,6 +155,7 @@ describe("GerritSshClient", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe("query", () => {
@@ -610,7 +611,7 @@ describe("GerritSshClient", () => {
       message: "Patch Set 3:\n\n(1 comment)\n\nOverall looks reasonable.",
     };
 
-    function makeRow(comments: unknown[] = [], changeMessages?: unknown[]): unknown {
+    function makeRow(comments: unknown[] = [], changeMessages?: unknown[]): Record<string, unknown> {
       return {
         number: 42,
         status: "NEW",
@@ -635,6 +636,54 @@ describe("GerritSshClient", () => {
       });
       expect(result[0]!.timestampMs).toBe(1710000000 * 1000);
       expect(result[1]!.isOwn).toBe(true);
+    });
+
+    it("uses Gerrit REST metadata to retain inline side and chronological order", async () => {
+      execFileResults = [{
+        stdout: sshNdjson({
+          ...makeRow([
+            { ...INLINE, message: "Disagree." },
+            { ...INLINE, reviewer: { username: "bob" }, message: "Why is this unsafe?" },
+          ]),
+          url: "https://gerrit.test/c/42",
+        }),
+        stderr: "",
+      }];
+      const restComments = {
+        "src/main.ts": [
+          {
+            id: "revision-comment",
+            line: 12,
+            side: "REVISION",
+            message: "Disagree.",
+            updated: "2026-12-04 18:00:00.000000000",
+            author: { username: "alice" },
+          },
+          {
+            id: "parent-comment",
+            line: 12,
+            side: "PARENT",
+            message: "Why is this unsafe?",
+            updated: "2026-12-04 18:01:00.000000000",
+            author: { username: "bob" },
+          },
+        ],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+        ok: true,
+        text: vi.fn().mockResolvedValue(`)]}'\n${JSON.stringify(restComments)}`),
+      }));
+
+      const result = await makeClient().getDiscussionComments("I8473");
+
+      expect(result.map((comment) => [comment.message, comment.side])).toEqual([
+        ["Disagree.", "REVISION"],
+        ["Why is this unsafe?", "PARENT"],
+      ]);
+      expect(result.map((comment) => comment.timestampMs)).toEqual([
+        Date.parse("2026-12-04T18:00:00.000Z"),
+        Date.parse("2026-12-04T18:01:00.000Z"),
+      ]);
     });
 
     it("keeps inline comments in Gerrit's shape, which has no timestamp or patchSet", async () => {

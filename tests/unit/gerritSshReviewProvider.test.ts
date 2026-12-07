@@ -879,8 +879,8 @@ describe("GerritSshReviewProvider", () => {
     });
 
     const inlineThread = (lastAuthor: string, lastIsOwn: boolean, lastMessage: string): GerritDiscussionComment[] => [
-      { author: "ve-bot", isOwn: true, message: "[warning] Line 5: Possible leak", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 1000 },
-      { author: lastAuthor, isOwn: lastIsOwn, message: lastMessage, file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 2000 },
+      { author: "ve-bot", isOwn: true, message: "[warning] Line 5: Possible leak", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 1000, side: "REVISION" },
+      { author: lastAuthor, isOwn: lastIsOwn, message: lastMessage, file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 2000, side: "REVISION" },
     ];
 
     it.each(["Disagree.", "Done", "Ack", "Acknowledged", "Fix applied.", "  Done\n"])(
@@ -916,7 +916,7 @@ describe("GerritSshReviewProvider", () => {
       expect(thread?.resolved).toBe(false);
     });
 
-    it("keeps Gerrit's chronological order for SSH inline comments without timestamps", async () => {
+    it("does not infer inline closure when SSH comments have no side metadata", async () => {
       mockGetDiscussionComments.mockResolvedValueOnce([
         { author: "ve-bot", isOwn: true, message: "[warning] Leak", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: null },
         { author: "alice", isOwn: false, message: "Disagree.", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: null },
@@ -925,7 +925,68 @@ describe("GerritSshReviewProvider", () => {
       const [thread] = await makeProvider().getDiscussionThreads(CHANGE_ID);
 
       expect(thread?.comments.map((c) => c.message)).toEqual(["[warning] Leak", "Disagree."]);
-      expect(thread?.resolved).toBe(true);
+      expect(thread?.resolved).toBe(false);
+    });
+
+    it("does not infer closure when the latest comment shares a timestamp", async () => {
+      mockGetDiscussionComments.mockResolvedValueOnce([
+        { author: "ve-bot", isOwn: true, message: "[warning] Leak", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 1000, side: "REVISION" },
+        { author: "alice", isOwn: false, message: "Disagree.", file: "src/a.ts", line: 5, patchSet: 3, timestampMs: 1000, side: "REVISION" },
+      ]);
+
+      const [thread] = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(thread?.resolved).toBe(false);
+    });
+
+    it("keeps opposite-side discussions separate when comments arrive side-sorted", async () => {
+      mockGetDiscussionComments.mockResolvedValueOnce([
+        {
+          author: "bob",
+          isOwn: false,
+          message: "Why is this unsafe?",
+          file: "src/a.ts",
+          line: 5,
+          patchSet: 3,
+          timestampMs: 3000,
+          side: "PARENT",
+        },
+        {
+          author: "alice",
+          isOwn: false,
+          message: "Disagree.",
+          file: "src/a.ts",
+          line: 5,
+          patchSet: 3,
+          timestampMs: 2000,
+          side: "REVISION",
+        },
+        {
+          author: "ve-bot",
+          isOwn: true,
+          message: "[warning] Possible leak",
+          file: "src/a.ts",
+          line: 5,
+          patchSet: 3,
+          timestampMs: 1000,
+          side: "REVISION",
+        },
+      ]);
+
+      const threads = await makeProvider().getDiscussionThreads(CHANGE_ID);
+
+      expect(threads).toHaveLength(2);
+      expect(threads.find((thread) => thread.threadId === "gerrit-line:src/a.ts:5")).toMatchObject({
+        resolved: true,
+        comments: [
+          { message: "[warning] Possible leak", isOwn: true },
+          { message: "Disagree.", isOwn: false },
+        ],
+      });
+      expect(threads.find((thread) => thread.threadId === "gerrit-line-parent:src/a.ts:5")).toMatchObject({
+        resolved: false,
+        comments: [{ message: "Why is this unsafe?", isOwn: false }],
+      });
     });
 
     it("keeps patchset-level replies separate from dated change messages", async () => {
@@ -1002,6 +1063,24 @@ describe("GerritSshReviewProvider", () => {
       const grouped = input["comments"] as Record<string, Array<{ line: number; message: string }>>;
       expect(grouped["src/a.ts"]).toEqual([{ line: 5, message: "Inline reply.", unresolved: false, is_ai: true }]);
       expect(input["message"]).toBeUndefined();
+    });
+
+    it("postThreadReply preserves the parent side for parent-side inline threads", async () => {
+      mockQuery.mockResolvedValueOnce(sshNdjson(SAMPLE_CHANGE));
+      mockReviewJson.mockResolvedValueOnce(undefined);
+
+      await makeProvider().postThreadReply(
+        CHANGE_ID,
+        3,
+        "gerrit-line-parent:src/a.ts:5",
+        "Parent-side reply.",
+      );
+
+      const input = JSON.parse(mockReviewJson.mock.calls[0]![1]) as Record<string, unknown>;
+      const grouped = input["comments"] as Record<string, Array<Record<string, unknown>>>;
+      expect(grouped["src/a.ts"]).toEqual([
+        { line: 5, message: "Parent-side reply.", unresolved: false, is_ai: true, side: "PARENT" },
+      ]);
     });
   });
 });
