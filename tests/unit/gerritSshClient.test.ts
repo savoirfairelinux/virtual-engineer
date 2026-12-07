@@ -686,6 +686,26 @@ describe("GerritSshClient", () => {
       ]);
     });
 
+    it("propagates caller cancellation during the REST metadata lookup", async () => {
+      execFileResults = [{
+        stdout: sshNdjson({
+          ...makeRow([INLINE]),
+          url: "https://gerrit.test/c/42",
+        }),
+        stderr: "",
+      }];
+      const controller = new AbortController();
+      const fetchMock = vi.fn(() => {
+        controller.abort();
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(makeClient().getDiscussionComments("I8473", controller.signal))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
     it("keeps inline comments in Gerrit's shape, which has no timestamp or patchSet", async () => {
       // Gerrit's PatchSetCommentAttribute only carries file, line, reviewer and message,
       // sorted by file, patchset, side, line, then write time.

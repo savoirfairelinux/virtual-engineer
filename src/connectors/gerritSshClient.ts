@@ -663,6 +663,7 @@ export class GerritSshClient {
         comments.map((comment) => ({ file, comment }))
       );
     } catch (err) {
+      signal?.throwIfAborted();
       log.debug({ err, changeNumber }, "Gerrit REST discussion lookup unavailable; using SSH comment ordering");
       return undefined;
     }
