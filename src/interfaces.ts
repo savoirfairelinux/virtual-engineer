@@ -970,6 +970,8 @@ export interface ReviewDiscussionComment {
   author: string;
   /** Comment body. */
   message: string;
+  /** Provider permalink, when available. */
+  url?: string;
   /** True when authored by VE itself (the reviewing account). */
   isOwn: boolean;
 }

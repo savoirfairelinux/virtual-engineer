@@ -19,9 +19,9 @@ Review agents cannot run Git, so VE clones the last 50 commits of the target bra
 
 ## Deep review
 
-Deep review is an opt-in mode for review agents that use the VE direct strategy. Instead of one agent run, each pass runs six: an intent stage that checks what the change is meant to do against what the diff does; four specialist stages (control flow and data; state, lifetime, and concurrency; contracts and integration; conventions, tests, and documentation), each told what the intent stage raised; and a final stage that merges duplicate findings, orders them by how much the author must act on them, and writes the posted review. The usual comment cap, severity floor, and dedupe still apply to the result.
+Deep review is an opt-in mode for review agents that use the VE direct strategy. The intent stage selects the relevant specialists: control flow and data; state, lifetime, and recovery; contracts and integration; or regression coverage and operational guidance. If no valid plan is returned, all specialists run. Up to two separate verifier runs investigate unresolved questions that could change the merge decision. The final stage checks the evidence for blockers, links to existing open findings rather than repeating them where the provider supplies links, and consolidates the review. The usual comment cap, severity floor, and dedupe still apply.
 
-It suits repositories where a missed problem costs more than a longer review, such as core daemons, security-sensitive code, or large changes. Expect about 4 to 5 times the cost of a standard review, about twice as many comments, and several minutes per review instead of about one.
+It suits repositories where a missed problem costs more than a longer review, especially for upgrades, persistence, and deployment changes. Cost and duration depend on which specialists and verifiers run.
 
 Deep review uses its own stage instructions and ignores the agent's Workflow Instructions prompt; the system prompt, model, and skills still apply.
 

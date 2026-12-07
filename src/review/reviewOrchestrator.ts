@@ -815,6 +815,7 @@ export class ReviewOrchestrator {
       // (tracked by the reply ledger).
       const threadById = new Map<string, { thread: ReviewDiscussionThread; handledHash: string }>();
       const eligibleThreads: ReviewDiscussionThread[] = [];
+      let priorReviewThreads: ReviewDiscussionThread[] = [];
       const threadsSupported =
         typeof this.deps.reviewProvider.getDiscussionThreads === "function" &&
         typeof this.deps.reviewProvider.postThreadReply === "function";
@@ -824,6 +825,7 @@ export class ReviewOrchestrator {
           const allThreads = await withinDeadline(
             this.deps.reviewProvider.getDiscussionThreads(changeId, deadlineController.signal)
           );
+          priorReviewThreads = allThreads;
           for (const thread of allThreads) {
             if (thread.resolved) continue;
             const lastHuman = [...thread.comments].reverse().find((c) => !c.isOwn);
@@ -1143,6 +1145,7 @@ export class ReviewOrchestrator {
                     phase: "deep-review-candidates",
                   }).filter((comment) => severityRank(comment.severity) >= minRank);
                 },
+                priorThreads: priorReviewThreads,
                 beforeRank: async () => {
                   const latest = await withinDeadline(
                     this.deps.reviewProvider.getChangeDetails(changeId, deadlineController.signal)
@@ -1602,6 +1605,7 @@ export class ReviewOrchestrator {
     setDeadlinePaused: ((paused: boolean) => void) | undefined;
     runAgent: (handle: WorkspaceHandle, request: DeepStageRequest) => Promise<string>;
     selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
+    priorThreads: ReviewDiscussionThread[];
     beforeRank: () => Promise<void>;
     emit: (type: string, data: Record<string, unknown>) => void;
     records: DeepStageRecord[];
@@ -1650,6 +1654,7 @@ export class ReviewOrchestrator {
       signal: input.signal,
       runStage,
       selectCandidates: input.selectCandidates,
+      priorThreads: input.priorThreads,
       beforeRank: input.beforeRank,
       emit: input.emit,
       records: input.records,
