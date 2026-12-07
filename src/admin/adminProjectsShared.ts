@@ -799,6 +799,14 @@ export async function validateAgentOverrideJson(
   )) {
     return "Review depth is set on the review agent and cannot be overridden per project";
   }
+  if (override["reviewCodeTools"] !== undefined || (
+    overrideProviderOptions !== null
+    && typeof overrideProviderOptions === "object"
+    && !Array.isArray(overrideProviderOptions)
+    && (overrideProviderOptions as Record<string, unknown>)["reviewCodeTools"] !== undefined
+  )) {
+    return "Review code tools are set on the review agent and cannot be overridden per project";
+  }
 
   let reviewStrategy;
   try {

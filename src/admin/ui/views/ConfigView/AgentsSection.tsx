@@ -198,6 +198,7 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
               <Tag tone={a.reviewStrategy === "copilot_native" ? "warn" : "muted"}>
                 {a.reviewStrategy === "copilot_native" ? "Copilot native · experimental" : "VE direct"}
                 {a.reviewDepth === "deep" ? " · deep" : ""}
+                {a.reviewCodeTools !== undefined && a.reviewCodeTools.length > 0 ? " · code tools" : ""}
               </Tag>
               <Tag tone="info">System Prompt: {promptLabel(a.systemPromptId)}</Tag>
               <Tag tone="muted">Instructions Prompt: {promptLabel(a.instructionsPromptId)}</Tag>

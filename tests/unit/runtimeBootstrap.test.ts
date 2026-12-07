@@ -1965,14 +1965,14 @@ describe("runtime bootstrap provider selection", () => {
     }));
   });
 
-  it("resolves the review depth from the agent only and keeps it from the adapter", async () => {
+  it("resolves the review depth and code tools from the agent only and keeps them from the adapter", async () => {
     const dbAgent = makeDbAgentAdapter("copilot");
     const reviewAgent: AgentRecord = {
       id: "agent-deep-review" as AgentRecord["id"],
       name: "Deep review agent",
       type: "review",
       integrationId: "copilot-deep-review",
-      modelConfigJson: JSON.stringify({ providerOptions: { reviewDepth: "deep", futureFlag: true } }),
+      modelConfigJson: JSON.stringify({ providerOptions: { reviewDepth: "deep", reviewCodeTools: ["git_history"], futureFlag: true } }),
       systemPromptId: "system_review",
       instructionsPromptId: "instructions_review",
       feedbackInstructionsPromptId: null,
@@ -2018,12 +2018,13 @@ describe("runtime bootstrap provider selection", () => {
     const resolved = await deps.resolveAgentForProject({
       id: "project-deep-review" as ProjectRecord["id"],
       agentId: reviewAgent.id,
-      agentOverrideJson: JSON.stringify({ providerOptions: { reviewDepth: "standard", projectFlag: true } }),
+      agentOverrideJson: JSON.stringify({ providerOptions: { reviewDepth: "standard", reviewCodeTools: ["code_graph"], projectFlag: true } }),
     } as ProjectRecord);
 
     expect(resolved).toEqual(expect.objectContaining({
       reviewStrategy: "ve_direct",
       reviewDepth: "deep",
+      reviewCodeTools: ["git_history"],
       providerOptions: { projectFlag: true },
     }));
   });

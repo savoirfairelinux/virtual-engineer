@@ -3,7 +3,7 @@ import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions 
 import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
 import { promptLabel } from "./promptLabel.ts";
-import type { ApiAgent, ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt, ReviewDepth, ReviewStrategy } from "../../types.ts";
+import type { ApiAgent, ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt, ReviewCodeTool, ReviewDepth, ReviewStrategy } from "../../types.ts";
 import {
   loadToolAuthorization,
   serializeToolAuthorization,
@@ -17,9 +17,15 @@ import {
   mcpSelectionsForSave,
   mcpServerCeiling,
   normalizeAgentReviewForm,
+  REVIEW_CODE_TOOL_PROVIDERS,
   serializeProviderOptions,
   type McpServerSelection,
 } from "./agentFormProviderOptions.ts";
+
+const REVIEW_CODE_TOOL_OPTIONS: ReadonlyArray<{ id: ReviewCodeTool; label: string; hint: string }> = [
+  { id: "code_graph", label: "Code graph", hint: "callers, callees and related code (CodeGraph)" },
+  { id: "git_history", label: "Git history", hint: "log, show, blame and history search of the checkout" },
+];
 
 interface AvailableModel {
   id: string;
@@ -47,6 +53,7 @@ interface AgentForm {
   type: "coding" | "review";
   reviewStrategy: ReviewStrategy;
   reviewDepth: ReviewDepth;
+  reviewCodeTools: ReviewCodeTool[];
   integrationId: string;
   model: string;
   maxConcurrent: string;
@@ -75,6 +82,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
     type: agent?.type ?? "coding",
     reviewStrategy: agent?.reviewStrategy ?? "ve_direct",
     reviewDepth: agent?.reviewDepth ?? "standard",
+    reviewCodeTools: agent?.reviewCodeTools ?? [],
     integrationId: agent?.integrationId ?? "",
     model: (agent?.modelConfig as Record<string, string>)?.["model"] ?? "",
     maxConcurrent: agent?.maxConcurrent?.toString() ?? "1",
@@ -269,6 +277,9 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         modelConfig: buildAgentModelConfig({
           reviewStrategy: normalizedForm.reviewStrategy,
           reviewDepth: normalizedForm.reviewDepth,
+          reviewCodeTools: REVIEW_CODE_TOOL_PROVIDERS.includes(selectedIntegration?.provider ?? "")
+            ? normalizedForm.reviewCodeTools
+            : [],
           model: normalizedForm.model,
           providerOptions,
           isEdit,
@@ -391,6 +402,33 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
                   </div>
                 );
               })}
+            </div>
+          </Field>
+        )}
+
+        {form.type === "review" && form.reviewStrategy === "ve_direct"
+          && REVIEW_CODE_TOOL_PROVIDERS.includes(selectedIntegration?.provider ?? "") && (
+          <Field
+            label="Code tools"
+            hint="Read-only tools the agent can call during a review, prepared in its sandbox"
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              {REVIEW_CODE_TOOL_OPTIONS.map((tool) => (
+                <label key={tool.id} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                  <input
+                    type="checkbox"
+                    aria-label={tool.label}
+                    checked={form.reviewCodeTools.includes(tool.id)}
+                    onChange={(event) => setForm((prev) => ({
+                      ...prev,
+                      reviewCodeTools: event.target.checked
+                        ? REVIEW_CODE_TOOL_OPTIONS.map(({ id }) => id).filter((id) => id === tool.id || prev.reviewCodeTools.includes(id))
+                        : prev.reviewCodeTools.filter((id) => id !== tool.id),
+                    }))}
+                  />
+                  <span>{tool.label}<span style={{ color: "var(--text-faint)" }}> · {tool.hint}</span></span>
+                </label>
+              ))}
             </div>
           </Field>
         )}

@@ -533,6 +533,38 @@ describe("Admin API — Agent routes (/api/admin/agents)", () => {
     expect(missing.body?.["error"]).toMatch(/not found/i);
   });
 
+  it("POST / round-trips review code tools and rejects unsupported configurations", async () => {
+    await store.upsertIntegration({ id: "copilot-tools", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    await store.upsertIntegration({ id: "aider-tools", provider: "aider", name: "Aider", configJson: "{}", enabled: true });
+    const post = (body: Record<string, unknown>): ReturnType<typeof rest> => rest(server, "/api/admin/agents", {
+      method: "POST",
+      body: {
+        name: "Tool Reviewer",
+        type: "review",
+        integrationId: "copilot-tools",
+        systemPromptId: "system_review",
+        instructionsPromptId: "instructions_review",
+        ...body,
+      },
+    });
+
+    const created = await post({ modelConfig: { providerOptions: { reviewCodeTools: ["code_graph", "git_history"] } } });
+    expect(created.status).toBe(201);
+    expect((created.body?.["agent"] as Record<string, unknown>)["reviewCodeTools"]).toEqual(["code_graph", "git_history"]);
+
+    const aider = await post({ integrationId: "aider-tools", modelConfig: { providerOptions: { reviewCodeTools: ["git_history"] } } });
+    expect(aider.status).toBe(400);
+    expect(aider.body?.["error"]).toMatch(/require a copilot or claude agent integration/i);
+
+    const native = await post({ modelConfig: { providerOptions: { reviewStrategy: "copilot_native", reviewCodeTools: ["git_history"] } } });
+    expect(native.status).toBe(400);
+    expect(native.body?.["error"]).toMatch(/code tools require the VE direct/i);
+
+    const unknown = await post({ modelConfig: { providerOptions: { reviewCodeTools: ["shell"] } } });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body?.["error"]).toMatch(/unknown review code tool 'shell'/i);
+  });
+
   it("POST / rejects Copilot native review for coding agents", async () => {
     await store.upsertIntegration({
       id: "copilot-coding",
