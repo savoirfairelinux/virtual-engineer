@@ -138,6 +138,8 @@ export interface ReviewOrchestratorDeps {
     reviewDepth?: import("../interfaces.js").ReviewDepth | undefined;
     /** MCP servers the review agent selected, prepared in each review sandbox. */
     mcpServers?: import("../domain/mcpServers.js").ResolvedMcpServer[] | undefined;
+    /** Code-intelligence tools prepared in each review sandbox; absent means none. */
+    reviewCodeTools?: readonly import("../interfaces.js").ReviewCodeTool[] | undefined;
     model: string | undefined;
     token: string;
     systemPrompt: string;
@@ -993,6 +995,7 @@ export class ReviewOrchestrator {
         const prepareProjectWorkspace = this.deps.workspaceRunner.prepareProjectWorkspace.bind(this.deps.workspaceRunner);
         const runReviewInDocker = this.deps.workspaceRunner.runReviewInDocker.bind(this.deps.workspaceRunner);
 
+        const reviewCodeTools = projectAgentRuntime.reviewCodeTools ?? [];
         const runAgentIn = async (
           reviewHandle: WorkspaceHandle,
           { prompt, attachments: promptAttachments }: ReturnType<typeof buildReviewPrompt>,
@@ -1030,6 +1033,7 @@ export class ReviewOrchestrator {
             ...(projectAgentRuntime.mcpServers !== undefined && projectAgentRuntime.mcpServers.length > 0
               ? { mcpServers: projectAgentRuntime.mcpServers }
               : {}),
+            ...(reviewCodeTools.length > 0 ? { reviewCodeTools } : {}),
           }, {
             onStderrChunk: (chunk: string) => {
               stderrLineBuffer.partial += chunk;

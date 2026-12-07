@@ -258,6 +258,35 @@ describe("Claude worker native profile", () => {
     });
   });
 
+  it("registers review code tools and allows only their listed tools", () => {
+    const local = { command: "node", args: ["history.js"], env: {} };
+    const options = buildClaudeQueryOptions({
+      model: "claude-sonnet-4-6",
+      agentInstructions: "review policy",
+      cwd: "/workspace",
+      timeoutMs: 1000,
+      mode: "review",
+      reviewOutputSchema: { type: "object" },
+      mcpServers: [{ name: "ve-git-history", description: "", ...local, tools: ["git_log", "git_blame"] }],
+    });
+
+    const expected = [
+      "Read",
+      "Glob",
+      "Grep",
+      "Skill",
+      "mcp__ve-submission__ve_submit_review",
+      "mcp__ve-git-history__git_log",
+      "mcp__ve-git-history__git_blame",
+    ];
+    expect(options.tools).toEqual(expected);
+    expect(options.allowedTools).toEqual(expected);
+    expect(options.mcpServers).toEqual({
+      "ve-git-history": { type: "stdio", ...local },
+      "ve-submission": expect.objectContaining({ type: "stdio" }),
+    });
+  });
+
   it("maps advanced effort, thinking, turn, and cost limits to the SDK", () => {
     const options = buildClaudeQueryOptions({
       model: "claude-opus-4-6",

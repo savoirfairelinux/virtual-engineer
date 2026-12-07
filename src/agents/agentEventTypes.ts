@@ -507,6 +507,24 @@ function buildEventMessage(type: string, data: Record<string, unknown> | null): 
       const error = readStr(data, ["error"]);
       return error ? `📝 Deep review stage ${stage} failed: ${error}` : `📝 Deep review stage ${stage} failed`;
     }
+    case "review.code_tool_ready": {
+      const tool = readStr(data, ["tool"]) ?? "code tool";
+      const ms = readNum(data, ["durationMs"]);
+      return ms !== null ? `🧭 ${tool} ready (${(ms / 1000).toFixed(1)}s)` : `🧭 ${tool} ready`;
+    }
+    case "review.code_tool_failed": {
+      const tool = readStr(data, ["tool"]) ?? "code tool";
+      const error = readStr(data, ["error"]);
+      return error ? `⚠️ ${tool} unavailable: ${error}` : `⚠️ ${tool} unavailable`;
+    }
+    case "review.code_tools_prepared": {
+      const servers = Array.isArray(data?.["servers"])
+        ? (data["servers"] as unknown[]).filter((server): server is string => typeof server === "string")
+        : [];
+      return servers.length > 0 ? `🧭 Code tools available: ${servers.join(", ")}` : "🧭 No code tools available";
+    }
+    case "review.code_tool_unsupported":
+      return `⚠️ ${readStr(data, ["tool"]) ?? "code tool"} is not supported by this agent engine`;
     case "review.posting_comments": {
       const count = readNum(data, ["commentCount", "comments"]);
       const vote = readNum(data, ["vote", "score"]);

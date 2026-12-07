@@ -19,6 +19,7 @@ import {
   type PromptStore,
   type ProviderId,
   type ProjectRecord,
+  type ReviewCodeTool,
   type ReviewDepth,
   type ReviewStrategy,
 } from "../interfaces.js";
@@ -35,7 +36,9 @@ import type { ProjectAccessStore, ProjectsRouteStore } from "./adminProjectsShar
 import { syncProjectLinkedRules } from "./adminProjectsRoutes.js";
 import {
   normalizeReviewStrategyConfig,
+  REVIEW_CODE_TOOL_PROVIDERS,
   ReviewStrategyConfigError,
+  resolveReviewCodeTools,
   resolveReviewDepth,
   resolveReviewStrategy,
   type ReviewStrategyConfigResult,
@@ -242,6 +245,7 @@ export interface AgentSummary {
   reviewDepth: ReviewDepth;
   /** MCP servers the agent selected; `allowWrite` unlocks write tools up to the server ceiling. */
   mcpServers: Array<{ id: string; allowWrite: boolean }>;
+  reviewCodeTools: ReviewCodeTool[];
   integrationId: string | null;
   systemPromptId: string | null;
   instructionsPromptId: string | null;
@@ -275,6 +279,7 @@ function toAgentSummary(
     reviewStrategy: resolveReviewStrategy(config),
     reviewDepth: resolveReviewDepth(config),
     mcpServers: mcpServers.map((binding) => ({ id: binding.mcpServerId, allowWrite: binding.allowWrite })),
+    reviewCodeTools: safeReviewCodeTools(config),
     integrationId,
     systemPromptId: agent.systemPromptId,
     instructionsPromptId: agent.instructionsPromptId,
@@ -337,7 +342,40 @@ const updateSchema = z.object({
   })).max(20, "At most 20 MCP servers per agent").optional(),
 });
 
+/** Stored configs are validated on save; a malformed legacy value reads as no tools. */
+function safeReviewCodeTools(config: Record<string, unknown>): ReviewCodeTool[] {
+  try {
+    return resolveReviewCodeTools(config);
+  } catch {
+    return [];
+  }
+}
+
 async function normalizeAgentStrategy(
+  deps: AgentsRouteDeps,
+  input: {
+    type: AgentType;
+    modelConfig: Record<string, unknown>;
+    integrationId: string | null;
+    systemPromptId: string;
+    feedbackInstructionsPromptId: string | null;
+  }
+): Promise<ReviewStrategyConfigResult> {
+  const result = await normalizeAgentStrategyConfig(deps, input);
+  if (result.reviewCodeTools.length > 0) {
+    const integration = input.integrationId && deps.integrationStore
+      ? await deps.integrationStore.getIntegration(input.integrationId)
+      : null;
+    if (!integration || !REVIEW_CODE_TOOL_PROVIDERS.includes(integration.provider)) {
+      throw new ReviewStrategyConfigError(
+        `Review code tools require a ${REVIEW_CODE_TOOL_PROVIDERS.join(" or ")} agent integration`,
+      );
+    }
+  }
+  return result;
+}
+
+async function normalizeAgentStrategyConfig(
   deps: AgentsRouteDeps,
   input: {
     type: AgentType;
@@ -771,6 +809,7 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
           type: created.type,
           reviewStrategy: strategyConfig.reviewStrategy,
           reviewDepth: strategyConfig.reviewDepth,
+          reviewCodeTools: strategyConfig.reviewCodeTools,
           mcpServers,
         },
       });
@@ -995,6 +1034,7 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
           type: updated.type,
           reviewStrategy: strategyConfig.reviewStrategy,
           reviewDepth: strategyConfig.reviewDepth,
+          reviewCodeTools: strategyConfig.reviewCodeTools,
           mcpServers: savedMcpServers,
         },
       });

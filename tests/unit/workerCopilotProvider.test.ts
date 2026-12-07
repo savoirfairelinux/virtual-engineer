@@ -24,6 +24,27 @@ describe("Copilot worker provider", () => {
     expect(config).not.toHaveProperty("gitHubToken");
   });
 
+  it("registers review code tools next to the submission server, limited to their listed tools", () => {
+    const local = { command: "node", args: ["history.js"], env: {} };
+    const options = {
+      model: "gpt-5-mini",
+      agentInstructions: "Return structured review JSON.",
+      cwd: "/sandbox/review",
+      timeoutMs: 1_000,
+      reviewOutputSchema: { type: "object" },
+      mcpServers: [{ name: "ve-git-history", description: "", ...local, tools: ["git_log"] }],
+    };
+
+    const review = buildCopilotSessionConfig({ ...options, mode: "review" });
+    expect(review.mcpServers).toEqual({
+      "ve-git-history": { type: "stdio", ...local, tools: ["git_log"] },
+      "ve-submission": expect.objectContaining({ tools: ["ve_submit_review"] }),
+    });
+
+    const native = buildCopilotSessionConfig({ ...options, mode: "review", reviewStrategy: "copilot_native" });
+    expect(Object.keys(native.mcpServers ?? {})).toEqual(["ve-submission"]);
+  });
+
   it("tells the local CLI which environment variable contains its auth token", () => {
     expect(buildCopilotCliArgs(3000)).toEqual([
       "--headless",
