@@ -44,6 +44,7 @@ import {
   readSubmission,
 } from './mcpSubmission.js';
 import { mcpServersPromptSection, parseAgentMcpServers, type AgentMcpServer } from './mcpServers.js';
+import { parseReviewCodeTools, prepareReviewCodeTools } from './reviewCodeTools.js';
 
 // ── Environment ────────────────────────────────────────────────────────────────
 const AGENT_PROVIDER = process.env['AGENT_PROVIDER'] ?? 'copilot';
@@ -186,6 +187,14 @@ function withMcpServerSection(prompt: string): string {
   const section = mcpServersPromptSection(MCP_SERVERS);
   return section === '' ? prompt : `${prompt}\n\n${section}`;
 }
+let REVIEW_CODE_TOOLS: ReturnType<typeof parseReviewCodeTools> = [];
+try {
+  REVIEW_CODE_TOOLS = REVIEW_MODE ? parseReviewCodeTools(process.env['REVIEW_CODE_TOOLS']) : [];
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`FATAL: invalid review code tools: ${message}\n`);
+  process.exit(1);
+}
 
 // ── Structured event emitter is imported from ./providers/events.js ──────────
 
@@ -224,7 +233,9 @@ async function runAgent(
   prompt: string,
   timeoutMs: number,
   mode: 'codegen' | 'review',
+  codeToolServers: AgentMcpServer[] = [],
 ): Promise<AgentRun> {
+  const mcpServers = [...MCP_SERVERS, ...codeToolServers];
   const run = await ACTIVE_PROVIDER.runner(prompt, {
     model: ACTIVE_MODEL,
     agentInstructions: PROMPTS.systemPrompt,
@@ -237,7 +248,7 @@ async function runAgent(
       : {}),
     ...(BLOCKED_TOOLS.length > 0 ? { blockedTools: BLOCKED_TOOLS } : {}),
     ...(TOOL_AUTHORIZATION !== undefined ? { toolAuthorization: TOOL_AUTHORIZATION } : {}),
-    ...(MCP_SERVERS.length > 0 ? { mcpServers: MCP_SERVERS } : {}),
+    ...(mcpServers.length > 0 ? { mcpServers } : {}),
   });
   ACTIVE_MODEL_LABEL = run.model ?? ACTIVE_MODEL_LABEL;
   return run;
@@ -263,7 +274,22 @@ async function runReviewMode(): Promise<ReviewWorkerResult> {
     systemPromptSource: PROMPTS.systemPromptSource,
   });
 
-  const agent = await runAgent(withMcpServerSection(PROMPTS.userPrompt), 15 * 60 * 1000, 'review');
+  let userPrompt = withMcpServerSection(PROMPTS.userPrompt);
+  let codeToolServers: AgentMcpServer[] = [];
+  if (REVIEW_CODE_TOOLS.length > 0) {
+    const prepared = await prepareReviewCodeTools(REVIEW_CODE_TOOLS, REPO_PATH, emitEvent, {
+      registerServers: ACTIVE_PROVIDER.supportsMcpServers === true,
+    });
+    codeToolServers = prepared.servers;
+    if (prepared.promptSection !== '') userPrompt = `${userPrompt}\n\n${prepared.promptSection}`;
+    emitEvent('review.code_tools_prepared', {
+      requested: REVIEW_CODE_TOOLS,
+      servers: codeToolServers.map(({ name }) => name),
+      promptSectionLength: prepared.promptSection.length,
+    });
+  }
+
+  const agent = await runAgent(userPrompt, 15 * 60 * 1000, 'review', codeToolServers);
   try {
     let rawOutput = agent.content ?? '';
     if (ACTIVE_PROVIDER.submissionTransport === 'mcp') {

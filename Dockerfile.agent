@@ -28,6 +28,28 @@ RUN npm --prefix /app/agent-worker ci --no-fund \
   && mv /app/agent-worker/node_modules/@anthropic-ai /engine-modules/@anthropic-ai \
   && npm cache clean --force
 
+# ─── Review code tools (build-only) ─────────────────────────────────────────
+# CodeGraph backs the opt-in `code_graph` review tool (reviewCodeTools). Pinned
+# release, verified by checksum; it runs offline inside the sandbox.
+FROM debian:bookworm-slim AS code-tools
+ARG TARGETARCH
+ARG CODEGRAPH_VERSION=v1.6.7
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+  case "${TARGETARCH:-amd64}" in \
+    amd64) arch=x64; sha=55910bef8053997c5ffd0224e87d6543a498f0ad7ac320458fb33df662217a16 ;; \
+    arm64) arch=arm64; sha=bc1628a1c1aed58db08976fcbf7f297c9a166b6a112c09ca08c588549c4e4dec ;; \
+    *) echo "unsupported architecture ${TARGETARCH}" >&2; exit 1 ;; \
+  esac; \
+  curl -fsSLo /tmp/codegraph.tar.gz \
+    "https://github.com/colbymchenry/codegraph/releases/download/${CODEGRAPH_VERSION}/codegraph-linux-${arch}.tar.gz"; \
+  echo "${sha}  /tmp/codegraph.tar.gz" | sha256sum -c -; \
+  mkdir -p /ve-tools/codegraph; \
+  tar xzf /tmp/codegraph.tar.gz -C /ve-tools/codegraph --strip-components=1; \
+  chmod -R a+rX /ve-tools; \
+  rm /tmp/codegraph.tar.gz
+
 # ─── Base: Copilot-only workspace ────────────────────────────────────────────
 FROM node:24-bookworm-slim AS base
 
@@ -73,6 +95,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # permits as read-only executable content. The Copilot SDK (with its bundled
 # CLI) is the only engine dependency in the base.
 COPY --from=worker-build /app/agent-worker/ /app/agent-worker/
+COPY --from=code-tools /ve-tools/ /app/ve-tools/
 
 # Set working directory. The OpenShell sandbox overrides the working directory
 # to `/sandbox` (its writable dir under the default policy); this WORKDIR is only

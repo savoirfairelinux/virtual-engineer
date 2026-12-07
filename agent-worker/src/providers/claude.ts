@@ -16,6 +16,7 @@
  * integrations). The host adapter injects exactly one of these.
  */
 import type { HookCallback, Options } from '@anthropic-ai/claude-agent-sdk';
+import { mcpServerConnection } from '../mcpServers.js';
 import { NETWORK_DISALLOWED_TOOLS } from '../networkGuard.js';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions } from './types.js';
@@ -167,11 +168,7 @@ export function buildClaudeQueryOptions(
     ...allowedMcpTools,
   ];
   const configuredMcpServers = {
-    ...Object.fromEntries(mcpServers.map((server) => [server.name, {
-      type: 'http' as const,
-      url: server.url,
-      headers: server.headers,
-    }])),
+    ...Object.fromEntries(mcpServers.map((server) => [server.name, mcpServerConnection(server)])),
     ...(submission !== null ? { 've-submission': submission.server } : {}),
   };
 

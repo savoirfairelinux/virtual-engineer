@@ -266,6 +266,31 @@ describe("networkGuard.createReviewPermissionHandler", () => {
 
     expect(result).toEqual(expect.objectContaining({ kind: "reject" }));
   });
+
+  describe("review code tools", () => {
+    const handler = createReviewPermissionHandler(
+      "/workspace",
+      new Map([["ve-git-history", ["git_log"]]]),
+    );
+    const mcp = (serverName: string, toolName: string): Parameters<typeof handler>[0] =>
+      ({ kind: "mcp", serverName, toolName }) as unknown as Parameters<typeof handler>[0];
+
+    it.each([["git_log"], ["ve-git-history-git_log"]])("approves a listed tool named %s", (toolName) => {
+      expect(handler(mcp("ve-git-history", toolName), invocation)).not.toEqual(
+        expect.objectContaining({ kind: "reject" }),
+      );
+    });
+
+    it.each([
+      ["ve-git-history", "git_checkout"],
+      ["ve-code-graph", "git_log"],
+      ["other", "ve-git-history-git_log"],
+    ])("rejects %s/%s, which is not listed", (serverName, toolName) => {
+      expect(handler(mcp(serverName, toolName), invocation)).toEqual(
+        expect.objectContaining({ kind: "reject" }),
+      );
+    });
+  });
 });
 
 describe("networkGuard native review delegation", () => {

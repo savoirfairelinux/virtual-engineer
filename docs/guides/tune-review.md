@@ -17,6 +17,17 @@ The built-in review instructions tell the agent to read the repository's own con
 
 Review agents cannot run Git, so VE clones the last 50 commits of the target branch and adds their messages, and the recent commits touching each changed file, to the review prompt. The agent uses them to follow the repository's commit-message conventions and the way earlier changes were made.
 
+## Code tools
+
+Review agents read files and search text. Two opt-in tools give them more context, inside the same offline, read-only sandbox:
+
+- **Code graph** indexes the checkout with [CodeGraph](https://github.com/colbymchenry/codegraph) and lets the agent ask for the callers, callees, and related code of the symbols a change touches. It helps the agent find the comparable code the repository-conventions check relies on. Indexing takes a few seconds per review.
+- **Git history** lets the agent read the log, commits, blame, and history search of the cloned target branch (the last 50 commits), to see why a line exists and how similar changes were made.
+
+To enable them, edit a review agent that uses the **VE direct** strategy with a Copilot or Claude integration and tick the **Code tools** you want. Projects cannot override them. They also apply to every stage of a deep review.
+
+The tools change how the agent reaches code, not what it is asked to review. Expect reviews to cost about the same and to cite callers, comparable code, and earlier commits more often; do not expect them to find many more issues.
+
 ## Deep review
 
 Deep review is an opt-in mode for review agents that use the VE direct strategy. Instead of one agent run, each pass runs six: an intent stage that checks what the change is meant to do against what the diff does; four specialist stages (control flow and data; state, lifetime, and concurrency; contracts and integration; conventions, tests, and documentation), each told what the intent stage raised; and a final stage that merges duplicate findings, orders them by how much the author must act on them, and writes the posted review. The usual comment cap, severity floor, and dedupe still apply to the result.
