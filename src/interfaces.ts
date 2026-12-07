@@ -14,6 +14,7 @@ import {
   type TaskState,
   type TaskWorkflowBucket,
 } from "./domain/tasks.js";
+import type { ResolvedMcpServer } from "./domain/mcpServers.js";
 import { sanitizeErrorDetail } from "./utils/redactUrl.js";
 
 export {
@@ -501,6 +502,8 @@ export interface AgentSession {
   openCodeApiKey?: string | undefined;
   /** Custom API base URL (required for `openai_compat`; optional override for `ollama`). */
   openCodeApiBase?: string | undefined;
+  /** Admin-registered MCP servers this run may call, limited to their allowed tools. */
+  mcpServers?: ResolvedMcpServer[] | undefined;
 }
 
 export interface TaskContext {
@@ -701,6 +704,8 @@ export interface ReviewWorkspaceInput {
   skillSourcesJson?: string | undefined;
   /** Cancels the in-flight sandbox lifecycle when the review deadline expires. */
   abortSignal?: AbortSignal | undefined;
+  /** Admin-registered MCP servers this run may call, limited to their allowed tools. */
+  mcpServers?: ResolvedMcpServer[] | undefined;
 
   // ── Aider (agent_execution) ────────────────────────────────────────────────
   /** Aider LLM backend selector (openai | anthropic | ollama | openrouter | deepseek | openai_compat). */

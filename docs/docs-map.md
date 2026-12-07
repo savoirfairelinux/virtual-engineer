@@ -27,6 +27,7 @@ The complete page index.
 - [Add an integration](guides/add-integration.md) — Credentials, validation, and hot refresh.
 - [Choose an agent engine](guides/choose-engine.md) — Pick by credential and model catalog.
 - [Tune review output](guides/tune-review.md) — Bound comments and raise the severity floor.
+- [Give agents MCP tools](guides/mcp-servers.md) — Register remote MCP servers and lock or unlock their write tools per agent.
 - [Multi-repo workspaces](guides/multi-repo.md) — Scan manifests and classify members.
 - [Push targets and reviewers](guides/push-targets.md) — Commit order and per-provider reviewer rules.
 - [Author a prompt](guides/author-prompt.md) — Clone a built-in and bind the clone.

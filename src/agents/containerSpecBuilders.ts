@@ -6,6 +6,7 @@ import type {
   ReviewWorkspaceInput,
   TaskContext,
 } from "../interfaces.js";
+import { mcpServerEgressHost, type ResolvedMcpServer } from "../domain/mcpServers.js";
 import { agentEngineImage } from "./agentEngines.js";
 
 const DEFAULT_AGENT_IMAGE = "virtual-engineer-workspace:latest";
@@ -34,6 +35,42 @@ interface ReviewContainerSpecOptions {
 /** Spread helper that omits `egress` entirely when the provider declares none. */
 export function egressOption(spec: AgentEgressSpec | undefined): { egress?: AgentEgressSpec } {
   return spec !== undefined ? { egress: spec } : {};
+}
+
+/** Name of the sandbox variable holding one MCP header value; the `_TOKEN` suffix routes it to an OpenShell provider. */
+export function mcpHeaderEnvName(serverIndex: number, headerIndex: number): string {
+  return `VE_MCP_${serverIndex}_HEADER_${headerIndex}_TOKEN`;
+}
+
+/**
+ * Describe MCP servers to the worker. `VE_MCP_SERVERS` carries no secret: each
+ * header names the variable holding its value, and those variables are
+ * credentials the workspace runner attaches as an OpenShell provider.
+ */
+function mcpServerEnv(servers: readonly ResolvedMcpServer[] | undefined): Record<string, string> {
+  if (servers === undefined || servers.length === 0) return {};
+  const env: Record<string, string> = {};
+  const described = servers.map((server, serverIndex) => {
+    const headers: Record<string, string> = {};
+    Object.entries(server.headers).forEach(([name, value], headerIndex) => {
+      const variable = mcpHeaderEnvName(serverIndex, headerIndex);
+      env[variable] = value;
+      headers[name] = variable;
+    });
+    return { name: server.name, description: server.description, url: server.url, tools: server.tools, headers };
+  });
+  env["VE_MCP_SERVERS"] = JSON.stringify(described);
+  return env;
+}
+
+/** Open the MCP server hosts to the same binaries as the provider's own egress. */
+function withMcpEgress(
+  egress: AgentEgressSpec | undefined,
+  servers: readonly ResolvedMcpServer[] | undefined,
+): AgentEgressSpec | undefined {
+  if (servers === undefined || servers.length === 0 || egress === undefined) return egress;
+  const hosts = [...new Set([...egress.hosts, ...servers.map((server) => mcpServerEgressHost(server.url))])];
+  return { ...egress, hosts };
 }
 
 export function systemPromptEnv(systemPrompt: string): Record<string, string> {
@@ -66,12 +103,13 @@ export function buildCodegenContainerSpec(
       ? { PER_REPO_CHANGE_IDS_JSON: JSON.stringify(session.perRepoChangeIds) }
       : {}),
     ...(session.ticketFooterLine ? { TICKET_FOOTER_LINE: session.ticketFooterLine } : {}),
+    ...mcpServerEnv(session.mcpServers),
   };
   if (options.promptsDir) {
     env["PROMPTS_DIR"] = resolvePath(options.promptsDir);
   }
 
-  return buildBaseContainerSpec(session.agentContainerImage, env, options.egress);
+  return buildBaseContainerSpec(session.agentContainerImage, env, withMcpEgress(options.egress, session.mcpServers));
 }
 
 export function buildReviewContainerSpec(
@@ -83,9 +121,10 @@ export function buildReviewContainerSpec(
     REVIEW_MODE: "1",
     REVIEW_STRATEGY: input.reviewStrategy,
     ...systemPromptEnv(input.systemPrompt),
+    ...mcpServerEnv(input.mcpServers),
   };
 
-  return buildBaseContainerSpec(input.containerImage ?? DEFAULT_AGENT_IMAGE, env, options.egress);
+  return buildBaseContainerSpec(input.containerImage ?? DEFAULT_AGENT_IMAGE, env, withMcpEgress(options.egress, input.mcpServers));
 }
 
 function buildBaseContainerSpec(

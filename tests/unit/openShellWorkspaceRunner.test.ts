@@ -730,6 +730,36 @@ describe("OpenShellWorkspaceRunner", () => {
     }));
   });
 
+  it("attaches MCP header values through their own provider and removes both providers with the sandbox", async () => {
+    const client = fakeClient();
+    const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });
+    const adapter = fakeCodingAdapter({
+      env: {
+        AGENT_PROVIDER: "copilot",
+        GITHUB_TOKEN: "gho-agent",
+        VE_MCP_SERVERS: '[{"name":"tracker","headers":{"Authorization":"VE_MCP_0_HEADER_0_TOKEN"}}]',
+        VE_MCP_0_HEADER_0_TOKEN: "Bearer tracker-secret",
+      },
+    });
+
+    await runner.cloneRepo(handle, "https://trusted.example/repo.git", "main");
+    await runner.runAgentInDocker(adapter, { taskId: "t1", workspacePath: "/tmp/ws-1" } as unknown as TaskContext, {});
+
+    expect(client.createProvider).toHaveBeenCalledWith({ name: "ve-t1-agent", type: "copilot", credentials: { GITHUB_TOKEN: "gho-agent" } });
+    expect(client.createProvider).toHaveBeenCalledWith({
+      name: "ve-t1-mcp",
+      type: "generic",
+      credentials: { VE_MCP_0_HEADER_0_TOKEN: "Bearer tracker-secret" },
+    });
+    expect(client.createSandbox).toHaveBeenCalledWith(expect.objectContaining({ providers: ["ve-t1-agent", "ve-t1-mcp"] }));
+    const createSandboxArgs = (client.createSandbox as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(JSON.stringify(createSandboxArgs)).not.toContain("tracker-secret");
+
+    await runner.destroyWorkspace(handle);
+    expect(client.removeProvider).toHaveBeenCalledWith("ve-t1-agent");
+    expect(client.removeProvider).toHaveBeenCalledWith("ve-t1-mcp");
+  });
+
   it("fails the coding run when the spec carries an unmapped secret-looking variable", async () => {
     const client = fakeClient();
     const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });

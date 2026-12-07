@@ -5,6 +5,8 @@
  * wiring) and building the review trigger used by stream-events and webhooks.
  */
 import { getConfig } from "../config.js";
+import { resolveAgentMcpServers, type AgentMcpServerSource } from "../agents/agentMcpServers.js";
+import type { ResolvedMcpServer } from "../domain/mcpServers.js";
 import { getLogger } from "../logger.js";
 import { decryptRequiredManagedCredential, decryptManagedCredential } from "../utils/encryption.js";
 import { assertPromptRole } from "../utils/promptRole.js";
@@ -318,13 +320,14 @@ function resolveReviewProjectConfig(
  */
 async function resolveReviewAgentForProject(
   pluginManager: PluginManager,
-  store: StateStore & PromptStore,
+  store: StateStore & PromptStore & Partial<AgentMcpServerSource>,
   project: ProjectRecord,
   bundleLog: ReturnType<typeof getLogger>,
 ): Promise<{
   adapter: AgentAdapter;
   reviewStrategy: ReviewStrategy;
   reviewDepth: ReviewDepth;
+  mcpServers: ResolvedMcpServer[];
   model: string | undefined;
   token: string;
   systemPrompt: string;
@@ -437,10 +440,16 @@ async function resolveReviewAgentForProject(
       }
     }
 
+    const getAgentMcpServers = store.getAgentMcpServers?.bind(store);
+    const mcpServers = getAgentMcpServers === undefined
+      ? []
+      : await resolveAgentMcpServers({ getAgentMcpServers }, { id: agent.id, type: "review" }, getConfig().adminAuthSecret);
+
     return {
       adapter,
       reviewStrategy: strategyConfig.reviewStrategy,
       reviewDepth: strategyConfig.reviewDepth,
+      mcpServers,
       model: resolvedModel,
       token,
       systemPrompt: resolvedSystemPrompt.content,
