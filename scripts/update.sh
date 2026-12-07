@@ -308,7 +308,7 @@ adopt_orchestrator_ssh_agent() {
   local socket
   [[ -z "${SSH_AUTH_SOCK:-}" ]] || return 0
   socket=$(docker inspect ve-orchestrator --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
-    | sed -n 's/^SSH_AUTH_SOCK=//p' | head -n1)
+    | sed -n 's/^SSH_AUTH_SOCK=//p' | head -n1) || socket=""
   if [[ -n "$socket" && -S "$socket" ]]; then
     export SSH_AUTH_SOCK="$socket"
   fi

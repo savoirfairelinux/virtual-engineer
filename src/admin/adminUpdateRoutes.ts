@@ -5,6 +5,7 @@ import {
   compareReleaseVersions,
   isReleaseVersion,
   isUpdateInProgress,
+  UpdateRequestAlreadyExistsError,
   type UpdateHandshakeStore,
   type UpdateRequest,
   type UpdateStatus,
@@ -70,6 +71,8 @@ export function registerUpdateRoutes(router: Router, deps: UpdateRouteDeps): voi
     };
   }
 
+  let requestSubmissionInProgress = false;
+
   router.add("GET", "/api/admin/system/update", async (req: IncomingMessage, res, _params) => {
     if (!deps.updates) {
       writeJson(res, 404, { error: "Updates are managed outside this deployment" });
@@ -85,35 +88,53 @@ export function registerUpdateRoutes(router: Router, deps: UpdateRouteDeps): voi
       writeJson(res, 404, { error: "Updates are managed outside this deployment" });
       return;
     }
-    const body = await readBody(req);
-    const version = body?.["version"];
-    if (!isReleaseVersion(version)) {
-      writeJson(res, 400, { error: "version must be a release version such as 1.2.3" });
-      return;
-    }
-    const state = await overview(updates, false);
-    if (!state.updaterInstalled) {
-      writeJson(res, 409, { error: "The host updater service is not installed. Run ./scripts/update.sh --install-service on the host." });
-      return;
-    }
-    if (state.inProgress) {
+    if (requestSubmissionInProgress) {
       writeJson(res, 409, { error: "An update is already in progress." });
       return;
     }
-    if (state.latest?.version !== version || !state.updateAvailable) {
-      writeJson(res, 409, { error: `Only the latest release newer than the running version can be installed; v${version} is not.` });
-      return;
-    }
+    requestSubmissionInProgress = true;
+    try {
+      const body = await readBody(req);
+      const version = body?.["version"];
+      if (!isReleaseVersion(version)) {
+        writeJson(res, 400, { error: "version must be a release version such as 1.2.3" });
+        return;
+      }
+      const state = await overview(updates, false);
+      if (!state.updaterInstalled) {
+        writeJson(res, 409, { error: "The host updater service is not installed. Run ./scripts/update.sh --install-service on the host." });
+        return;
+      }
+      if (state.inProgress) {
+        writeJson(res, 409, { error: "An update is already in progress." });
+        return;
+      }
+      if (state.latest?.version !== version || !state.updateAvailable) {
+        writeJson(res, 409, { error: `Only the latest release newer than the running version can be installed; v${version} is not.` });
+        return;
+      }
 
-    const requestedBy = getAuthContext(req)?.username ?? "unknown";
-    const request = await updates.handshake.writeRequest({ version, requestedBy, nowSeconds: now() / 1000 });
-    log.info({ version, requestedBy: request.requestedBy }, "release update requested");
-    recordAudit(deps.auditStore, req, {
-      action: "system.update_requested",
-      targetType: "system",
-      targetId: version,
-      details: { from: deps.buildInfo().version, to: version },
-    });
-    writeJson(res, 202, await overview(updates, false));
+      const requestedBy = getAuthContext(req)?.username ?? "unknown";
+      let request: UpdateRequest;
+      try {
+        request = await updates.handshake.writeRequest({ version, requestedBy, nowSeconds: now() / 1000 });
+      } catch (err: unknown) {
+        if (err instanceof UpdateRequestAlreadyExistsError) {
+          writeJson(res, 409, { error: "An update request is already pending." });
+          return;
+        }
+        throw err;
+      }
+      log.info({ version, requestedBy: request.requestedBy }, "release update requested");
+      recordAudit(deps.auditStore, req, {
+        action: "system.update_requested",
+        targetType: "system",
+        targetId: version,
+        details: { from: deps.buildInfo().version, to: version },
+      });
+      writeJson(res, 202, await overview(updates, false));
+    } finally {
+      requestSubmissionInProgress = false;
+    }
   }, { permission: "system.write" });
 }

@@ -95,6 +95,28 @@ describe("Admin API — release update routes", () => {
     }));
   });
 
+  it("accepts only one concurrent update request", async () => {
+    await installUpdater();
+
+    const responses = await Promise.all([
+      requestJson(baseUrl, "POST", "/api/admin/system/update", { body: { version: "0.4.0" } }),
+      requestJson(baseUrl, "POST", "/api/admin/system/update", { body: { version: "0.4.0" } }),
+    ]);
+
+    expect(responses.map((response) => response.status).sort()).toEqual([202, 409]);
+  });
+
+  it("does not overwrite an existing request file", async () => {
+    await installUpdater();
+    const originalRequest = "invalid request payload\n";
+    await writeFile(join(dir, "update.request"), originalRequest);
+
+    const response = await requestJson(baseUrl, "POST", "/api/admin/system/update", { body: { version: "0.4.0" } });
+
+    expect(response.status).toBe(409);
+    expect(await readFile(join(dir, "update.request"), "utf8")).toBe(originalRequest);
+  });
+
   it.each([
     ["a missing updater service", async (): Promise<void> => undefined, "0.4.0", 409, /--install-service/],
     ["an invalid version", installUpdaterFor, "0.4.0;id", 400, /release version/],

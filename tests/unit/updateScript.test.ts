@@ -126,7 +126,9 @@ case "$1" in
   inspect)
     case "$*" in
       *image.version*) cat "$state/version" ;;
-      *Config.Env*) printf 'PATH=/usr/bin\\n' ;;
+      *Config.Env*)
+        [[ -n "\${FAKE_INSPECT_FAILS:-}" ]] && exit 1
+        printf 'PATH=/usr/bin\\n' ;;
     esac ;;
   stop)
     case "\${FAKE_STOP_FAILS:-}" in
@@ -408,7 +410,7 @@ describe("update.sh", () => {
     const fixture = createFixture();
     writeFileSync(join(fixture.state, "ps-fails"), "");
 
-    const result = runUpdate(fixture, ["0.4.0"]);
+    const result = runUpdate(fixture, ["0.4.0"], { FAKE_INSPECT_FAILS: "1" });
 
     expect(result.status).toBe(1);
     expect(readStatus(fixture)).toMatchObject({ state: "failed" });

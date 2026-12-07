@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /**
@@ -45,6 +45,13 @@ export interface UpdateRequest {
   requestedBy: string;
   /** Seconds since epoch. */
   requestedAt: number;
+}
+
+export class UpdateRequestAlreadyExistsError extends Error {
+  constructor() {
+    super("An update request is already pending");
+    this.name = "UpdateRequestAlreadyExistsError";
+  }
 }
 
 const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -159,11 +166,15 @@ export class UpdateHandshakeStore {
     ].join("\n");
     try {
       await writeFile(temporary, body, { mode: 0o644, flag: "wx" });
-      await rename(temporary, target);
+      await link(temporary, target);
     } catch (err: unknown) {
       await rm(temporary, { force: true });
+      if (isNodeError(err) && err.code === "EEXIST") {
+        throw new UpdateRequestAlreadyExistsError();
+      }
       throw err;
     }
+    await rm(temporary, { force: true });
     return request;
   }
 
