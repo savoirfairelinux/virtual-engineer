@@ -15,7 +15,7 @@
  * (api-key integrations) or `CLAUDE_CODE_OAUTH_TOKEN` (subscription
  * integrations). The host adapter injects exactly one of these.
  */
-import type { Options } from '@anthropic-ai/claude-agent-sdk';
+import type { HookCallback, Options } from '@anthropic-ai/claude-agent-sdk';
 import { NETWORK_DISALLOWED_TOOLS } from '../networkGuard.js';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions } from './types.js';
@@ -104,6 +104,26 @@ function resolveClaudeNativeOptions(): ClaudeNativeOptions {
   };
 }
 
+/** PreToolUse hook denying tools of the configured MCP servers that are not listed for this agent. */
+export function denyUnlistedMcpTools(
+  serverNames: readonly string[],
+  allowedTools: readonly string[],
+): HookCallback {
+  const allowed = new Set(allowedTools);
+  return (input) => {
+    const toolName = input.hook_event_name === 'PreToolUse' ? input.tool_name : '';
+    const server = serverNames.find((name) => toolName.startsWith(`mcp__${name}__`));
+    if (server === undefined || allowed.has(toolName)) return Promise.resolve({});
+    return Promise.resolve({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse' as const,
+        permissionDecision: 'deny' as const,
+        permissionDecisionReason: `Tool ${toolName} is not enabled on MCP server ${server}.`,
+      },
+    });
+  };
+}
+
 export function buildClaudeQueryOptions(
   options: AgentRunOptions,
   nativeOptions: ClaudeNativeOptions = resolveClaudeNativeOptions(),
@@ -139,7 +159,21 @@ export function buildClaudeQueryOptions(
   const disallowedTools = [...NETWORK_DISALLOWED_TOOLS, ...userBlocked];
 
   const submissionTool = submission !== null ? `mcp__ve-submission__${submission.toolName}` : null;
-  const reviewFloor = ['Read', 'Glob', 'Grep', 'Skill', ...(submissionTool !== null ? [submissionTool] : [])];
+  const mcpServers = options.mcpServers ?? [];
+  const allowedMcpTools = mcpServers.flatMap(({ name, tools }) => tools.map((tool) => `mcp__${name}__${tool}`));
+  const reviewFloor = [
+    'Read', 'Glob', 'Grep', 'Skill',
+    ...(submissionTool !== null ? [submissionTool] : []),
+    ...allowedMcpTools,
+  ];
+  const configuredMcpServers = {
+    ...Object.fromEntries(mcpServers.map((server) => [server.name, {
+      type: 'http' as const,
+      url: server.url,
+      headers: server.headers,
+    }])),
+    ...(submission !== null ? { 've-submission': submission.server } : {}),
+  };
 
   return {
     ...(model ? { model } : {}),
@@ -160,14 +194,14 @@ export function buildClaudeQueryOptions(
       : {
           permissionMode: 'bypassPermissions' as const,
           allowDangerouslySkipPermissions: true,
+          // bypassPermissions allows every tool, so the unlisted tools of a configured server are denied here.
+          ...(mcpServers.length > 0 ? { hooks: { PreToolUse: [{ hooks: [denyUnlistedMcpTools(mcpServers.map(({ name }) => name), allowedMcpTools)] }] } } : {}),
         }),
     disallowedTools,
     settingSources: ['user', 'project'],
     skills: 'all',
     strictMcpConfig: true,
-    ...(submission !== null
-      ? { mcpServers: { 've-submission': submission.server } }
-      : {}),
+    ...(Object.keys(configuredMcpServers).length > 0 ? { mcpServers: configuredMcpServers } : {}),
     ...(nativeOptions.effort !== undefined ? { effort: nativeOptions.effort } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
     ...(nativeOptions.maxTurns !== undefined ? { maxTurns: nativeOptions.maxTurns } : {}),
@@ -314,5 +348,6 @@ export const CLAUDE_PROVIDER: AgentProviderDefinition = {
   resolveModel: () => process.env['CLAUDE_MODEL'] ?? '',
   defaultModelLabel: 'cli-default',
   submissionTransport: 'mcp',
+  supportsMcpServers: true,
   runner: runClaudeAgent,
 };

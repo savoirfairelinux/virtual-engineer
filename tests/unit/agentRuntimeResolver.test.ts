@@ -102,6 +102,28 @@ describe("AgentRuntimeResolver", () => {
     });
   });
 
+  it("resolves the coding agent's MCP servers for the run", async () => {
+    const adapter = { name: "copilot" } as AgentAdapter;
+    const integration = { id: "aider-integration", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true } as Integration;
+    const projectMode = makeProjectMode(adapter, integration);
+    const getAgentMcpServers = vi.fn(async () => [{
+      binding: { mcpServerId: "s1", allowWrite: false },
+      server: {
+        id: "s1", name: "tracker", description: "", transport: "http" as const, url: "https://tracker.example.com/mcp",
+        headers: {}, tools: [{ name: "search", access: "read" as const, enabled: true }],
+        codingAccess: "read" as const, reviewAccess: "none" as const, enabled: true, createdAt: new Date(), updatedAt: new Date(),
+      },
+    }]);
+    (projectMode.projectStore as { getAgentMcpServers?: unknown }).getAgentMcpServers = getAgentMcpServers;
+
+    const runtime = await new AgentRuntimeResolver({ getProjectMode: () => projectMode }).resolve(makeProject());
+
+    expect(getAgentMcpServers).toHaveBeenCalledWith("agent-1");
+    expect(runtime.mcpServers).toEqual([
+      { name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search"] },
+    ]);
+  });
+
   it("keeps stored OAuth session envelopes encrypted for the adapter", async () => {
     const adapter = { name: "copilot" } as AgentAdapter;
     const storedSessionToken = "veenc:v1:stored-ciphertext";

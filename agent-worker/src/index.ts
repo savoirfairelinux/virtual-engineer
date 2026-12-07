@@ -43,6 +43,7 @@ import {
   assertSuccessfulSubmissionToolCall,
   readSubmission,
 } from './mcpSubmission.js';
+import { mcpServersPromptSection, parseAgentMcpServers, type AgentMcpServer } from './mcpServers.js';
 
 // ── Environment ────────────────────────────────────────────────────────────────
 const AGENT_PROVIDER = process.env['AGENT_PROVIDER'] ?? 'copilot';
@@ -165,6 +166,27 @@ try {
 
 const PROMPTS = loadPromptsOrExit();
 
+let MCP_SERVERS: AgentMcpServer[] = [];
+try {
+  MCP_SERVERS = parseAgentMcpServers(process.env['VE_MCP_SERVERS']);
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`FATAL: invalid VE_MCP_SERVERS: ${message}\n`);
+  process.exit(1);
+}
+if (MCP_SERVERS.length > 0 && ACTIVE_PROVIDER.supportsMcpServers !== true) {
+  emitEvent('session.warning', {
+    message: `${ADAPTER_LABEL} cannot use MCP servers; running without ${MCP_SERVERS.map(({ name }) => name).join(', ')}.`,
+  });
+  MCP_SERVERS = [];
+}
+
+/** The user prompt plus the section naming the MCP servers the session may use. */
+function withMcpServerSection(prompt: string): string {
+  const section = mcpServersPromptSection(MCP_SERVERS);
+  return section === '' ? prompt : `${prompt}\n\n${section}`;
+}
+
 // ── Structured event emitter is imported from ./providers/events.js ──────────
 
 // ── Multi-repository context ──────────────────────────────────────────────────
@@ -215,6 +237,7 @@ async function runAgent(
       : {}),
     ...(BLOCKED_TOOLS.length > 0 ? { blockedTools: BLOCKED_TOOLS } : {}),
     ...(TOOL_AUTHORIZATION !== undefined ? { toolAuthorization: TOOL_AUTHORIZATION } : {}),
+    ...(MCP_SERVERS.length > 0 ? { mcpServers: MCP_SERVERS } : {}),
   });
   ACTIVE_MODEL_LABEL = run.model ?? ACTIVE_MODEL_LABEL;
   return run;
@@ -240,7 +263,7 @@ async function runReviewMode(): Promise<ReviewWorkerResult> {
     systemPromptSource: PROMPTS.systemPromptSource,
   });
 
-  const agent = await runAgent(PROMPTS.userPrompt, 15 * 60 * 1000, 'review');
+  const agent = await runAgent(withMcpServerSection(PROMPTS.userPrompt), 15 * 60 * 1000, 'review');
   try {
     let rawOutput = agent.content ?? '';
     if (ACTIVE_PROVIDER.submissionTransport === 'mcp') {
@@ -328,7 +351,7 @@ async function main(): Promise<AgentResult> {
 
   process.stderr.write(`starting agent (provider=${AGENT_PROVIDER}, model=${ACTIVE_MODEL_LABEL})\n`);
 
-  const agent = await runAgent(PROMPTS.userPrompt, 3_540_000, 'codegen');
+  const agent = await runAgent(withMcpServerSection(PROMPTS.userPrompt), 3_540_000, 'codegen');
   const handlerState = { toolCallCount: agent.toolCallCount, toolsByKind: agent.toolsByKind };
   const rawContent = agent.content ?? 'Task completed';
   let summary = rawContent.trim().slice(0, 1000);
