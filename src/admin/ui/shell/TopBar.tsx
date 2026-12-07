@@ -1,7 +1,7 @@
 import { Icon } from "../components/Icon.tsx";
 import { Tag } from "../components/Tag.tsx";
 import type { ApiBuildInfo, ApiMe } from "../types.ts";
-import logoUrl from "../icons/virtual_engineer.png";
+import { BrandLogo } from "../components/BrandLogo.tsx";
 
 type ViewId = "overview" | "tasks" | "config";
 
@@ -53,24 +53,21 @@ export function TopBar({
       }}
     >
       {/* brand */}
-      <div style={{ display: "flex", alignItems: "center", gap: "10px", paddingRight: "18px" }}>
-        <img
-          src={logoUrl}
-          width={34}
-          height={34}
-          alt="Virtual Engineer"
-          style={{ borderRadius: "8px", display: "block", boxShadow: "0 2px 8px var(--accent-soft)" }}
-        />
-        <div style={{ lineHeight: 1.05 }}>
-          <div style={{ fontWeight: 600, fontSize: "14px", letterSpacing: "-0.01em" }}>Virtual Engineer</div>
-          <div className="mono" style={{ fontSize: "9.5px", color: "var(--text-faint)", letterSpacing: "0.04em" }}>
-            orchestrator
-            {buildInfo && (
-              <span title={buildInfoTitle(buildInfo)} style={{ marginLeft: "6px", cursor: "help" }}>
-                v{buildInfo.version}
-              </span>
-            )}
-          </div>
+      <div style={{ display: "flex", alignItems: "center", gap: "12px", paddingRight: "18px" }}>
+        <BrandLogo height={36} />
+        <div
+          className="mono"
+          style={{
+            lineHeight: 1.25, fontSize: "9.5px", color: "var(--text-faint)", letterSpacing: "0.04em",
+            paddingLeft: "12px", borderLeft: "1px solid var(--border)",
+          }}
+        >
+          <div>orchestrator</div>
+          {buildInfo && (
+            <div title={buildInfoTitle(buildInfo)} style={{ cursor: "help" }}>
+              v{buildInfo.version}
+            </div>
+          )}
         </div>
       </div>
 

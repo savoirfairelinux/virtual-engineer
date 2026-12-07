@@ -11,6 +11,7 @@ import { Field, FieldInput, Modal } from "../../../src/admin/ui/components/Modal
 import { Drawer } from "../../../src/admin/ui/components/Drawer.js";
 import { RowCard } from "../../../src/admin/ui/components/RowCard.js";
 import { Toggle } from "../../../src/admin/ui/components/Toggle.js";
+import type { ApiPlugin, DomainCapability } from "../../../src/admin/ui/types.js";
 
 const GENERATED_PUBLIC_KEY = "ssh-ed25519 AAAATEST virtual-engineer-gerrit";
 
@@ -138,6 +139,45 @@ describe("ConfigPageSurface", () => {
     ));
 
     expect(html).toContain('class="config-provider-grid"');
+  });
+
+  it("filters integration providers by capability and lists every capability", async () => {
+    const user = userEvent.setup();
+    const plugin = (provider: string, name: string, domainCapabilities: DomainCapability[]): ApiPlugin => ({
+      provider, name, capabilities: [], domainCapabilities, requiredFields: [], agentConfigFields: [],
+    });
+    render(createElement(IntegrationFormModal, {
+      plugins: [
+        plugin("github", "GitHub", ["issue_tracking", "code_review", "source_control"]),
+        plugin("redmine", "Redmine", ["issue_tracking"]),
+        plugin("copilot", "GitHub Copilot", ["agent_execution"]),
+      ],
+      onClose: vi.fn(),
+      onSaved: vi.fn(),
+      onDirtyChange: vi.fn(),
+    }));
+
+    const filters = screen.getByRole("group", { name: "Filter by capability" });
+    expect(within(filters).getAllByRole("button").map((b) => b.textContent))
+      .toEqual(["All", "Ticketing", "Code review", "Source control", "Agents"]);
+    expect(within(filters).getByRole("button", { name: "All" }).getAttribute("aria-pressed")).toBe("true");
+
+    const github = screen.getByRole("button", { name: /^GitHub:\s*ticketing,\s*code review,\s*source control$/ });
+    expect(within(github).getByText("source control")).toBeDefined();
+
+    await user.click(within(filters).getByRole("button", { name: "Agents" }));
+    expect(within(filters).getByRole("button", { name: "Agents" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /GitHub Copilot/ })).toBeDefined();
+    expect(screen.queryByRole("button", { name: /Redmine/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^GitHub:\s*ticketing,\s*code review,\s*source control$/ })).toBeNull();
+
+    await user.click(within(filters).getByRole("button", { name: "Source control" }));
+    expect(screen.getByRole("button", { name: /^GitHub:\s*ticketing,\s*code review,\s*source control$/ })).toBeDefined();
+    expect(screen.queryByRole("button", { name: /GitHub Copilot/ })).toBeNull();
+
+    await user.click(within(filters).getByRole("button", { name: "Source control" }));
+    expect(within(filters).getByRole("button", { name: "All" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /Redmine/ })).toBeDefined();
   });
 
   it("filters integration providers and clears the search", async () => {
