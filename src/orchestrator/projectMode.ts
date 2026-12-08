@@ -15,6 +15,8 @@ export interface ProjectModeDeps {
     getProjectReviewConfig(id: import("../interfaces.js").ProjectId): Promise<import("../interfaces.js").ProjectReviewConfig | null>;
     getAgentById(id: import("../interfaces.js").AgentId): Promise<import("../interfaces.js").AgentRecord | null>;
     deleteProject?(id: import("../interfaces.js").ProjectId): Promise<void>;
+    /** MCP servers an agent selected; absent means agents get none. */
+    getAgentMcpServers?: import("../agents/agentMcpServers.js").AgentMcpServerSource["getAgentMcpServers"];
   };
   pluginManager: {
     getConnectorForIntegration<T>(integrationId: string): T | null;

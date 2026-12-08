@@ -1761,6 +1761,30 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     expect(runner.destroyWorkspace).toHaveBeenCalledOnce();
   });
 
+  it("passes the review agent's MCP servers to the workspace input", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+    const mocks = makeMocks(initial);
+    const { runner } = makeWorkspaceRunner();
+    const mcpServers = [{ name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search"] }];
+    const resolveAgentForProject = vi.fn(async () => ({
+      adapter: { name: "copilot" } as AgentAdapter,
+      reviewStrategy: "ve_direct" as const,
+      mcpServers,
+      model: undefined,
+      token: "gh_test_token",
+      systemPrompt: "You are a code reviewer.",
+      instructionsPrompt: "Review the code changes.",
+    }));
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, { resolveAgentForProject })).runReview(initial.taskId);
+
+    expect(runner.runReviewInDocker).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ mcpServers }),
+      expect.anything(),
+    );
+  });
+
   it("propagates native review strategy to the Docker workspace input", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
     const mocks = makeMocks(initial);

@@ -147,20 +147,57 @@ export const restrictNetworkPermissionHandler: PermissionHandler = (request, inv
   return approveAll(request, invocation);
 };
 
+/** Tools a session may call on each configured MCP server, by server name. */
+export type McpToolAllowlist = ReadonlyMap<string, readonly string[]>;
+
+function mcpTarget(request: PermissionRequest): { serverName: string; toolName: string } | null {
+  if (request.kind !== 'mcp') return null;
+  const details = request as unknown as Record<string, unknown>;
+  const serverName = details['serverName'];
+  const toolName = details['toolName'];
+  return typeof serverName === 'string' && typeof toolName === 'string' ? { serverName, toolName } : null;
+}
+
+function isAllowedMcpTool(request: PermissionRequest, allowlist: McpToolAllowlist): boolean {
+  const target = mcpTarget(request);
+  if (target === null) return false;
+  const tools = allowlist.get(target.serverName);
+  return tools !== undefined &&
+    tools.some((tool) => target.toolName === tool || target.toolName === `${target.serverName}-${tool}`);
+}
+
+/**
+ * Calls to a configured MCP server are approved only for its listed tools;
+ * every other request goes to `inner`.
+ */
+export function restrictMcpTools(inner: PermissionHandler, allowlist: McpToolAllowlist): PermissionHandler {
+  return (request, invocation) => {
+    const target = mcpTarget(request);
+    if (target === null || !allowlist.has(target.serverName)) return inner(request, invocation);
+    return isAllowedMcpTool(request, allowlist)
+      ? approveAll(request, invocation)
+      : rejectPermission(`Tool ${target.toolName} is not enabled on MCP server ${target.serverName}.`);
+  };
+}
+
 /**
  * Copilot review sessions inspect untrusted changes and must not mutate the
- * workspace or execute commands. Allow repository reads and the single VE
- * review-submission tool; reject every other capability.
+ * workspace or execute commands. Allow repository reads, the single VE
+ * review-submission tool, and the listed tools of configured MCP servers;
+ * reject every other capability.
  */
-export function createReviewPermissionHandler(workspaceRoot: string): PermissionHandler {
+export function createReviewPermissionHandler(
+  workspaceRoot: string,
+  mcpTools: McpToolAllowlist = new Map(),
+): PermissionHandler {
   return (request, invocation) => {
     if (request.kind === 'read' && isRepositoryRead(request, workspaceRoot)) {
       return approveAll(request, invocation);
     }
-    if (isReviewSubmission(request)) {
+    if (isReviewSubmission(request) || isAllowedMcpTool(request, mcpTools)) {
       return approveAll(request, invocation);
     }
-    return rejectPermission('Review sessions may only read repository files and submit the final review.');
+    return rejectPermission('Review sessions may only read repository files, use their MCP tools, and submit the final review.');
   };
 }
 

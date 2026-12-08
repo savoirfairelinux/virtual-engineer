@@ -104,13 +104,22 @@ interface ManagedProviderSpec {
   credentials: Record<string, string>;
 }
 
+/** MCP header values (see `mcpHeaderEnvName`) get their own generic provider, apart from the agent's. */
+const MCP_HEADER_ENV_NAME = /^VE_MCP_\d+_HEADER_\d+_TOKEN$/;
+
 function splitManagedProviderEnv(
   sandboxName: string,
   source: Readonly<Record<string, string>>,
-): { env: Record<string, string>; provider?: ManagedProviderSpec | undefined } {
+): { env: Record<string, string>; providers: ManagedProviderSpec[] } {
   const env: Record<string, string> = {};
   let provider: ManagedProviderSpec | undefined;
+  let mcpProvider: ManagedProviderSpec | undefined;
   for (const [key, value] of Object.entries(source)) {
+    if (MCP_HEADER_ENV_NAME.test(key)) {
+      mcpProvider ??= { name: `${sandboxName}-mcp`, type: "generic", credentials: {} };
+      mcpProvider.credentials[key] = value;
+      continue;
+    }
     const type = AGENT_CREDENTIAL_PROVIDER_TYPES[key];
     if (type === undefined) {
       if (SECRET_ENV_NAME.test(key)) {
@@ -135,7 +144,7 @@ function splitManagedProviderEnv(
       credentials: { [key]: value },
     };
   }
-  return { env, ...(provider !== undefined ? { provider } : {}) };
+  return { env, providers: [provider, mcpProvider].filter((item): item is ManagedProviderSpec => item !== undefined) };
 }
 
 /** Adapter shape that resolves prompts (SYSTEM/USER) at container-spec build time. */
@@ -215,7 +224,7 @@ function changeRef(revisionNumber: number, patchset: number): string {
 export class OpenShellWorkspaceRunner implements WorkspaceRunner {
   private readonly dirs = new Map<string, string>();
   private readonly sandboxNames = new Map<string, string>();
-  private readonly providerNames = new Map<string, string>();
+  private readonly providerNames = new Map<string, string[]>();
   private readonly removedSandboxes = new Set<string>();
   private readonly trustedRemotes = new Map<string, Map<string, string>>();
   private readonly postCloneScripts = new Map<string, string>();
@@ -400,6 +409,32 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
    * OpenShell is deny-by-default; without this the agent's CLI cannot reach the
    * model API (CONNECT is rejected with 403). No-op when the spec declares none.
    */
+  /** Record each provider before creating it, so restart recovery can remove it if VE stops mid-run. */
+  private async createManagedProviders(
+    key: string,
+    sandboxName: string,
+    taskId: string,
+    providers: readonly ManagedProviderSpec[],
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (providers.length === 0) return;
+    const names: string[] = [];
+    this.providerNames.set(key, names);
+    for (const provider of providers) {
+      names.push(provider.name);
+      await this.deps.managedProviderStore.recordManagedOpenShellProvider({
+        providerName: provider.name,
+        sandboxName,
+        taskHash: sandboxTaskHash(taskId),
+        createdAt: new Date(),
+      });
+      await this.deps.client.createProvider({
+        ...provider,
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    }
+  }
+
   private async applyEgress(
     name: string,
     egress: AgentSpec["egress"],
@@ -536,24 +571,12 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
 
     const policyYaml = (await this.resolvePolicy(taskId, "review")) ?? buildDefaultPolicyYaml();
     try {
-      if (providerEnv.provider !== undefined) {
-        this.providerNames.set(handle.containerId, providerEnv.provider.name);
-        await this.deps.managedProviderStore.recordManagedOpenShellProvider({
-          providerName: providerEnv.provider.name,
-          sandboxName: name,
-          taskHash: sandboxTaskHash(taskId),
-          createdAt: new Date(),
-        });
-        await this.deps.client.createProvider({
-          ...providerEnv.provider,
-          ...(input.abortSignal !== undefined ? { signal: input.abortSignal } : {}),
-        });
-      }
+      await this.createManagedProviders(handle.containerId, name, taskId, providerEnv.providers, input.abortSignal);
       await this.deps.client.createSandbox({
         name,
         from: spec.image,
         env: providerEnv.env,
-        ...(providerEnv.provider !== undefined ? { providers: [providerEnv.provider.name] } : {}),
+        ...(providerEnv.providers.length > 0 ? { providers: providerEnv.providers.map((provider) => provider.name) } : {}),
         labels: sandboxOwnershipLabels(taskId),
         policyYaml,
         beforeRetryCleanup: () => this.collectPolicyDenials(name, taskId, input.projectId),
@@ -624,24 +647,12 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
 
     const policyYaml = (await this.resolvePolicy(taskId, "coding")) ?? buildDefaultPolicyYaml();
     try {
-      if (providerEnv.provider !== undefined) {
-        this.providerNames.set(attemptKey, providerEnv.provider.name);
-        await this.deps.managedProviderStore.recordManagedOpenShellProvider({
-          providerName: providerEnv.provider.name,
-          sandboxName: name,
-          taskHash: sandboxTaskHash(taskId),
-          createdAt: new Date(),
-        });
-        await this.deps.client.createProvider({
-          ...providerEnv.provider,
-          ...(context.abortSignal !== undefined ? { signal: context.abortSignal } : {}),
-        });
-      }
+      await this.createManagedProviders(attemptKey, name, taskId, providerEnv.providers, context.abortSignal);
       await this.deps.client.createSandbox({
         name,
         from: spec.image,
         env: providerEnv.env,
-        ...(providerEnv.provider !== undefined ? { providers: [providerEnv.provider.name] } : {}),
+        ...(providerEnv.providers.length > 0 ? { providers: providerEnv.providers.map((provider) => provider.name) } : {}),
         labels: sandboxOwnershipLabels(taskId),
         policyYaml,
         beforeRetryCleanup: () => this.collectPolicyDenials(name, taskId, context.projectId),
@@ -705,13 +716,13 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       ? handle.containerId.slice("openshell:".length)
       : this.sandboxName(String(handle.taskId));
     const managedSandboxName = sandboxName.startsWith("ve-") ? sandboxName : `ve-${sandboxName}`;
-    const providerName = this.providerNames.get(handle.containerId);
+    const providerNames = this.providerNames.get(handle.containerId) ?? [];
     try {
       if (!this.removedSandboxes.has(handle.containerId)) {
         await this.deps.client.removeSandbox(managedSandboxName);
         this.removedSandboxes.add(handle.containerId);
       }
-      if (providerName !== undefined) {
+      for (const providerName of providerNames) {
         await this.deps.client.removeProvider(providerName);
         await this.deps.managedProviderStore.deleteManagedOpenShellProvider(providerName);
       }

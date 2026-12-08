@@ -11,6 +11,7 @@ export const CONFIG_SECTION_PERMISSIONS: Record<ConfigSectionId, string> = {
   projects: "project.read",
   prompts: "prompt.read",
   "runtime-policies": "policy.manage",
+  "mcp-servers": "policy.manage",
   denials: "audit.read",
   "auth-sources": "user.manage",
   users: "user.manage",
@@ -37,7 +38,7 @@ export function canAccessConfigRoute(can: Can, hasPermission: HasPermission, rou
   if (route.section === "oauth") return route.mode === "create" ? can("oauth.create") : true;
   if (route.section === "users") return can("user.manage");
   if (route.section === "groups" || route.section === "policies") return can("policy.manage");
-  if (route.section === "runtime-policies") return can("policy.manage");
+  if (route.section === "runtime-policies" || route.section === "mcp-servers") return can("policy.manage");
 
   const resourceType = route.section.slice(0, -1);
   return route.mode === "create" || route.mode === "copy"

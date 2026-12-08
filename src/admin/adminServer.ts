@@ -28,6 +28,7 @@ import { registerStreamRoutes } from "./adminStreamRoutes.js";
 import { registerConcurrencyRoutes } from "./adminConcurrencyRoutes.js";
 import { registerProjectStatisticsRoutes } from "./adminProjectStatisticsRoutes.js";
 import { registerRuntimePolicyRoutes } from "./adminRuntimePolicyRoutes.js";
+import { registerMcpServerRoutes } from "./adminMcpServerRoutes.js";
 import { registerDenialRoutes } from "./adminDenialRoutes.js";
 import { registerSettingsRoutes, type SettingsController } from "./adminSettingsRoutes.js";
 import { registerWebhookRoutes } from "./adminWebhookRoutes.js";
@@ -205,6 +206,8 @@ export interface AdminServerDependencies {
   settings?: SettingsController | undefined;
   /** When provided, mounts runtime-policy CRUD + binding routes. */
   runtimePolicyStore?: import("../state/stores/runtimePolicyStore.js").RuntimePolicyStoreApi | undefined;
+  /** When provided, mounts MCP server routes and agent MCP server selections. */
+  mcpServerStore?: import("../state/stores/mcpServerStore.js").McpServerStoreApi | undefined;
   /** When provided, mounts the policy-denial audit-log routes. */
   denialStore?: import("../state/stores/denialStore.js").DenialStoreApi | undefined;
   /** Build metadata surfaced at GET /api/admin/status; defaults to getBuildInfo(). */
@@ -610,6 +613,7 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     auditStore,
     adminAuthSecret: dependencies.config.adminAuthSecret,
     providerAuthService: dependencies.providerAuthService,
+    mcpServerStore: dependencies.mcpServerStore,
   });
   registerProjectRoutes(router, {
     projectStore: dependencies.projectStore,
@@ -634,6 +638,11 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
   });
   registerSettingsRoutes(router, { settings: dependencies.settings });
   registerRuntimePolicyRoutes(router, { runtimePolicyStore: dependencies.runtimePolicyStore, gateway: dependencies.runtimeGateway });
+  registerMcpServerRoutes(router, {
+    mcpServerStore: dependencies.mcpServerStore,
+    auditStore,
+    adminAuthSecret: dependencies.config.adminAuthSecret,
+  });
   registerDenialRoutes(router, { denialStore: dependencies.denialStore });
   registerWebhookRoutes(router, {
     integrationStore: dependencies.integrationStore,

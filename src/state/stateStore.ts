@@ -36,6 +36,8 @@ import type { PolicyStoreApi } from "./stores/policyStore.js";
 import { createPolicyStore } from "./stores/policyStore.js";
 import type { RuntimePolicyStoreApi } from "./stores/runtimePolicyStore.js";
 import { createRuntimePolicyStore } from "./stores/runtimePolicyStore.js";
+import type { McpServerStoreApi } from "./stores/mcpServerStore.js";
+import { createMcpServerStore } from "./stores/mcpServerStore.js";
 import type { DenialStoreApi } from "./stores/denialStore.js";
 import { createDenialStore } from "./stores/denialStore.js";
 import type { OpenShellProviderStoreApi } from "./stores/openShellProviderStore.js";
@@ -84,6 +86,7 @@ type ComposedStoreApi =
   & GroupStoreApi
   & PolicyStoreApi
   & RuntimePolicyStoreApi
+  & McpServerStoreApi
   & DenialStoreApi
   & OpenShellProviderStoreApi
   & AuthSourceStoreApi
@@ -109,6 +112,7 @@ export class SqliteStateStore {
   private readonly groupStore: GroupStoreApi;
   private readonly policyStore: PolicyStoreApi;
   private readonly runtimePolicyStore: RuntimePolicyStoreApi;
+  private readonly mcpServerStore: McpServerStoreApi;
   private readonly denialStore: DenialStoreApi;
   private readonly openShellProviderStore: OpenShellProviderStoreApi;
   private readonly authSourceStore: AuthSourceStoreApi;
@@ -145,6 +149,7 @@ export class SqliteStateStore {
     this.groupStore = createGroupStore({ db: this.db });
     this.policyStore = createPolicyStore({ db: this.db });
     this.runtimePolicyStore = createRuntimePolicyStore({ db: this.db });
+    this.mcpServerStore = createMcpServerStore({ db: this.db });
     this.denialStore = createDenialStore({ db: this.db });
     this.openShellProviderStore = createOpenShellProviderStore({ db: this.db });
     this.authSourceStore = createAuthSourceStore({ db: this.db });
@@ -167,6 +172,7 @@ export class SqliteStateStore {
       this.groupStore,
       this.policyStore,
       this.runtimePolicyStore,
+      this.mcpServerStore,
       this.denialStore,
       this.openShellProviderStore,
       this.authSourceStore,

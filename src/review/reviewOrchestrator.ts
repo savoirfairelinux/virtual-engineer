@@ -136,6 +136,8 @@ export interface ReviewOrchestratorDeps {
     reviewStrategy: import("../interfaces.js").ReviewStrategy;
     /** `deep` runs the staged pipeline; absent means a standard single run. */
     reviewDepth?: import("../interfaces.js").ReviewDepth | undefined;
+    /** MCP servers the review agent selected, prepared in each review sandbox. */
+    mcpServers?: import("../domain/mcpServers.js").ResolvedMcpServer[] | undefined;
     model: string | undefined;
     token: string;
     systemPrompt: string;
@@ -1026,6 +1028,9 @@ export class ReviewOrchestrator {
             ...(projectAgentRuntime.openCodeApiBase !== undefined ? { openCodeApiBase: projectAgentRuntime.openCodeApiBase } : {}),
             ...(project.skillSourcesJson !== "[]"
               ? { skillSourcesJson: project.skillSourcesJson }
+              : {}),
+            ...(projectAgentRuntime.mcpServers !== undefined && projectAgentRuntime.mcpServers.length > 0
+              ? { mcpServers: projectAgentRuntime.mcpServers }
               : {}),
           }, {
             onStderrChunk: (chunk: string) => {
