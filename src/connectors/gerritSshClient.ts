@@ -58,14 +58,49 @@ export interface GerritDiscussionComment {
   isOwn: boolean;
   /** Comment body (preamble stripped for change-level messages). */
   message: string;
-  /** File path for inline comments, or null for change-level messages. */
+  /** File path for inline comments, or null for change-level and patchset-level comments. */
   file: string | null;
+  /** True when Gerrit anchored this inline comment to /PATCHSET_LEVEL. */
+  patchsetLevel?: boolean;
+  /** Gerrit side for inline comments; unavailable when the REST lookup fails. */
+  side?: "PARENT" | "REVISION";
   /** 1-based line for inline comments, or null. */
   line: number | null;
   /** Patchset the comment belongs to (0 for change-level messages). */
   patchSet: number;
-  /** Comment timestamp in epoch milliseconds. */
-  timestampMs: number;
+  /** Comment timestamp in epoch milliseconds, or null when only SSH data is available. */
+  timestampMs: number | null;
+}
+
+/**
+ * Inline comments as Gerrit's SSH query really emits them (PatchSetCommentAttribute):
+ * only file, line, reviewer and message, sorted by file, patchset, side, line, then
+ * write time.
+ */
+const SshInlineCommentSchema = SshCommentSchema.extend({ timestamp: z.number().optional() });
+const RestDiscussionCommentSchema = z.object({
+  side: z.enum(["PARENT", "REVISION"]).optional(),
+  line: z.number().optional(),
+  message: z.string(),
+  updated: z.string().optional(),
+  author: z.object({
+    name: z.string().optional(),
+    email: z.string().optional(),
+    username: z.string().optional(),
+  }).optional(),
+});
+const RestDiscussionCommentsSchema = z.record(z.string(), z.array(RestDiscussionCommentSchema));
+
+function parseGerritTimestamp(value: string | undefined): number | null {
+  if (value === undefined) return null;
+  const normalized = value
+    .replace(" ", "T")
+    .replace(/\.(\d{3})\d+(?=Z|[+-]|$)/, ".$1");
+  const withTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized)
+    ? normalized
+    : `${normalized}Z`;
+  const timestampMs = Date.parse(withTimezone);
+  return Number.isNaN(timestampMs) ? null : timestampMs;
 }
 
 /** Strip the "Patch Set N: [label]\n\n" preamble Gerrit prepends to every review message. */
@@ -434,7 +469,7 @@ export class GerritSshClient {
     // posting a fresh resolved comment if the lookup is unavailable or finds nothing.
     const replyIds = await this.lookupCommentIdsForReply(info.url, info.number, patchset);
 
-    const commentsByFile: Record<string, Array<{ message: string; line?: number; unresolved: boolean; in_reply_to?: string }>> = {};
+    const commentsByFile: Record<string, Array<{ message: string; line?: number; unresolved: boolean; in_reply_to?: string; is_ai: true }>> = {};
     for (const comment of comments) {
       const key = comment.filePath ?? "/PATCHSET_LEVEL";
       if (!commentsByFile[key]) commentsByFile[key] = [];
@@ -444,6 +479,7 @@ export class GerritSshClient {
         ...(comment.line !== undefined ? { line: comment.line } : {}),
         unresolved: false,
         ...(inReplyTo !== undefined ? { in_reply_to: inReplyTo } : {}),
+        is_ai: true,
       });
     }
 
@@ -509,9 +545,9 @@ export class GerritSshClient {
    *
    * Unlike `getUnresolvedComments` (which is shaped for the author-side feedback
    * loop), this returns the SSH username and keeps VE's own comments so the
-   * reviewer-side reply flow can decide which threads need a response. SSH does
-   * not expose comment UUIDs or a resolved flag, so `uuid` is always null and
-   * resolution is left to the caller (deduped via the reply ledger).
+   * reviewer-side reply flow can decide which threads need a response. REST
+   * enriches current-revision inline comments with side and timestamp metadata;
+   * SSH remains the fallback when anonymous REST reads are unavailable.
    */
   async getDiscussionComments(changeId: string, signal?: AbortSignal): Promise<GerritDiscussionComment[]> {
     const out = await this.query([
@@ -522,20 +558,44 @@ export class GerritSshClient {
     for (const row of rows) {
       const record = row as Record<string, unknown>;
 
-      const rawComments = (record["currentPatchSet"] as Record<string, unknown> | undefined)?.["comments"];
-      if (Array.isArray(rawComments)) {
-        for (const raw of rawComments) {
-          const c = SshCommentSchema.safeParse(raw);
-          if (!c.success) continue;
+      const currentPatchSet = record["currentPatchSet"] as Record<string, unknown> | undefined;
+      const currentPatchSetNumber = typeof currentPatchSet?.["number"] === "number" ? currentPatchSet["number"] : 0;
+      const currentRevisionComments = await this.getCurrentRevisionComments(
+        record["url"],
+        record["number"],
+        signal,
+      );
+      if (currentRevisionComments !== undefined) {
+        for (const { file, comment } of currentRevisionComments) {
           result.push({
-            author: c.data.reviewer?.username ?? c.data.reviewer?.email ?? c.data.reviewer?.name ?? "unknown",
-            isOwn: c.data.reviewer?.username === this.config.user,
-            message: c.data.message,
-            file: c.data.file && c.data.file !== "/PATCHSET_LEVEL" ? c.data.file : null,
-            line: c.data.line ?? null,
-            patchSet: c.data.patchSet ?? 0,
-            timestampMs: c.data.timestamp * 1000,
+            author: comment.author?.username ?? comment.author?.email ?? comment.author?.name ?? "unknown",
+            isOwn: comment.author?.username === this.config.user,
+            message: comment.message,
+            file: file !== "/PATCHSET_LEVEL" ? file : null,
+            ...(file === "/PATCHSET_LEVEL" ? { patchsetLevel: true } : {}),
+            ...(file !== "/PATCHSET_LEVEL" ? { side: comment.side ?? "REVISION" } : {}),
+            line: comment.line ?? null,
+            patchSet: currentPatchSetNumber,
+            timestampMs: parseGerritTimestamp(comment.updated),
           });
+        }
+      } else {
+        const rawComments = currentPatchSet?.["comments"];
+        if (Array.isArray(rawComments)) {
+          for (const raw of rawComments) {
+            const c = SshInlineCommentSchema.safeParse(raw);
+            if (!c.success) continue;
+            result.push({
+              author: c.data.reviewer?.username ?? c.data.reviewer?.email ?? c.data.reviewer?.name ?? "unknown",
+              isOwn: c.data.reviewer?.username === this.config.user,
+              message: c.data.message,
+              file: c.data.file && c.data.file !== "/PATCHSET_LEVEL" ? c.data.file : null,
+              ...(c.data.file === "/PATCHSET_LEVEL" ? { patchsetLevel: true } : {}),
+              line: c.data.line ?? null,
+              patchSet: c.data.patchSet ?? currentPatchSetNumber,
+              timestampMs: c.data.timestamp !== undefined ? c.data.timestamp * 1000 : null,
+            });
+          }
         }
       }
 
@@ -563,5 +623,49 @@ export class GerritSshClient {
       }
     }
     return result;
+  }
+
+  /**
+   * Gerrit's SSH inline-comment output omits side and time. Read the current
+   * revision's REST comments to distinguish parent-side discussions and order
+   * replies; callers can still use SSH data if anonymous REST reads are denied.
+   */
+  private async getCurrentRevisionComments(
+    changeUrl: unknown,
+    changeNumber: unknown,
+    signal?: AbortSignal,
+  ): Promise<Array<{ file: string; comment: z.infer<typeof RestDiscussionCommentSchema> }> | undefined> {
+    if (typeof changeUrl !== "string" || typeof changeNumber !== "number") return undefined;
+
+    try {
+      const change = new URL(changeUrl);
+      const contextPath = change.pathname.match(/^(.*?)(?:\/c\/|\/#\/c\/)/)?.[1] ?? "";
+      const requestSignal = signal === undefined
+        ? AbortSignal.timeout(SSH_TIMEOUT_MS)
+        : AbortSignal.any([signal, AbortSignal.timeout(SSH_TIMEOUT_MS)]);
+      const response = await fetch(
+        `${change.origin}${contextPath}/changes/${changeNumber}/revisions/current/comments`,
+        { signal: requestSignal },
+      );
+      if (!response.ok) {
+        log.debug({ changeNumber, status: response.status }, "Gerrit REST discussion lookup failed");
+        return undefined;
+      }
+
+      const text = (await response.text()).replace(/^\)\]\}'/, "");
+      const parsed = RestDiscussionCommentsSchema.safeParse(JSON.parse(text));
+      if (!parsed.success) {
+        log.debug({ changeNumber }, "Gerrit REST discussion response did not match the expected shape");
+        return undefined;
+      }
+
+      return Object.entries(parsed.data).flatMap(([file, comments]) =>
+        comments.map((comment) => ({ file, comment }))
+      );
+    } catch (err) {
+      signal?.throwIfAborted();
+      log.debug({ err, changeNumber }, "Gerrit REST discussion lookup unavailable; using SSH comment ordering");
+      return undefined;
+    }
   }
 }
