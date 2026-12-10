@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -194,7 +194,8 @@ case "$1" in
     if [[ -n "\${FAKE_RM_FAILS:-}" ]]; then exit 1; fi
     echo absent > "$state/container" ;;
   image)
-    if [[ -n "\${FAKE_MISSING_RELEASE_IMAGES:-}" && "$*" == *:0.4.0* ]]; then exit 1; fi ;;
+    if [[ -n "\${FAKE_MISSING_RELEASE_IMAGES:-}" && "$*" == *:0.4.0* ]]; then exit 1; fi
+    if [[ -n "\${FAKE_MISSING_PREVIOUS_IMAGE:-}" && "$*" == *"\${FAKE_MISSING_PREVIOUS_IMAGE}"* ]]; then exit 1; fi ;;
   tag)
     if [[ -n "\${FAKE_ROLLBACK_TAG_FAILS:-}" && "$*" == *"ve-rollback virtual-engineer:latest"* ]]; then exit 1; fi ;;
   pull)
@@ -244,6 +245,7 @@ if [[ "$version" != "0.3.0" ]]; then printf 'migrated-%s\\n' "$version" >> data/
 
 interface Fixture {
   deploy: string;
+  home: string;
   state: string;
   bin: string;
   releaseCommit: string;
@@ -257,11 +259,13 @@ function createFixture(): Fixture {
   const root = tempDir("ve-update-e2e-");
   const source = join(root, "source");
   const deploy = join(root, "deploy");
+  const home = join(root, "home");
   const state = join(root, "state");
   const bin = join(root, "bin");
   mkdirSync(join(source, "scripts"), { recursive: true });
   mkdirSync(state);
   mkdirSync(bin);
+  mkdirSync(home);
   for (const name of ["update.sh", "update-lib.sh", "start-lib.sh"]) {
     cpSync(join("scripts", name), join(source, "scripts", name));
   }
@@ -291,7 +295,7 @@ function createFixture(): Fixture {
   writeFileSync(join(bin, "curl"), FAKE_CURL);
   chmodSync(join(bin, "docker"), 0o755);
   chmodSync(join(bin, "curl"), 0o755);
-  return { deploy, state, bin, releaseCommit };
+  return { deploy, home, state, bin, releaseCommit };
 }
 
 function runUpdate(fixture: Fixture, args: string[], env: Record<string, string> = {}): { status: number; output: string } {
@@ -300,7 +304,7 @@ function runUpdate(fixture: Fixture, args: string[], env: Record<string, string>
     encoding: "utf8",
     env: {
       PATH: `${fixture.bin}:${process.env["PATH"] ?? ""}`,
-      HOME: fixture.deploy,
+      HOME: fixture.home,
       FAKE_STATE: fixture.state,
       ...env,
     },
@@ -327,7 +331,7 @@ describe("update.sh", () => {
       join(fixture.deploy, ".env"),
       "ADMIN_API_PORT=3100\nVE_UPDATE_HEALTH_TIMEOUT=1\nVE_UPDATE_KEEP_BACKUPS=1\n",
     );
-    const backupsDir = join(fixture.deploy, "data", "backups");
+    const backupsDir = join(fixture.home, ".local", "state", "virtual-engineer", "update-backups");
     mkdirSync(join(backupsDir, "update-20000101T000000Z"), { recursive: true });
     mkdirSync(join(backupsDir, "update-20010101T000000Z"), { recursive: true });
 
@@ -352,6 +356,56 @@ describe("update.sh", () => {
     const backups = readdirSync(backupsDir);
     expect(backups).toHaveLength(1);
     expect(readFileSync(join(backupsDir, backups[0]!, "database", "virtual-engineer.db"), "utf8")).toBe("original\n");
+    expect(existsSync(join(fixture.deploy, "data", "backups"))).toBe(false);
+  });
+
+  it("refuses a symlinked database snapshot before stopping the orchestrator", () => {
+    const fixture = createFixture();
+    const secret = join(fixture.state, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    for (const name of [
+      "virtual-engineer.db",
+      "virtual-engineer.db-wal",
+      "virtual-engineer.db-shm",
+      ".orchestrator-image-hash",
+    ]) {
+      const path = join(fixture.deploy, "data", name);
+      if (existsSync(path)) rmSync(path);
+      symlinkSync(secret, path);
+    }
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("Could not snapshot the current installation");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
+    expect(existsSync(join(fixture.home, ".local", "state", "virtual-engineer", "update-backups"))).toBe(false);
+  });
+
+  it("refuses a backup directory inside the container-writable data directory", () => {
+    const fixture = createFixture();
+
+    const result = runUpdate(fixture, ["0.4.0"], {
+      XDG_STATE_HOME: join(fixture.deploy, "data"),
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("outside the container-writable data directory");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+  });
+
+  it("refuses to stop when a previously selected agent image is unavailable for rollback", () => {
+    const fixture = createFixture();
+    writeFileSync(join(fixture.deploy, "data", "agent-engines.requested"), "copilot\nclaude\n");
+
+    const result = runUpdate(fixture, ["0.4.0"], {
+      FAKE_MISSING_PREVIOUS_IMAGE: "virtual-engineer-workspace-claude:latest",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("virtual-engineer-workspace-claude:latest");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
   });
 
   it("restores the database, .env, checkout and images when the release is unhealthy", () => {
@@ -492,7 +546,7 @@ describe("update.sh", () => {
     expect(readStatus(fixture)).toMatchObject({ state: "failed" });
     expect(readStatus(fixture)["message"]).toContain("Nothing was changed");
     expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
-    expect(existsSync(join(fixture.deploy, "data", "backups"))).toBe(false);
+    expect(existsSync(join(fixture.home, ".local", "state", "virtual-engineer", "update-backups"))).toBe(false);
   });
 
   it("does not back up the database when Docker cannot confirm the orchestrator stopped", () => {
@@ -503,8 +557,9 @@ describe("update.sh", () => {
     expect(result.status).toBe(1);
     expect(readStatus(fixture)).toMatchObject({ state: "failed" });
     expect(readStatus(fixture)["message"]).toContain("database was not backed up");
-    const backups = readdirSync(join(fixture.deploy, "data", "backups"));
-    expect(existsSync(join(fixture.deploy, "data", "backups", backups[0]!, "database"))).toBe(false);
+    const backupsDir = join(fixture.home, ".local", "state", "virtual-engineer", "update-backups");
+    const backups = readdirSync(backupsDir);
+    expect(existsSync(join(backupsDir, backups[0]!, "database"))).toBe(false);
     expect(dockerLog(fixture).some((line) => line.startsWith("start"))).toBe(false);
   });
 
@@ -518,7 +573,7 @@ describe("update.sh", () => {
     expect(readStatus(fixture)["message"]).toContain("Nothing was changed");
     expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
     expect(git(fixture.deploy, "symbolic-ref", "--short", "HEAD")).toBe("main");
-    expect(existsSync(join(fixture.deploy, "data", "backups"))).toBe(false);
+    expect(existsSync(join(fixture.home, ".local", "state", "virtual-engineer", "update-backups"))).toBe(false);
   });
 
   it("refuses to downgrade below the running version", () => {
@@ -567,7 +622,7 @@ describe("update.sh", () => {
       encoding: "utf8",
       env: {
         PATH: `${fixture.bin}:${process.env["PATH"] ?? ""}`,
-        HOME: fixture.deploy,
+        HOME: fixture.home,
         FAKE_STATE: fixture.state,
       },
     });

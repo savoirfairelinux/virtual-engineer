@@ -123,6 +123,24 @@ describe("UpdatesPanel", () => {
     expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
   });
 
+  it("offers a reload when mounted during verification and the update succeeds", async () => {
+    getMock
+      .mockResolvedValueOnce(overview({
+        current: { version: "0.4.0", gitSha: "def5678" },
+        inProgress: true,
+        status: { state: "verifying", from: "0.3.0", to: "0.4.0", message: "Waiting for v0.4.0 to report healthy...", updatedAt: 11 },
+      }))
+      .mockResolvedValue(overview({
+        current: { version: "0.4.0", gitSha: "def5678" },
+        updateAvailable: false,
+        status: { state: "succeeded", from: "0.3.0", to: "0.4.0", message: "Updated from 0.3.0 to 0.4.0.", updatedAt: 12 },
+      }));
+    render(<UpdatesPanel canWrite pollIntervalMs={10} />);
+
+    expect(await screen.findByText("Verifying the new version")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Reload" })).toBeTruthy();
+  });
+
   it("reports a rolled-back update", async () => {
     getMock.mockResolvedValue(overview({
       status: { state: "rolled_back", from: "0.3.0", to: "0.4.0", message: "v0.4.0 did not become healthy. Restored 0.3.0.", updatedAt: 1 },

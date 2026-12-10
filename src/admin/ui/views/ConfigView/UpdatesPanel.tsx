@@ -56,7 +56,7 @@ export function UpdatesPanel({ canWrite, pollIntervalMs = POLL_INTERVAL_MS }: Up
       const next = await api.get<ApiSystemUpdate>(`/api/admin/system/update${refresh ? "?refresh=1" : ""}`);
       if (next.inProgress) {
         tracked.current ??= {
-          fromVersion: next.current.version,
+          fromVersion: next.request === null ? next.status?.from ?? next.current.version : next.current.version,
           since: next.request?.requestedAt ?? next.status?.updatedAt ?? 0,
         };
       }

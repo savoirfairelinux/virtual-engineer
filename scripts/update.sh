@@ -160,48 +160,97 @@ BACKUP_DIR=""
 PREVIOUS_REF=""
 PREVIOUS_IMAGE_TAG=""
 ROLLBACK_IMAGES=()
+BACKUP_ROOT=""
 
 # The release whose published images the current version runs, or nothing for
 # local builds. VE_IMAGE_TAG may have come from the shell rather than .env;
 # start.sh then left an image: marker instead of a build hash.
 previous_image_tag() {
-  local data_dir="$1" tag
+  local marker_dir="$1" tag
   tag=$(dotenv_value "$ENV_FILE" VE_IMAGE_TAG)
-  if [[ -z "$tag" && "$(cat "$data_dir/.orchestrator-image-hash" 2>/dev/null || true)" == image:* ]]; then
+  if [[ -z "$tag" && "$(cat "$marker_dir/.orchestrator-image-hash" 2>/dev/null || true)" == image:* ]]; then
     tag="$CURRENT_VERSION"
   fi
   [[ -z "$tag" ]] || normalize_release_version "$tag"
 }
 
+resolve_update_backup_root() {
+  local state_dir
+  state_dir=$(resolve_openshell_state_dir "" "$(dotenv_value "$ENV_FILE" XDG_STATE_HOME)" "${HOME:-}") || return 1
+  printf '%s/update-backups\n' "$state_dir"
+}
+
 local_images() {
-  local agent_base engine
+  local data_dir="$1" agent_base engine engines
   printf '%s\n' virtual-engineer:latest
   agent_base=$(dotenv_value "$ENV_FILE" AGENT_CONTAINER_IMAGE)
   agent_base="${agent_base:-virtual-engineer-workspace:latest}"
   [[ "$agent_base" == *@* ]] && return 0
-  for engine in "${AGENT_ENGINE_CATALOG[@]}"; do
+  engines=$(resolve_agent_engines "$data_dir" "$(dotenv_value "$ENV_FILE" AGENT_ENGINES)") || return 1
+  while IFS= read -r engine; do
+    [[ -n "$engine" ]] || continue
     agent_engine_image "$agent_base" "$engine"
-  done
+  done <<< "$engines"
+}
+
+validate_snapshot_input() {
+  local source="$1"
+  if [[ -L "$source" ]]; then
+    warn "Refusing to snapshot symlinked data file: ${source}"
+    return 1
+  fi
+  if [[ -e "$source" && ! -f "$source" ]]; then
+    warn "Refusing to snapshot non-regular data file: ${source}"
+    return 1
+  fi
+  return 0
+}
+
+copy_snapshot_input() {
+  local source="$1" destination="$2"
+  validate_snapshot_input "$source" || return 1
+  [[ ! -L "$source" && -f "$source" ]] || return 1
+  dd if="$source" of="$destination" iflag=nofollow,nonblock conv=excl status=none || return 1
+  chmod 600 "$destination"
 }
 
 snapshot() {
-  local data_dir="$1" state="$2" image marker running_image=""
-  BACKUP_DIR="$data_dir/backups/update-$(date -u +%Y%m%dT%H%M%SZ)"
-  mkdir -p "$BACKUP_DIR/markers" || return 1
-  chmod 700 "$data_dir/backups" "$BACKUP_DIR" || return 1
-  PREVIOUS_REF=$(git -C "$ROOT_DIR" symbolic-ref -q --short HEAD || git -C "$ROOT_DIR" rev-parse HEAD) || return 1
-  printf '%s\n' "$PREVIOUS_REF" > "$BACKUP_DIR/git-ref" || return 1
-  PREVIOUS_IMAGE_TAG=$(previous_image_tag "$data_dir") || return 1
-  printf '%s\n' "$PREVIOUS_IMAGE_TAG" > "$BACKUP_DIR/image-tag" || return 1
-  cp -p "$ENV_FILE" "$BACKUP_DIR/env" || return 1
+  local data_dir="$1" state="$2" image marker suffix running_image="" images canonical_data_dir
+  BACKUP_ROOT=$(resolve_update_backup_root) || return 1
+  canonical_data_dir=$(realpath -e "$data_dir") || return 1
+  BACKUP_ROOT=$(realpath -m "$BACKUP_ROOT") || return 1
+  if [[ "$canonical_data_dir" == "/" || "$BACKUP_ROOT/" == "$canonical_data_dir/"* ]]; then
+    warn "Update backups must be stored outside the container-writable data directory: ${BACKUP_ROOT}"
+    return 1
+  fi
   for marker in "$data_dir"/.orchestrator-image-hash "$data_dir"/.orchestrator-run-config-hash \
       "$data_dir"/.agent-image-hash* "$data_dir"/agent-engines.installed "$data_dir"/agent-engines.forced; do
-    if [[ -f "$marker" ]]; then cp -p "$marker" "$BACKUP_DIR/markers/" || return 1; fi
+    if [[ -e "$marker" || -L "$marker" ]]; then validate_snapshot_input "$marker" || return 1; fi
   done
+  for suffix in "" -wal -shm; do
+    validate_snapshot_input "$data_dir/virtual-engineer.db${suffix}" || return 1
+  done
+  mkdir -p "$BACKUP_ROOT" || return 1
+  chmod 700 "$BACKUP_ROOT" || return 1
+  BACKUP_DIR="$BACKUP_ROOT/update-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$BACKUP_DIR/markers" || return 1
+  chmod 700 "$BACKUP_DIR" || return 1
+  PREVIOUS_REF=$(git -C "$ROOT_DIR" symbolic-ref -q --short HEAD || git -C "$ROOT_DIR" rev-parse HEAD) || return 1
+  printf '%s\n' "$PREVIOUS_REF" > "$BACKUP_DIR/git-ref" || return 1
+  for marker in "$data_dir"/.orchestrator-image-hash "$data_dir"/.orchestrator-run-config-hash \
+      "$data_dir"/.agent-image-hash* "$data_dir"/agent-engines.installed "$data_dir"/agent-engines.forced; do
+    if [[ -e "$marker" || -L "$marker" ]]; then
+      copy_snapshot_input "$marker" "$BACKUP_DIR/markers/$(basename "$marker")" || return 1
+    fi
+  done
+  PREVIOUS_IMAGE_TAG=$(previous_image_tag "$BACKUP_DIR/markers") || return 1
+  printf '%s\n' "$PREVIOUS_IMAGE_TAG" > "$BACKUP_DIR/image-tag" || return 1
+  cp -p "$ENV_FILE" "$BACKUP_DIR/env" || return 1
   if [[ "$state" != "absent" ]]; then
     running_image=$(docker inspect ve-orchestrator --format '{{.Image}}') || return 1
     [[ -n "$running_image" ]] || return 1
   fi
+  images=$(local_images "$data_dir") || return 1
   while IFS= read -r image; do
     if [[ "$image" == "virtual-engineer:latest" && -n "$running_image" ]]; then
       docker tag "$running_image" "$(rollback_image_tag "$image")" || return 1
@@ -209,18 +258,22 @@ snapshot() {
     elif docker image inspect "$image" >/dev/null 2>&1; then
       docker tag "$image" "$(rollback_image_tag "$image")" || return 1
       ROLLBACK_IMAGES+=("$image")
+    else
+      warn "Required rollback image is unavailable: ${image}"
+      return 1
     fi
-  done < <(local_images)
+  done <<< "$images"
 }
 
 # The backup only appears as $BACKUP_DIR/database once every file is copied,
 # so a partial copy can never be restored over the live database.
 backup_database() {
-  local data_dir="$1" suffix partial="$BACKUP_DIR/database.partial"
+  local data_dir="$1" suffix source partial="$BACKUP_DIR/database.partial"
   rm -rf "$partial" && mkdir -p "$partial" || return 1
   for suffix in "" -wal -shm; do
-    if [[ -f "$data_dir/virtual-engineer.db${suffix}" ]]; then
-      cp -p "$data_dir/virtual-engineer.db${suffix}" "$partial/" || return 1
+    source="$data_dir/virtual-engineer.db${suffix}"
+    if [[ -e "$source" || -L "$source" ]]; then
+      copy_snapshot_input "$source" "$partial/virtual-engineer.db${suffix}" || return 1
     fi
   done
   mv "$partial" "$BACKUP_DIR/database"
@@ -389,12 +442,12 @@ run_update() {
   [[ "$running_label" == "$TARGET_VERSION" ]] \
     || rollback "$data_dir" "The running image reports version '${running_label}', not ${TARGET_VERSION}." "$url"
 
-  prune_update_backups "$data_dir/backups" "$KEEP_BACKUPS" || warn "Could not prune old update backups."
+  prune_update_backups "$BACKUP_ROOT" "$KEEP_BACKUPS" || warn "Could not prune old update backups."
   set_status succeeded "Updated from ${CURRENT_VERSION} to ${TARGET_VERSION}."
 }
 
 main() {
-  local mode="update" requested="" requested_log_file="" data_dir
+  local mode="update" requested="" requested_log_file="" data_dir backup_root
   case "${1:-}" in
     --help|-h) sed -n '2,26p' "$0"; return 0 ;;
     --check|--install-service|--uninstall-service|--from-request) mode="${1#--}"; shift ;;
@@ -460,7 +513,8 @@ main() {
     return 0
   fi
   if [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_lt "$TARGET_VERSION" "$CURRENT_VERSION"; then
-    fail "Refusing to downgrade from ${CURRENT_VERSION} to ${TARGET_VERSION}: the database may already use newer migrations. Restore a backup from ${data_dir}/backups instead."
+    backup_root=$(resolve_update_backup_root) || fail "Could not resolve the host update-backup directory."
+    fail "Refusing to downgrade from ${CURRENT_VERSION} to ${TARGET_VERSION}: the database may already use newer migrations. Restore a backup from ${backup_root} instead."
   fi
   (exec 9>&-; run_update "$data_dir")
 }
