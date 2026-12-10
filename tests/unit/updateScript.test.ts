@@ -90,11 +90,39 @@ describe("update.sh helpers", () => {
     expect(readFileSync(first, "utf8")).toBe("first update\n");
   });
 
+  it("writes the installed marker using a supplied updater-state path", () => {
+    const dir = tempDir("ve-update-state-");
+    const marker = join(dir, "shared", "updater.installed");
+    const secret = join(dir, "host-secret");
+    mkdirSync(join(dir, "shared"));
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, marker);
+
+    runLib('write_updater_installed "$1" 1800000000', [marker]);
+
+    expect(readFileSync(marker, "utf8")).toBe("installed_at=1800000000\nunit=virtual-engineer-updater\n");
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
+    expect(execFileSync("stat", ["-c", "%a", marker], { encoding: "utf8" }).trim()).toBe("644");
+  });
+
   it("writes a single-line status file the orchestrator can parse", () => {
     const status = join(tempDir("ve-update-status-"), "update.status");
     runLib('write_update_status "$1" failed 0.3.0 0.4.0 "$2"', [status, "line one\nline two"]);
     const text = readFileSync(status, "utf8");
     expect(text).toMatch(/^state=failed\nfrom=0\.3\.0\nto=0\.4\.0\nmessage=line one line two\nupdated_at=\d+\n$/);
+  });
+
+  it("replaces a symlinked status destination without writing through it", () => {
+    const dir = tempDir("ve-update-status-");
+    const status = join(dir, "update.status");
+    const secret = join(dir, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, status);
+
+    runLib('write_update_status "$1" succeeded 0.3.0 0.4.0 Updated', [status]);
+
+    expect(readFileSync(status, "utf8")).toContain("state=succeeded\n");
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
   });
 
   it("extracts the tag of the latest GitHub release", () => {
@@ -140,13 +168,14 @@ describe("update.sh helpers", () => {
   });
 
   it("generates systemd units that run the updater as the deploying user", () => {
-    const units = runLib('updater_units /srv/ve /srv/ve/data deploy docker /home/deploy /usr/bin:/bin /var/lib/ve/openshell');
+    const units = runLib('updater_units /srv/ve /srv/ve/data deploy docker /home/deploy /usr/bin:/bin /var/lib/ve/openshell /home/deploy/.local/state/virtual-engineer/updater');
     expect(units).toContain("PathExists=/srv/ve/data/update.request");
     expect(units).toContain("User=deploy\nGroup=docker");
     expect(units).toContain("ExecStart=/srv/ve/scripts/update.sh --from-request");
     expect(units).toContain("Environment=DATA_DIR=/srv/ve/data");
     expect(units).toContain("Environment=OPENSHELL_STATE_DIR=/var/lib/ve/openshell");
-    expect(() => runLib('updater_units "/srv/my ve" /srv/ve/data deploy docker /home/deploy /usr/bin 2>/dev/null')).toThrow();
+    expect(units).toContain("Environment=UPDATER_STATE_DIR=/home/deploy/.local/state/virtual-engineer/updater");
+    expect(() => runLib('updater_units "/srv/my ve" /srv/ve/data deploy docker /home/deploy /usr/bin 2>/dev/null /home/deploy/.local/state/virtual-engineer/updater')).toThrow();
   });
 
   it("resolves the effective OpenShell state directory from environment and dotenv overrides", () => {
@@ -271,7 +300,7 @@ function createFixture(): Fixture {
   }
   writeFileSync(join(source, "scripts", "start.sh"), FAKE_START);
   chmodSync(join(source, "scripts", "start.sh"), 0o755);
-  writeFileSync(join(source, ".gitignore"), "data/\n.env\n");
+  writeFileSync(join(source, ".gitignore"), "data/\n.env\nnew-release-ignored.txt\n");
   writeFileSync(join(source, "package.json"), '{\n  "name": "virtual-engineer",\n  "version": "0.3.0",\n}\n');
   git(source, "init", "--initial-branch=main");
   git(source, "config", "user.email", "tests@example.invalid");
@@ -280,7 +309,11 @@ function createFixture(): Fixture {
   git(source, "commit", "-m", "0.3.0");
   git(source, "checkout", "-q", "-b", "release");
   writeFileSync(join(source, "package.json"), '{\n  "name": "virtual-engineer",\n  "version": "0.4.0",\n}\n');
-  git(source, "commit", "-am", "0.4.0");
+  writeFileSync(join(source, "new-release-file.txt"), "added by release\n");
+  writeFileSync(join(source, "new-release-ignored.txt"), "added by release\n");
+  git(source, "add", "package.json", "new-release-file.txt");
+  git(source, "add", "-f", "new-release-ignored.txt");
+  git(source, "commit", "-m", "0.4.0");
   git(source, "tag", "v0.4.0");
   const releaseCommit = git(source, "rev-parse", "HEAD");
   git(source, "checkout", "-q", "main");
@@ -293,9 +326,25 @@ function createFixture(): Fixture {
   writeFileSync(join(state, "log"), "");
   writeFileSync(join(bin, "docker"), FAKE_DOCKER);
   writeFileSync(join(bin, "curl"), FAKE_CURL);
+  writeFileSync(join(bin, "systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+  writeFileSync(join(bin, "sudo"), "#!/usr/bin/env bash\nexit 0\n");
   chmodSync(join(bin, "docker"), 0o755);
   chmodSync(join(bin, "curl"), 0o755);
+  chmodSync(join(bin, "systemctl"), 0o755);
+  chmodSync(join(bin, "sudo"), 0o755);
   return { deploy, home, state, bin, releaseCommit };
+}
+
+function updateStateDir(fixture: Fixture): string {
+  return join(fixture.home, ".local", "state", "virtual-engineer", "updater");
+}
+
+function updateSharedDir(fixture: Fixture): string {
+  return join(updateStateDir(fixture), "shared");
+}
+
+function updateLogsDir(fixture: Fixture): string {
+  return join(updateStateDir(fixture), "logs");
 }
 
 function runUpdate(fixture: Fixture, args: string[], env: Record<string, string> = {}): { status: number; output: string } {
@@ -306,6 +355,7 @@ function runUpdate(fixture: Fixture, args: string[], env: Record<string, string>
       PATH: `${fixture.bin}:${process.env["PATH"] ?? ""}`,
       HOME: fixture.home,
       FAKE_STATE: fixture.state,
+      FAKE_UPDATE_SHARED_DIR: updateSharedDir(fixture),
       ...env,
     },
   });
@@ -313,7 +363,7 @@ function runUpdate(fixture: Fixture, args: string[], env: Record<string, string>
 }
 
 function readStatus(fixture: Fixture): Record<string, string> {
-  const text = readFileSync(join(fixture.deploy, "data", "update.status"), "utf8");
+  const text = readFileSync(join(updateSharedDir(fixture), "update.status"), "utf8");
   return Object.fromEntries(text.trim().split("\n").map((line) => {
     const index = line.indexOf("=");
     return [line.slice(0, index), line.slice(index + 1)];
@@ -591,6 +641,9 @@ describe("update.sh", () => {
     const fixture = createFixture();
     const request = join(fixture.deploy, "data", "update.request");
     const logFile = "update-20261210T183721Z-abcdef12.log";
+    const secret = join(fixture.state, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, join(fixture.deploy, "data", logFile));
     writeFileSync(request, `version=0.4.0\nrequested_by=admin\nlog_file=${logFile}\n`);
 
     const result = runUpdate(fixture, ["--from-request"]);
@@ -598,14 +651,16 @@ describe("update.sh", () => {
     expect(result.status, result.output).toBe(0);
     expect(existsSync(request)).toBe(false);
     expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
-    expect(readFileSync(join(fixture.deploy, "data", logFile), "utf8")).toContain(logFile);
+    expect(readFileSync(join(updateLogsDir(fixture), logFile), "utf8")).toContain(logFile);
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
   });
 
   it("waits for another updater's lock before consuming an admin request", () => {
     const fixture = createFixture();
     const request = join(fixture.deploy, "data", "update.request");
-    const lock = join(fixture.deploy, "data", ".update.lock");
+    const lock = join(updateStateDir(fixture), ".update.lock");
     const marker = join(fixture.state, "lock-acquired");
+    mkdirSync(updateStateDir(fixture), { recursive: true });
     writeFileSync(request, "version=0.4.0\nrequested_by=admin\n");
 
     const result = spawnSync("bash", ["-c", `
@@ -624,6 +679,7 @@ describe("update.sh", () => {
         PATH: `${fixture.bin}:${process.env["PATH"] ?? ""}`,
         HOME: fixture.home,
         FAKE_STATE: fixture.state,
+        FAKE_UPDATE_SHARED_DIR: updateSharedDir(fixture),
       },
     });
 
@@ -642,7 +698,7 @@ describe("update.sh", () => {
       `#!/usr/bin/env bash
 for target; do
   if [[ "$target" == */update.request ]]; then
-    sed -n 's/^state=//p' "\${target%/*}/update.status" > "$FAKE_STATE/status-before-request-removal"
+    sed -n 's/^state=//p' "$FAKE_UPDATE_SHARED_DIR/update.status" > "$FAKE_STATE/status-before-request-removal"
   fi
 done
 exec /bin/rm "$@"
@@ -664,6 +720,85 @@ exec /bin/rm "$@"
 
     expect(result.status).toBe(1);
     expect(readStatus(fixture)["message"]).toContain("local changes");
+  });
+
+  it("refuses an untracked file that the target release would overwrite before stopping", () => {
+    const fixture = createFixture();
+    writeFileSync(join(fixture.deploy, "new-release-file.txt"), "operator data\n");
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("untracked path");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+    expect(readFileSync(join(fixture.deploy, "new-release-file.txt"), "utf8")).toBe("operator data\n");
+  });
+
+  it("refuses an ignored file that the target release would overwrite before stopping", () => {
+    const fixture = createFixture();
+    writeFileSync(join(fixture.deploy, "new-release-ignored.txt"), "operator data\n");
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("untracked path");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+    expect(readFileSync(join(fixture.deploy, "new-release-ignored.txt"), "utf8")).toBe("operator data\n");
+  });
+
+  it("writes status outside DATA_DIR when it contains a planted symlink", () => {
+    const fixture = createFixture();
+    const secret = join(fixture.state, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, join(fixture.deploy, "data", "update.status"));
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status, result.output).toBe(0);
+    expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
+  });
+
+  it("installs the marker outside DATA_DIR when it contains a planted symlink", () => {
+    const fixture = createFixture();
+    const secret = join(fixture.state, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, join(fixture.deploy, "data", "updater.installed"));
+
+    const result = runUpdate(fixture, ["--install-service"]);
+
+    expect(result.status, result.output).toBe(0);
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
+    expect(readFileSync(join(updateSharedDir(fixture), "updater.installed"), "utf8"))
+      .toContain("unit=virtual-engineer-updater");
+  });
+
+  it("does not use a DATA_DIR lock symlink", () => {
+    const fixture = createFixture();
+    const secret = join(fixture.state, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, join(fixture.deploy, "data", ".update.lock"));
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status, result.output).toBe(0);
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
+  });
+
+  it("refuses a symlinked host updater lock without opening its target", () => {
+    const fixture = createFixture();
+    const stateDir = updateStateDir(fixture);
+    mkdirSync(stateDir, { recursive: true });
+    const secret = join(fixture.state, "host-secret");
+    writeFileSync(secret, "host-only secret\n");
+    symlinkSync(secret, join(stateDir, ".update.lock"));
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("lock file must not be a symlink");
+    expect(readFileSync(secret, "utf8")).toBe("host-only secret\n");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
   });
 
   it("leaves the running orchestrator and its database alone when docker stop fails", () => {

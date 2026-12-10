@@ -20,6 +20,8 @@
 #
 # Optional environment variables (shell values override matching entries in .env):
 #   DATA_DIR                   (default: ./data)
+#   UPDATER_STATE_DIR          (default: $XDG_STATE_HOME/virtual-engineer/updater
+#                               or ~/.local/state/virtual-engineer/updater)
 #   VE_UPDATE_REMOTE           Git remote holding release tags (default: origin)
 #   VE_UPDATE_HEALTH_TIMEOUT   seconds to wait for /health (default: 300)
 #   VE_UPDATE_KEEP_BACKUPS     update backups to keep (default: 3)
@@ -119,11 +121,11 @@ wait_for_health() {
 # ─── systemd service ─────────────────────────────────────────────────────────
 
 install_service() {
-  local data_dir="$1" units openshell_state_dir unit_dir="/etc/systemd/system" temporary_dir
+  local data_dir="$1" state_dir="$2" units openshell_state_dir unit_dir="/etc/systemd/system" temporary_dir
   command -v systemctl >/dev/null 2>&1 || fail "systemd is required to let the admin UI request updates."
   openshell_state_dir=$(updater_openshell_state_dir "$ENV_FILE" "$HOME") \
     || fail "Cannot resolve the managed OpenShell state directory."
-  units=$(updater_units "$ROOT_DIR" "$data_dir" "$(id -un)" "$(id -gn)" "$HOME" "$PATH" "$openshell_state_dir") \
+  units=$(updater_units "$ROOT_DIR" "$data_dir" "$(id -un)" "$(id -gn)" "$HOME" "$PATH" "$openshell_state_dir" "$state_dir") \
     || fail "Cannot generate the updater service."
   temporary_dir=$(mktemp -d)
   awk -v dir="$temporary_dir" '
@@ -135,23 +137,43 @@ install_service() {
   rm -rf "$temporary_dir"
   sudo systemctl daemon-reload
   sudo systemctl enable --now "${SERVICE_NAME}.path"
-  {
-    printf 'installed_at=%s\n' "$(date +%s)"
-    printf 'unit=%s\n' "$SERVICE_NAME"
-  } > "$data_dir/$UPDATER_INSTALLED_FILE"
-  chmod 644 "$data_dir/$UPDATER_INSTALLED_FILE"
+  write_updater_installed "$state_dir/shared/$UPDATER_INSTALLED_FILE" \
+    || fail "Could not write the updater-installed marker."
   info "Done. Configuration → System → Updates can now start updates."
 }
 
 uninstall_service() {
-  local data_dir="$1"
+  local data_dir="$1" state_dir="$2"
   if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now "${SERVICE_NAME}.path" 2>/dev/null || true
     sudo rm -f "/etc/systemd/system/${SERVICE_NAME}.path" "/etc/systemd/system/${SERVICE_NAME}.service"
     sudo systemctl daemon-reload
   fi
-  rm -f "$data_dir/$UPDATER_INSTALLED_FILE" "$data_dir/$UPDATE_REQUEST_FILE"
+  rm -f "$state_dir/shared/$UPDATER_INSTALLED_FILE" "$data_dir/$UPDATER_INSTALLED_FILE" \
+    "$data_dir/$UPDATE_REQUEST_FILE"
   info "Updater service removed."
+}
+
+prepare_updater_state_dir() {
+  local data_dir="$1" requested_dir="$2" canonical_data_dir canonical_state_dir path
+  [[ "$requested_dir" == /* ]] || requested_dir="$ROOT_DIR/$requested_dir"
+  canonical_data_dir=$(realpath -e -- "$data_dir") || return 1
+  canonical_state_dir=$(realpath -m -- "$requested_dir") || return 1
+  if [[ "$canonical_state_dir" == "/" || "$canonical_state_dir" == "$canonical_data_dir" \
+      || "$canonical_state_dir/" == "$canonical_data_dir/"* ]]; then
+    warn "Updater state must be stored outside the container-writable data directory: ${canonical_state_dir}"
+    return 1
+  fi
+  for path in "$canonical_state_dir" "$canonical_state_dir/shared" "$canonical_state_dir/logs"; do
+    if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
+      warn "Updater state path must not be a symlink or non-directory: ${path}"
+      return 1
+    fi
+  done
+  mkdir -p "$canonical_state_dir/shared" "$canonical_state_dir/logs" || return 1
+  chmod 700 "$canonical_state_dir" "$canonical_state_dir/logs" || return 1
+  chmod 755 "$canonical_state_dir/shared" || return 1
+  printf '%s\n' "$canonical_state_dir"
 }
 
 # ─── Snapshot and rollback ───────────────────────────────────────────────────
@@ -370,6 +392,42 @@ prefetch_images() {
   done
 }
 
+find_untracked_checkout_conflict() {
+  local target_ref="$1" target_path candidate relative remaining component target_paths
+  target_paths=$(mktemp "$UPDATER_STATE_DIR/.target-paths.XXXXXX") || return 2
+  if ! git -C "$ROOT_DIR" ls-tree -r -z --name-only "$target_ref" > "$target_paths"; then
+    rm -f "$target_paths"
+    return 2
+  fi
+  while IFS= read -r -d '' target_path; do
+    candidate="$ROOT_DIR"
+    relative=""
+    remaining="$target_path"
+    while [[ "$remaining" == */* ]]; do
+      component="${remaining%%/*}"
+      remaining="${remaining#*/}"
+      candidate="$candidate/$component"
+      relative="${relative:+$relative/}$component"
+      if [[ -L "$candidate" || ( -e "$candidate" && ! -d "$candidate" ) ]] \
+          && ! GIT_LITERAL_PATHSPECS=1 git -C "$ROOT_DIR" ls-files --error-unmatch -- "$relative" >/dev/null 2>&1; then
+        printf '%s\n' "$target_path"
+        rm -f "$target_paths"
+        return 0
+      fi
+    done
+    candidate="$candidate/$remaining"
+    relative="${relative:+$relative/}$remaining"
+    if [[ -e "$candidate" || -L "$candidate" ]] \
+        && ! GIT_LITERAL_PATHSPECS=1 git -C "$ROOT_DIR" ls-files --error-unmatch -- "$relative" >/dev/null 2>&1; then
+      printf '%s\n' "$target_path"
+      rm -f "$target_paths"
+      return 0
+    fi
+  done < "$target_paths"
+  rm -f "$target_paths"
+  return 1
+}
+
 # A systemd service has no login SSH agent; reuse the one the running
 # orchestrator was started with while its socket still exists.
 adopt_orchestrator_ssh_agent() {
@@ -385,6 +443,7 @@ adopt_orchestrator_ssh_agent() {
 
 run_update() {
   local data_dir="$1" host port url state was_running=0 stopped=1 running_label admin_api_enabled
+  local untracked_conflict="" conflict_status=0
 
   [[ -f "$ENV_FILE" ]] || fail "Missing ${ENV_FILE}; run ./scripts/start.sh once first."
   git -C "$ROOT_DIR" diff --quiet HEAD -- \
@@ -398,6 +457,12 @@ run_update() {
   set_status preparing "Fetching release v${TARGET_VERSION}..."
   git -C "$ROOT_DIR" fetch --quiet "$REMOTE" "refs/tags/v${TARGET_VERSION}:refs/tags/v${TARGET_VERSION}" \
     || fail "Release tag v${TARGET_VERSION} was not found on ${REMOTE}."
+  untracked_conflict=$(find_untracked_checkout_conflict "v${TARGET_VERSION}") || conflict_status=$?
+  if (( conflict_status == 0 )); then
+    fail "The target release would overwrite untracked path '${untracked_conflict}'; move it before updating."
+  elif (( conflict_status != 1 )); then
+    fail "Could not inspect the target release tree; nothing was changed."
+  fi
   set_status preparing "Pulling the v${TARGET_VERSION} images; the current version keeps running..."
   prefetch_images "$data_dir" \
     || fail "The v${TARGET_VERSION} images are not available (not published yet, or no registry access). Nothing was changed."
@@ -447,7 +512,7 @@ run_update() {
 }
 
 main() {
-  local mode="update" requested="" requested_log_file="" data_dir backup_root
+  local mode="update" requested="" requested_log_file="" data_dir backup_root requested_state_dir
   case "${1:-}" in
     --help|-h) sed -n '2,26p' "$0"; return 0 ;;
     --check|--install-service|--uninstall-service|--from-request) mode="${1#--}"; shift ;;
@@ -460,16 +525,30 @@ main() {
   [[ "$KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]] || { echo "VE_UPDATE_KEEP_BACKUPS must be a positive integer." >&2; return 1; }
 
   data_dir=$(resolve_data_dir)
+  if [[ "$mode" == "check" ]]; then
+    echo "Running version: $(running_version)"
+    echo "Latest release:  $(latest_release || echo unavailable)"
+    return 0
+  fi
+  requested_state_dir=$(updater_state_path "$ENV_FILE" "${HOME:-}") \
+    || { echo "[ERROR] Cannot resolve the updater state directory." >&2; return 1; }
+  UPDATER_STATE_DIR=$(prepare_updater_state_dir "$data_dir" "$requested_state_dir") \
+    || { echo "[ERROR] Could not prepare host-only updater state." >&2; return 1; }
+  UPDATER_SHARED_DIR="$UPDATER_STATE_DIR/shared"
+  UPDATE_LOG_DIR="$UPDATER_STATE_DIR/logs"
   case "$mode" in
-    install-service) install_service "$data_dir"; return 0 ;;
-    uninstall-service) uninstall_service "$data_dir"; return 0 ;;
-    check)
-      echo "Running version: $(running_version)"
-      echo "Latest release:  $(latest_release || echo unavailable)"
-      return 0 ;;
+    install-service) install_service "$data_dir" "$UPDATER_STATE_DIR"; return 0 ;;
+    uninstall-service) uninstall_service "$data_dir" "$UPDATER_STATE_DIR"; return 0 ;;
   esac
 
-  exec 9>"$data_dir/.update.lock"
+  local lock_path="$UPDATER_STATE_DIR/.update.lock"
+  if [[ -L "$lock_path" || ( -e "$lock_path" && ! -f "$lock_path" ) ]]; then
+    echo "[ERROR] Updater lock file must not be a symlink or non-regular file: ${lock_path}" >&2
+    return 1
+  fi
+  umask 077
+  exec 9>>"$lock_path"
+  chmod 600 "$lock_path" || { echo "[ERROR] Could not secure the updater lock file." >&2; return 1; }
   if [[ "$mode" == "from-request" ]]; then
     flock 9 || { echo "[ERROR] Could not acquire the update lock for the queued request." >&2; return 1; }
   else
@@ -480,9 +559,9 @@ main() {
     requested_log_file=$(read_update_log_file "$data_dir/$UPDATE_REQUEST_FILE" 2>/dev/null || true)
   fi
 
-  STATUS_PATH="$data_dir/$UPDATE_STATUS_FILE"
-  UPDATE_LOG_PATH=$(create_update_log "$data_dir" "$requested_log_file") \
-    || fail "Could not create an update log in ${data_dir}."
+  STATUS_PATH="$UPDATER_SHARED_DIR/$UPDATE_STATUS_FILE"
+  UPDATE_LOG_PATH=$(create_update_log "$UPDATE_LOG_DIR" "$requested_log_file") \
+    || fail "Could not create an update log in ${UPDATE_LOG_DIR}."
   exec > >(tee "$UPDATE_LOG_PATH" 9>&-) 2>&1
   info "Writing updater output to ${UPDATE_LOG_PATH}"
 

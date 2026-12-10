@@ -11,6 +11,8 @@
 #
 # Optional environment variables:
 #   DATA_DIR       (default: ./data)
+#   UPDATER_STATE_DIR (default: $XDG_STATE_HOME/virtual-engineer/updater or
+#                      $HOME/.local/state/virtual-engineer/updater)
 #   OPENSHELL_STATE_DIR (default: $XDG_STATE_HOME/virtual-engineer or
 #                        $HOME/.local/state/virtual-engineer) persistent local
 #                        OpenShell/Keycloak bootstrap state
@@ -122,6 +124,21 @@ reclaim_root_owned_tree() {
 
 ensure_dir "$DATA_DIR"    755
 DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+UPDATER_STATE_DIR=$(resolve_updater_state_dir \
+  "${UPDATER_STATE_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:-}") \
+  || error "Cannot resolve the host updater state directory."
+[[ "$UPDATER_STATE_DIR" == /* ]] || UPDATER_STATE_DIR="$ROOT_DIR/$UPDATER_STATE_DIR"
+UPDATER_STATE_DIR=$(realpath -m -- "$UPDATER_STATE_DIR") \
+  || error "Cannot resolve the host updater state directory."
+CANONICAL_DATA_DIR=$(realpath -e -- "$DATA_DIR") \
+  || error "Cannot resolve DATA_DIR."
+if [[ "$UPDATER_STATE_DIR" == "$CANONICAL_DATA_DIR" \
+    || "$UPDATER_STATE_DIR/" == "$CANONICAL_DATA_DIR/"* ]]; then
+  error "UPDATER_STATE_DIR must be outside the container-writable data directory."
+fi
+ensure_dir "$UPDATER_STATE_DIR" 700
+ensure_dir "$UPDATER_STATE_DIR/shared" 755
+ensure_dir "$UPDATER_STATE_DIR/logs" 700
 OPENSHELL_PORT_FORWARD_PID="${DATA_DIR}/.openshell-port-forward.pid"
 OPENSHELL_CONFIG_DIR="${DATA_DIR}/openshell-cli-config"
 ensure_dir "$OPENSHELL_CONFIG_DIR" 700
@@ -909,11 +926,13 @@ DOCKER_RUN_ARGS=(
   "${OIDC_DOCKER_HOST_ARGS[@]}"
   --env-file "$ROOT_DIR/.env"
   -e DATABASE_PATH=/app/data/virtual-engineer.db
+  -e VE_UPDATER_SHARED_DIR=/app/updater-state
   -e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"
   -e GH_CONFIG_DIR=/ve-gh
   --security-opt label:disable
   -v /etc/localtime:/etc/localtime:ro
   -v "$DATA_DIR:/app/data:Z"
+  -v "$UPDATER_STATE_DIR/shared:/app/updater-state:ro,Z"
   -v "$HOME/.config/gh:/ve-gh:ro"
   --tmpfs "/tmp/ve-review-diffs:rw,size=${REVIEW_DIFF_TMPFS_SIZE}"
   "${SSH_AGENT_ARGS[@]}"

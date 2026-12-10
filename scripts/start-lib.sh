@@ -98,6 +98,22 @@ resolve_openshell_state_dir() {
   fi
 }
 
+resolve_updater_state_dir() {
+  local configured_dir="$1"
+  local xdg_state_home="$2"
+  local home_dir="$3"
+  if [[ -n "$configured_dir" ]]; then
+    printf '%s\n' "$configured_dir"
+  elif [[ -n "$xdg_state_home" ]]; then
+    printf '%s/virtual-engineer/updater\n' "$xdg_state_home"
+  elif [[ -n "$home_dir" ]]; then
+    printf '%s/.local/state/virtual-engineer/updater\n' "$home_dir"
+  else
+    printf 'Set UPDATER_STATE_DIR, XDG_STATE_HOME, or HOME: updater state must be stored outside DATA_DIR.\n' >&2
+    return 1
+  fi
+}
+
 migrate_local_oidc_state() {
   local legacy_dir="$1"
   local state_dir="$2"

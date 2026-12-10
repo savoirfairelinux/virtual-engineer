@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -22,6 +22,7 @@ function latest(version: string | null, error: string | null = null): ReleaseChe
 
 describe("Admin API — release update routes", () => {
   let dir: string;
+  let sharedDir: string;
   let server: Server;
   let baseUrl: string;
   let releases: ReleaseChecker & { latest: ReturnType<typeof vi.fn> };
@@ -29,6 +30,8 @@ describe("Admin API — release update routes", () => {
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), "ve-update-routes-"));
+    sharedDir = join(dir, "shared");
+    await mkdir(sharedDir);
     releases = { latest: vi.fn(async () => latest("0.4.0")) };
     appendAuditEntry = vi.fn(async () => undefined);
     const deps: AdminServerDependencies = {
@@ -38,7 +41,7 @@ describe("Admin API — release update routes", () => {
       polling: { isRunning: () => false, getIntervals: () => ({ intervalMs: 30_000 }) },
       providers: [],
       buildInfo: { version: "0.3.0", gitSha: "abc1234", buildDate: undefined },
-      updates: { handshake: new UpdateHandshakeStore(dir), releases },
+      updates: { handshake: new UpdateHandshakeStore(dir, sharedDir), releases },
     };
     vi.spyOn(Date, "now").mockReturnValue(NOW_MS);
     server = createAdminServer(deps);
@@ -53,7 +56,7 @@ describe("Admin API — release update routes", () => {
   });
 
   async function installUpdater(): Promise<void> {
-    await writeFile(join(dir, "updater.installed"), "installed_at=1\n");
+    await writeFile(join(sharedDir, "updater.installed"), "installed_at=1\n");
   }
 
   it("reports the running and latest versions and whether the host updater is installed", async () => {
@@ -141,28 +144,42 @@ describe("Admin API — release update routes", () => {
 
   it("rejects a second request while an update is running, but not after a stale status", async () => {
     await installUpdater();
-    await writeFile(join(dir, "update.status"), `state=stopping\nfrom=0.3.0\nto=0.4.0\nmessage=Stopping\nupdated_at=${NOW_S - 60}\n`);
+    await writeFile(join(sharedDir, "update.status"), `state=stopping\nfrom=0.3.0\nto=0.4.0\nmessage=Stopping\nupdated_at=${NOW_S - 60}\n`);
 
     const running = await requestJson(baseUrl, "POST", "/api/admin/system/update", { body: { version: "0.4.0" } });
     expect(running.status).toBe(409);
 
-    await writeFile(join(dir, "update.status"), `state=stopping\nfrom=0.3.0\nto=0.4.0\nmessage=Stopping\nupdated_at=${NOW_S - 7 * 3600}\n`);
+    await writeFile(join(sharedDir, "update.status"), `state=stopping\nfrom=0.3.0\nto=0.4.0\nmessage=Stopping\nupdated_at=${NOW_S - 7 * 3600}\n`);
     const stale = await requestJson(baseUrl, "POST", "/api/admin/system/update", { body: { version: "0.4.0" } });
     expect(stale.status).toBe(202);
   });
 
   it("surfaces the updater's status file", async () => {
-    await writeFile(join(dir, "update.status"), `state=rolled_back\nfrom=0.3.0\nto=0.4.0\nmessage=Health check failed. Restored 0.3.0.\nupdated_at=${NOW_S}\n`);
+    await writeFile(join(sharedDir, "update.status"), `state=rolled_back\nfrom=0.3.0\nto=0.4.0\nmessage=Health check failed. Restored 0.3.0.\nupdated_at=${NOW_S}\n`);
     const r = await requestJson(baseUrl, "GET", "/api/admin/system/update");
     expect(r.body["status"]).toEqual({
       state: "rolled_back", from: "0.3.0", to: "0.4.0", message: "Health check failed. Restored 0.3.0.", updatedAt: NOW_S,
     });
     expect(r.body["inProgress"]).toBe(false);
   });
+
+  it("reads status and installation state only from the host-owned directory", async () => {
+    await installUpdater();
+    await writeFile(join(dir, "updater.installed"), "planted marker\n");
+    await writeFile(join(dir, "update.status"), `state=failed\nfrom=0.3.0\nto=0.4.0\nmessage=untrusted\nupdated_at=${NOW_S}\n`);
+    await writeFile(join(sharedDir, "update.status"), `state=succeeded\nfrom=0.3.0\nto=0.4.0\nmessage=Updated\nupdated_at=${NOW_S}\n`);
+
+    const r = await requestJson(baseUrl, "GET", "/api/admin/system/update");
+
+    expect(r.body["updaterInstalled"]).toBe(true);
+    expect(r.body["status"]).toEqual({
+      state: "succeeded", from: "0.3.0", to: "0.4.0", message: "Updated", updatedAt: NOW_S,
+    });
+  });
 });
 
 async function installUpdaterFor(dir: string): Promise<void> {
-  await writeFile(join(dir, "updater.installed"), "installed_at=1\n");
+  await writeFile(join(dir, "shared", "updater.installed"), "installed_at=1\n");
 }
 
 describe("release checker", () => {

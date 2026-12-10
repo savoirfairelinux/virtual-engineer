@@ -3,11 +3,11 @@ import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /**
- * File handshake with the host updater (`scripts/update.sh`), next to the
- * database. The orchestrator only writes requests; the host performs the
- * update because replacing the container needs host access the orchestrator
- * must not have. The request's log basename is also recorded in the audit
- * trail. Keep file names and keys in sync with scripts/update-lib.sh.
+ * The orchestrator writes update requests beside the database. Status and
+ * installation state come from a separate host-owned directory mounted
+ * read-only; the host performs updates because replacing the container needs
+ * access the orchestrator must not have. Keep file names and keys in sync with
+ * scripts/update-lib.sh.
  */
 export const UPDATE_REQUEST_FILE = "update.request";
 export const UPDATE_STATUS_FILE = "update.status";
@@ -128,10 +128,13 @@ function isNodeError(err: unknown): err is NodeJS.ErrnoException {
 }
 
 export class UpdateHandshakeStore {
-  constructor(private readonly dataDir: string) {}
+  constructor(
+    private readonly dataDir: string,
+    private readonly sharedStateDir: string = dataDir,
+  ) {}
 
   async readStatus(): Promise<UpdateStatus | undefined> {
-    const text = await this.readOptional(UPDATE_STATUS_FILE);
+    const text = await this.readOptional(this.sharedStateDir, UPDATE_STATUS_FILE);
     if (text === undefined) return undefined;
     const values = parseKeyValues(text);
     const state = values.get("state");
@@ -147,7 +150,7 @@ export class UpdateHandshakeStore {
   }
 
   async readRequest(): Promise<UpdateRequest | undefined> {
-    const text = await this.readOptional(UPDATE_REQUEST_FILE);
+    const text = await this.readOptional(this.dataDir, UPDATE_REQUEST_FILE);
     if (text === undefined) return undefined;
     const values = parseKeyValues(text);
     const version = values.get("version");
@@ -161,7 +164,7 @@ export class UpdateHandshakeStore {
   }
 
   async isUpdaterInstalled(): Promise<boolean> {
-    return (await this.readOptional(UPDATER_INSTALLED_FILE)) !== undefined;
+    return (await this.readOptional(this.sharedStateDir, UPDATER_INSTALLED_FILE)) !== undefined;
   }
 
   async writeRequest(
@@ -199,9 +202,9 @@ export class UpdateHandshakeStore {
     return request;
   }
 
-  private async readOptional(name: string): Promise<string | undefined> {
+  private async readOptional(directory: string, name: string): Promise<string | undefined> {
     try {
-      return await readFile(join(this.dataDir, name), "utf8");
+      return await readFile(join(directory, name), "utf8");
     } catch (err: unknown) {
       if (isNodeError(err) && err.code === "ENOENT") return undefined;
       throw err;

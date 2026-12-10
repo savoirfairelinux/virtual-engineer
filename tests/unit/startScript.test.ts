@@ -715,6 +715,15 @@ esac
 });
 
 describe("OpenShell deployment contract", () => {
+  it("mounts updater status from host-only state as read-only", () => {
+    const script = readFileSync("scripts/start.sh", "utf8");
+
+    expect(script).toContain('UPDATER_STATE_DIR=$(resolve_updater_state_dir');
+    expect(script).toContain("outside the container-writable data directory");
+    expect(script).toContain('-v "$UPDATER_STATE_DIR/shared:/app/updater-state:ro,Z"');
+    expect(script).toContain("-e VE_UPDATER_SHARED_DIR=/app/updater-state");
+  });
+
   it("keeps review diffs in a configurable size-limited tmpfs", () => {
     const script = readFileSync("scripts/start.sh", "utf8");
 

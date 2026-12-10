@@ -547,7 +547,10 @@ async function main(): Promise<void> {
       },
       agentEngines,
       updates: {
-        handshake: new UpdateHandshakeStore(dirname(config.databasePath)),
+        handshake: new UpdateHandshakeStore(
+          dirname(config.databasePath),
+          process.env["VE_UPDATER_SHARED_DIR"] ?? dirname(config.databasePath),
+        ),
         releases: createReleaseChecker(),
       },
     });

@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 # Helpers for scripts/update.sh. Requires scripts/start-lib.sh.
 #
-# Files shared with the orchestrator (src/runtime/updateHandshake.ts), all in
-# DATA_DIR next to the database:
-#   update.request     written by the admin UI; includes the audited log basename
-#   update.status      written here; read by the admin UI
-#   updater.installed  written by --install-service; enables the UI button
-
+# The request remains in DATA_DIR because the orchestrator creates it. Status
+# and installation state are stored in the host-owned updater state directory,
+# whose shared subdirectory is mounted read-only in the orchestrator.
 UPDATE_REQUEST_FILE="update.request"
 UPDATE_STATUS_FILE="update.status"
 UPDATER_INSTALLED_FILE="updater.installed"
@@ -68,6 +65,28 @@ updater_openshell_state_dir() {
     "$(dotenv_value "$env_file" OPENSHELL_STATE_DIR)" \
     "$(dotenv_value "$env_file" XDG_STATE_HOME)" \
     "$home"
+}
+
+updater_state_path() {
+  local env_file="$1" home="$2"
+  resolve_updater_state_dir \
+    "$(dotenv_value "$env_file" UPDATER_STATE_DIR)" \
+    "$(dotenv_value "$env_file" XDG_STATE_HOME)" \
+    "$home"
+}
+
+write_updater_installed() {
+  local file="$1" timestamp="${2:-$(date +%s)}" dir temporary
+  dir="${file%/*}"
+  [[ "$dir" != "$file" ]] || dir="."
+  mkdir -p "$dir" || return 1
+  temporary=$(mktemp "$dir/.${UPDATER_INSTALLED_FILE}.XXXXXX") || return 1
+  {
+    printf 'installed_at=%s\n' "$timestamp"
+    printf 'unit=virtual-engineer-updater\n'
+  } > "$temporary" || { rm -f "$temporary"; return 1; }
+  chmod 644 "$temporary" || { rm -f "$temporary"; return 1; }
+  mv -fT -- "$temporary" "$file"
 }
 
 # Atomically writes the status file the admin UI shows.
@@ -150,10 +169,11 @@ prune_update_backups() {
 }
 
 # Prints the systemd path + service units that run update.sh for UI requests.
-#   updater_units ROOT_DIR DATA_DIR USER GROUP HOME PATH OPENSHELL_STATE_DIR
+#   updater_units ROOT_DIR DATA_DIR USER GROUP HOME PATH OPENSHELL_STATE_DIR UPDATER_STATE_DIR
 updater_units() {
-  local root="$1" data="$2" user="$3" group="$4" home="$5" path="$6" openshell_state_dir="$7" value
-  for value in "$root" "$data" "$home" "$path" "$openshell_state_dir"; do
+  local root="$1" data="$2" user="$3" group="$4" home="$5" path="$6"
+  local openshell_state_dir="$7" updater_state_dir="$8" value
+  for value in "$root" "$data" "$home" "$path" "$openshell_state_dir" "$updater_state_dir"; do
     if [[ "$value" =~ [[:space:]%\"\'\\] ]]; then
       printf 'Paths used by the updater service must not contain whitespace, quotes, backslashes or %%: %s\n' "$value" >&2
       return 1
@@ -185,6 +205,7 @@ Environment=HOME=${home}
 Environment=PATH=${path}
 Environment=DATA_DIR=${data}
 Environment=OPENSHELL_STATE_DIR=${openshell_state_dir}
+Environment=UPDATER_STATE_DIR=${updater_state_dir}
 ExecStart=${root}/scripts/update.sh --from-request
 TimeoutStartSec=4h
 EOF
