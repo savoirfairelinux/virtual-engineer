@@ -49,6 +49,7 @@ SERVICE_NAME="virtual-engineer-updater"
 CURRENT_VERSION=""
 TARGET_VERSION=""
 STATUS_PATH=""
+UPDATE_LOG_PATH=""
 
 fail() {
   echo "[ERROR] $*" >&2
@@ -270,7 +271,7 @@ rollback() {
     fail "${reason} The rollback stopped because Docker did not confirm the orchestrator container was removed (state: ${state}); the database was left untouched and the backup is in ${BACKUP_DIR}."
   fi
   if ! restore_snapshot "$data_dir"; then
-    fail "${reason} Restoring the snapshot in ${BACKUP_DIR} also failed; see ${data_dir}/update.log."
+    fail "${reason} Restoring the snapshot in ${BACKUP_DIR} also failed; see ${UPDATE_LOG_PATH}."
   fi
   # Restart in the previous image mode so start.sh reuses the restored images
   # instead of rebuilding them from the checkout.
@@ -393,7 +394,7 @@ run_update() {
 }
 
 main() {
-  local mode="update" requested="" data_dir
+  local mode="update" requested="" requested_log_file="" data_dir
   case "${1:-}" in
     --help|-h) sed -n '2,26p' "$0"; return 0 ;;
     --check|--install-service|--uninstall-service|--from-request) mode="${1#--}"; shift ;;
@@ -421,9 +422,17 @@ main() {
   else
     flock -n 9 || { echo "[ERROR] Another update is already running." >&2; return 1; }
   fi
-  exec > >(tee "$data_dir/update.log" 9>&-) 2>&1
+
+  if [[ "$mode" == "from-request" ]]; then
+    requested_log_file=$(read_update_log_file "$data_dir/$UPDATE_REQUEST_FILE" 2>/dev/null || true)
+  fi
 
   STATUS_PATH="$data_dir/$UPDATE_STATUS_FILE"
+  UPDATE_LOG_PATH=$(create_update_log "$data_dir" "$requested_log_file") \
+    || fail "Could not create an update log in ${data_dir}."
+  exec > >(tee "$UPDATE_LOG_PATH" 9>&-) 2>&1
+  info "Writing updater output to ${UPDATE_LOG_PATH}"
+
   CURRENT_VERSION=$(running_version)
   if [[ "$mode" == "from-request" ]]; then
     requested=$(read_update_request "$data_dir/$UPDATE_REQUEST_FILE" 2>/dev/null || true)

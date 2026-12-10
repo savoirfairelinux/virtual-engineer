@@ -130,7 +130,7 @@ export function registerUpdateRoutes(router: Router, deps: UpdateRouteDeps): voi
         action: "system.update_requested",
         targetType: "system",
         targetId: version,
-        details: { from: deps.buildInfo().version, to: version },
+        details: { from: deps.buildInfo().version, to: version, logFile: request.logFile },
       });
       writeJson(res, 202, await overview(updates, false));
     } finally {

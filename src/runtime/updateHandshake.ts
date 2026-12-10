@@ -6,7 +6,8 @@ import { join } from "node:path";
  * File handshake with the host updater (`scripts/update.sh`), next to the
  * database. The orchestrator only writes requests; the host performs the
  * update because replacing the container needs host access the orchestrator
- * must not have. Keep file names and keys in sync with scripts/update-lib.sh.
+ * must not have. The request's log basename is also recorded in the audit
+ * trail. Keep file names and keys in sync with scripts/update-lib.sh.
  */
 export const UPDATE_REQUEST_FILE = "update.request";
 export const UPDATE_STATUS_FILE = "update.status";
@@ -45,6 +46,7 @@ export interface UpdateRequest {
   requestedBy: string;
   /** Seconds since epoch. */
   requestedAt: number;
+  logFile: string | undefined;
 }
 
 export class UpdateRequestAlreadyExistsError extends Error {
@@ -55,6 +57,7 @@ export class UpdateRequestAlreadyExistsError extends Error {
 }
 
 const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const UPDATE_LOG_FILE = /^update-\d{8}T\d{6}Z-[a-f0-9]{8}\.log$/;
 
 export function isReleaseVersion(value: unknown): value is string {
   return typeof value === "string" && RELEASE_VERSION.test(value);
@@ -102,6 +105,18 @@ function optionalVersion(value: string | undefined): string | undefined {
   return isReleaseVersion(value) ? value : undefined;
 }
 
+function updateLogFile(requestedAt: number): string {
+  const timestamp = new Date(requestedAt * 1000)
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}Z$/, "Z");
+  return `update-${timestamp}-${randomUUID().slice(0, 8)}.log`;
+}
+
+function optionalUpdateLogFile(value: string | undefined): string | undefined {
+  return value !== undefined && UPDATE_LOG_FILE.test(value) ? value : undefined;
+}
+
 /** Keeps request files to a single safe line per key for the shell parser. */
 function sanitizeActor(value: string): string {
   const cleaned = value.replace(/[^A-Za-z0-9._@-]/g, "_").slice(0, 64);
@@ -141,6 +156,7 @@ export class UpdateHandshakeStore {
       version,
       requestedBy: values.get("requested_by") ?? "unknown",
       requestedAt: parseSeconds(values.get("requested_at")) ?? 0,
+      logFile: optionalUpdateLogFile(values.get("log_file")),
     };
   }
 
@@ -148,12 +164,16 @@ export class UpdateHandshakeStore {
     return (await this.readOptional(UPDATER_INSTALLED_FILE)) !== undefined;
   }
 
-  async writeRequest(input: { version: string; requestedBy: string; nowSeconds: number }): Promise<UpdateRequest> {
+  async writeRequest(
+    input: { version: string; requestedBy: string; nowSeconds: number },
+  ): Promise<UpdateRequest & { logFile: string }> {
     if (!isReleaseVersion(input.version)) throw new Error("Invalid release version");
-    const request: UpdateRequest = {
+    const requestedAt = Math.floor(input.nowSeconds);
+    const request: UpdateRequest & { logFile: string } = {
       version: input.version,
       requestedBy: sanitizeActor(input.requestedBy),
-      requestedAt: Math.floor(input.nowSeconds),
+      requestedAt,
+      logFile: updateLogFile(requestedAt),
     };
     await mkdir(this.dataDir, { recursive: true });
     const target = join(this.dataDir, UPDATE_REQUEST_FILE);
@@ -162,6 +182,7 @@ export class UpdateHandshakeStore {
       `version=${request.version}`,
       `requested_by=${request.requestedBy}`,
       `requested_at=${request.requestedAt}`,
+      `log_file=${request.logFile}`,
       "",
     ].join("\n");
     try {

@@ -85,13 +85,23 @@ describe("Admin API — release update routes", () => {
     const r = await requestJson(baseUrl, "POST", "/api/admin/system/update", { body: { version: "0.4.0" } });
 
     expect(r.status).toBe(202);
-    expect(r.body).toMatchObject({ inProgress: true, request: { version: "0.4.0", requestedAt: NOW_S } });
+    expect(r.body).toMatchObject({
+      inProgress: true,
+      request: {
+        version: "0.4.0",
+        requestedAt: NOW_S,
+        logFile: expect.stringMatching(/^update-\d{8}T\d{6}Z-[a-f0-9]{8}\.log$/),
+      },
+    });
     const request = await readFile(join(dir, "update.request"), "utf8");
-    expect(request).toMatch(/^version=0\.4\.0\nrequested_by=[A-Za-z0-9._@-]+\nrequested_at=1800000000\n$/);
+    expect(request).toMatch(
+      /^version=0\.4\.0\nrequested_by=[A-Za-z0-9._@-]+\nrequested_at=1800000000\nlog_file=update-\d{8}T\d{6}Z-[a-f0-9]{8}\.log\n$/,
+    );
+    const logFile = request.match(/^log_file=(.+)$/m)?.[1];
     expect(appendAuditEntry).toHaveBeenCalledWith(expect.objectContaining({
       action: "system.update_requested",
       targetId: "0.4.0",
-      details: { from: "0.3.0", to: "0.4.0" },
+      details: { from: "0.3.0", to: "0.4.0", logFile },
     }));
   });
 

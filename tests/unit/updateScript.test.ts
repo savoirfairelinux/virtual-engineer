@@ -54,6 +54,42 @@ describe("update.sh helpers", () => {
     expect(() => runLib('read_update_request "$1" 2>/dev/null', [request])).toThrow();
   });
 
+  it("reads only a safe log basename from an update request", () => {
+    const request = join(tempDir("ve-update-request-"), "update.request");
+    const logFile = "update-20261210T183721Z-abcdef12.log";
+    writeFileSync(request, `version=0.4.0\nlog_file=${logFile}\n`);
+    expect(runLib('read_update_log_file "$1"', [request])).toBe(logFile);
+
+    writeFileSync(request, "log_file=../../outside.log\n");
+    expect(() => runLib('read_update_log_file "$1"', [request])).toThrow();
+  });
+
+  it("creates a distinct timestamped log file for every update run", () => {
+    const dir = tempDir("ve-update-logs-");
+    const first = runLib('create_update_log "$1"', [dir]);
+    writeFileSync(first, "first update\n");
+
+    const second = runLib('create_update_log "$1"', [dir]);
+
+    expect(first).toMatch(/\/update-\d{8}T\d{6}Z-[^/]+\.log$/);
+    expect(second).toMatch(/\/update-\d{8}T\d{6}Z-[^/]+\.log$/);
+    expect(second).not.toBe(first);
+    expect(readFileSync(first, "utf8")).toBe("first update\n");
+    expect(existsSync(second)).toBe(true);
+  });
+
+  it("creates an admin-requested log file without overwriting an existing file", () => {
+    const dir = tempDir("ve-update-logs-");
+    const name = "update-20261210T183721Z-abcdef12.log";
+    const first = runLib('create_update_log "$1" "$2"', [dir, name]);
+    expect(first).toBe(join(dir, name));
+    writeFileSync(first, "first update\n");
+
+    expect(() => runLib('create_update_log "$1" "$2"', [dir, name])).toThrow();
+    expect(() => runLib('create_update_log "$1" "$2"', [dir, "../../outside.log"])).toThrow();
+    expect(readFileSync(first, "utf8")).toBe("first update\n");
+  });
+
   it("writes a single-line status file the orchestrator can parse", () => {
     const status = join(tempDir("ve-update-status-"), "update.status");
     runLib('write_update_status "$1" failed 0.3.0 0.4.0 "$2"', [status, "line one\nline two"]);
@@ -499,13 +535,15 @@ describe("update.sh", () => {
   it("consumes an admin UI request before updating", () => {
     const fixture = createFixture();
     const request = join(fixture.deploy, "data", "update.request");
-    writeFileSync(request, "version=0.4.0\nrequested_by=admin\n");
+    const logFile = "update-20261210T183721Z-abcdef12.log";
+    writeFileSync(request, `version=0.4.0\nrequested_by=admin\nlog_file=${logFile}\n`);
 
     const result = runUpdate(fixture, ["--from-request"]);
 
     expect(result.status, result.output).toBe(0);
     expect(existsSync(request)).toBe(false);
     expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
+    expect(readFileSync(join(fixture.deploy, "data", logFile), "utf8")).toContain(logFile);
   });
 
   it("waits for another updater's lock before consuming an admin request", () => {

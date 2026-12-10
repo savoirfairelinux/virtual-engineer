@@ -3,7 +3,7 @@
 #
 # Files shared with the orchestrator (src/runtime/updateHandshake.ts), all in
 # DATA_DIR next to the database:
-#   update.request     written by the admin UI; consumed by the updater service
+#   update.request     written by the admin UI; includes the audited log basename
 #   update.status      written here; read by the admin UI
 #   updater.installed  written by --install-service; enables the UI button
 
@@ -51,6 +51,15 @@ read_update_request() {
   normalize_release_version "$version"
 }
 
+# Prints a validated update-log basename from an update request.
+read_update_log_file() {
+  local file="$1" log_file
+  [[ -f "$file" ]] || return 1
+  log_file=$(sed -n 's/^log_file=//p' "$file" | head -n1 | tr -d '\r')
+  [[ "$log_file" =~ ^update-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}\.log$ ]] || return 1
+  printf '%s\n' "$log_file"
+}
+
 # Resolves the managed OpenShell state path with the same environment-over-dotenv
 # precedence as start.sh.
 updater_openshell_state_dir() {
@@ -76,6 +85,20 @@ write_update_status() {
   } > "$temporary"
   chmod 644 "$temporary"
   mv "$temporary" "$file"
+}
+
+# Creates a unique timestamped log file for one updater run.
+create_update_log() {
+  local dir="$1" requested_file="${2:-}" timestamp path
+  if [[ -n "$requested_file" ]]; then
+    [[ "$requested_file" =~ ^update-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}\.log$ ]] || return 1
+    path="$dir/$requested_file"
+    (umask 077; set -o noclobber; : > "$path") 2>/dev/null || return 1
+    printf '%s\n' "$path"
+    return 0
+  fi
+  timestamp=$(date -u +%Y%m%dT%H%M%SZ) || return 1
+  mktemp --suffix=.log "$dir/update-${timestamp}-XXXXXX"
 }
 
 # Prints the tag_name of a GitHub "latest release" API response read on stdin.
