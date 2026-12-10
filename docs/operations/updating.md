@@ -15,7 +15,7 @@ Every release publishes ready-built images to Docker Hub, so an update pulls ima
 The update runs these steps:
 
 1. It fetches the release tag and pulls its images while the current version keeps running. If they are not published yet, nothing changes.
-2. It snapshots `.env`, the Git checkout, and the current images.
+2. It snapshots `.env`, the Git checkout, and the current images, using the running container's immutable image ID for the orchestrator rollback image.
 3. It stops the orchestrator with `docker stop`, which waits up to the container's own stop timeout.
 4. Once Docker confirms the orchestrator stopped, it copies the database to `data/backups/update-<time>/`. If Docker cannot be queried, the update stops without copying or touching the database.
 5. It checks out the release tag, sets `VE_IMAGE_TAG` in `.env`, and runs `start.sh`.
@@ -38,7 +38,7 @@ Configuration → System settings → **Updates** shows the running version and 
 ./scripts/update.sh --install-service    # needs sudo; --uninstall-service removes it
 ```
 
-This installs a systemd path unit that runs `update.sh` as your user when an admin requests an update. The orchestrator itself never gets access to Docker. The panel follows the update through the restart and offers to reload the page once the updater reports success.
-The updater acquires its lock before consuming a queued request and records the update as preparing first, so lock contention cannot discard a request or leave the panel appearing idle.
+This installs a systemd path unit that runs `update.sh` as your user when an admin requests an update. The service preserves the effective OpenShell state directory from `OPENSHELL_STATE_DIR` or `XDG_STATE_HOME`; the orchestrator itself never gets access to Docker. The panel follows the update through the restart and offers to reload the page once the updater reports success.
+The updater acquires its lock before consuming a queued request and records the update as preparing first. A queued request waits for an existing updater to release the lock, so lock contention cannot discard a request or leave the panel appearing idle. Rollback success is reported only after `/health` is healthy and the restarted image reports the previous version.
 
 The service has no login session. If the running orchestrator was started with an SSH agent, the updater reuses that socket while it still exists; otherwise prefer integration-managed SSH keys. `start.sh` steps that need `sudo` (for example the experimental Kubernetes driver) cannot run unattended.

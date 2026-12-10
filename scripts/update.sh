@@ -118,9 +118,11 @@ wait_for_health() {
 # ─── systemd service ─────────────────────────────────────────────────────────
 
 install_service() {
-  local data_dir="$1" units unit_dir="/etc/systemd/system" temporary_dir
+  local data_dir="$1" units openshell_state_dir unit_dir="/etc/systemd/system" temporary_dir
   command -v systemctl >/dev/null 2>&1 || fail "systemd is required to let the admin UI request updates."
-  units=$(updater_units "$ROOT_DIR" "$data_dir" "$(id -un)" "$(id -gn)" "$HOME" "$PATH") \
+  openshell_state_dir=$(updater_openshell_state_dir "$ENV_FILE" "$HOME") \
+    || fail "Cannot resolve the managed OpenShell state directory."
+  units=$(updater_units "$ROOT_DIR" "$data_dir" "$(id -un)" "$(id -gn)" "$HOME" "$PATH" "$openshell_state_dir") \
     || fail "Cannot generate the updater service."
   temporary_dir=$(mktemp -d)
   awk -v dir="$temporary_dir" '
@@ -182,7 +184,7 @@ local_images() {
 }
 
 snapshot() {
-  local data_dir="$1" image marker
+  local data_dir="$1" state="$2" image marker running_image=""
   BACKUP_DIR="$data_dir/backups/update-$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir -p "$BACKUP_DIR/markers" || return 1
   chmod 700 "$data_dir/backups" "$BACKUP_DIR" || return 1
@@ -195,8 +197,15 @@ snapshot() {
       "$data_dir"/.agent-image-hash* "$data_dir"/agent-engines.installed "$data_dir"/agent-engines.forced; do
     if [[ -f "$marker" ]]; then cp -p "$marker" "$BACKUP_DIR/markers/" || return 1; fi
   done
+  if [[ "$state" != "absent" ]]; then
+    running_image=$(docker inspect ve-orchestrator --format '{{.Image}}') || return 1
+    [[ -n "$running_image" ]] || return 1
+  fi
   while IFS= read -r image; do
-    if docker image inspect "$image" >/dev/null 2>&1; then
+    if [[ "$image" == "virtual-engineer:latest" && -n "$running_image" ]]; then
+      docker tag "$running_image" "$(rollback_image_tag "$image")" || return 1
+      ROLLBACK_IMAGES+=("$image")
+    elif docker image inspect "$image" >/dev/null 2>&1; then
       docker tag "$image" "$(rollback_image_tag "$image")" || return 1
       ROLLBACK_IMAGES+=("$image")
     fi
@@ -251,7 +260,7 @@ start_previous_version() {
 }
 
 rollback() {
-  local data_dir="$1" reason="$2" url="$3" state
+  local data_dir="$1" reason="$2" url="$3" state running_label
   set_status rolling_back "${reason} Restoring ${CURRENT_VERSION}..."
   docker rm -f ve-orchestrator >/dev/null 2>&1 || true
   # A container that may still be running could keep writing the database
@@ -266,12 +275,17 @@ rollback() {
   # Restart in the previous image mode so start.sh reuses the restored images
   # instead of rebuilding them from the checkout.
   if (start_previous_version) && wait_for_health "$url"; then
-    if [[ -d "$BACKUP_DIR/database" ]]; then
-      set_status rolled_back "${reason} Restored ${CURRENT_VERSION}; the database was reset to its pre-update backup."
-    else
-      set_status rolled_back "${reason} Restarted ${CURRENT_VERSION}; its database was left untouched."
+    running_label=$(docker inspect ve-orchestrator \
+      --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || true)
+    if [[ "$running_label" == "$CURRENT_VERSION" ]]; then
+      if [[ -d "$BACKUP_DIR/database" ]]; then
+        set_status rolled_back "${reason} Restored ${CURRENT_VERSION}; the database was reset to its pre-update backup."
+      else
+        set_status rolled_back "${reason} Restarted ${CURRENT_VERSION}; its database was left untouched."
+      fi
+      exit 1
     fi
-    exit 1
+    warn "Rollback image reports version '${running_label}', not ${CURRENT_VERSION}."
   fi
   fail "${reason} The rollback to ${CURRENT_VERSION} did not come up either; the backup is in ${BACKUP_DIR}."
 }
@@ -340,7 +354,7 @@ run_update() {
   state=$(orchestrator_state) || fail "Could not query Docker for the orchestrator container. Nothing was changed."
   orchestrator_stopped "$state" || was_running=1
 
-  snapshot "$data_dir" || fail "Could not snapshot the current installation. Nothing was changed."
+  snapshot "$data_dir" "$state" || fail "Could not snapshot the current installation. Nothing was changed."
   info "Snapshot saved in ${BACKUP_DIR}."
 
   if (( was_running )); then
@@ -402,7 +416,11 @@ main() {
   esac
 
   exec 9>"$data_dir/.update.lock"
-  flock -n 9 || { echo "[ERROR] Another update is already running." >&2; return 1; }
+  if [[ "$mode" == "from-request" ]]; then
+    flock 9 || { echo "[ERROR] Could not acquire the update lock for the queued request." >&2; return 1; }
+  else
+    flock -n 9 || { echo "[ERROR] Another update is already running." >&2; return 1; }
+  fi
   exec > >(tee "$data_dir/update.log" 9>&-) 2>&1
 
   STATUS_PATH="$data_dir/$UPDATE_STATUS_FILE"

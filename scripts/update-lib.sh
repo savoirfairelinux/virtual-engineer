@@ -51,6 +51,16 @@ read_update_request() {
   normalize_release_version "$version"
 }
 
+# Resolves the managed OpenShell state path with the same environment-over-dotenv
+# precedence as start.sh.
+updater_openshell_state_dir() {
+  local env_file="$1" home="$2"
+  resolve_openshell_state_dir \
+    "$(dotenv_value "$env_file" OPENSHELL_STATE_DIR)" \
+    "$(dotenv_value "$env_file" XDG_STATE_HOME)" \
+    "$home"
+}
+
 # Atomically writes the status file the admin UI shows.
 #   write_update_status FILE STATE FROM TO MESSAGE
 write_update_status() {
@@ -117,10 +127,10 @@ prune_update_backups() {
 }
 
 # Prints the systemd path + service units that run update.sh for UI requests.
-#   updater_units ROOT_DIR DATA_DIR USER GROUP HOME PATH
+#   updater_units ROOT_DIR DATA_DIR USER GROUP HOME PATH OPENSHELL_STATE_DIR
 updater_units() {
-  local root="$1" data="$2" user="$3" group="$4" home="$5" path="$6" value
-  for value in "$root" "$data" "$home" "$path"; do
+  local root="$1" data="$2" user="$3" group="$4" home="$5" path="$6" openshell_state_dir="$7" value
+  for value in "$root" "$data" "$home" "$path" "$openshell_state_dir"; do
     if [[ "$value" =~ [[:space:]%\"\'\\] ]]; then
       printf 'Paths used by the updater service must not contain whitespace, quotes, backslashes or %%: %s\n' "$value" >&2
       return 1
@@ -151,6 +161,7 @@ WorkingDirectory=${root}
 Environment=HOME=${home}
 Environment=PATH=${path}
 Environment=DATA_DIR=${data}
+Environment=OPENSHELL_STATE_DIR=${openshell_state_dir}
 ExecStart=${root}/scripts/update.sh --from-request
 TimeoutStartSec=4h
 EOF

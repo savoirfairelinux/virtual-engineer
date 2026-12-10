@@ -16,11 +16,11 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
-function runLib(script: string, args: string[] = []): string {
+function runLib(script: string, args: string[] = [], env: Record<string, string> = {}): string {
   return execFileSync(
     "bash",
     ["-c", `source scripts/start-lib.sh; source scripts/update-lib.sh; ${script}`, "test", ...args],
-    { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    { cwd: process.cwd(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } },
   ).trim();
 }
 
@@ -104,12 +104,28 @@ describe("update.sh helpers", () => {
   });
 
   it("generates systemd units that run the updater as the deploying user", () => {
-    const units = runLib('updater_units /srv/ve /srv/ve/data deploy docker /home/deploy /usr/bin:/bin');
+    const units = runLib('updater_units /srv/ve /srv/ve/data deploy docker /home/deploy /usr/bin:/bin /var/lib/ve/openshell');
     expect(units).toContain("PathExists=/srv/ve/data/update.request");
     expect(units).toContain("User=deploy\nGroup=docker");
     expect(units).toContain("ExecStart=/srv/ve/scripts/update.sh --from-request");
     expect(units).toContain("Environment=DATA_DIR=/srv/ve/data");
+    expect(units).toContain("Environment=OPENSHELL_STATE_DIR=/var/lib/ve/openshell");
     expect(() => runLib('updater_units "/srv/my ve" /srv/ve/data deploy docker /home/deploy /usr/bin 2>/dev/null')).toThrow();
+  });
+
+  it("resolves the effective OpenShell state directory from environment and dotenv overrides", () => {
+    const dir = tempDir("ve-update-state-");
+    const env = join(dir, ".env");
+    writeFileSync(env, "OPENSHELL_STATE_DIR=/dotenv/openshell\nXDG_STATE_HOME=/dotenv/state\n");
+
+    expect(runLib('updater_openshell_state_dir "$1" "$2"', [env, "/home/deploy"]))
+      .toBe("/dotenv/openshell");
+    expect(runLib('updater_openshell_state_dir "$1" "$2"', [env, "/home/deploy"], {
+      OPENSHELL_STATE_DIR: "/shell/openshell",
+    })).toBe("/shell/openshell");
+    writeFileSync(env, "XDG_STATE_HOME=/custom/state\n");
+    expect(runLib('updater_openshell_state_dir "$1" "$2"', [env, "/home/deploy"]))
+      .toBe("/custom/state/virtual-engineer");
   });
 });
 
@@ -129,6 +145,7 @@ case "$1" in
       *Config.Env*)
         [[ -n "\${FAKE_INSPECT_FAILS:-}" ]] && exit 1
         printf 'PATH=/usr/bin\\n' ;;
+      *.Image*) printf 'sha256:running-container\\n' ;;
     esac ;;
   stop)
     case "\${FAKE_STOP_FAILS:-}" in
@@ -181,6 +198,7 @@ elif [[ -n "\${VE_IMAGE_TAG:-}" ]]; then
 else
   mode=build
 fi
+if [[ "$mode" == reuse && -n "\${FAKE_ROLLBACK_VERSION:-}" ]]; then version="$FAKE_ROLLBACK_VERSION"; fi
 printf 'start-mode %s\\n' "$mode" >> "$FAKE_STATE/log"
 printf 'start %s\\n' "$version" >> "$FAKE_STATE/log"
 printf '%s\\n' "$version" > "$FAKE_STATE/version"
@@ -294,7 +312,7 @@ describe("update.sh", () => {
     const agentChecks = log.slice(0, stop).filter((line) => line.includes("image inspect docker.io/sflinux/virtual-engineer-workspace:"));
     expect(agentChecks).toContain("docker image inspect docker.io/sflinux/virtual-engineer-workspace:0.4.0");
     expect(agentChecks).toContain("docker image inspect docker.io/sflinux/virtual-engineer-workspace:0.4.0-claude");
-    expect(log).toContain("docker tag virtual-engineer:latest virtual-engineer:ve-rollback");
+    expect(log).toContain("docker tag sha256:running-container virtual-engineer:ve-rollback");
     const backups = readdirSync(backupsDir);
     expect(backups).toHaveLength(1);
     expect(readFileSync(join(backupsDir, backups[0]!, "database", "virtual-engineer.db"), "utf8")).toBe("original\n");
@@ -319,6 +337,28 @@ describe("update.sh", () => {
       "start 0.3.0",
     ]);
     expect(readFileSync(join(fixture.state, "version"), "utf8").trim()).toBe("0.3.0");
+  });
+
+  it("snapshots the running orchestrator image by immutable image ID", () => {
+    const fixture = createFixture();
+
+    const result = runUpdate(fixture, ["0.4.0"], { FAKE_UNHEALTHY_VERSION: "0.4.0" });
+
+    expect(result.status).toBe(1);
+    expect(dockerLog(fixture)).toContain("docker tag sha256:running-container virtual-engineer:ve-rollback");
+  });
+
+  it("does not report rollback success when the restarted container has the wrong version", () => {
+    const fixture = createFixture();
+
+    const result = runUpdate(fixture, ["0.4.0"], {
+      FAKE_UNHEALTHY_VERSION: "0.4.0",
+      FAKE_ROLLBACK_VERSION: "0.9.9",
+    });
+
+    expect(result.status).toBe(1);
+    expect(readStatus(fixture)).toMatchObject({ state: "failed" });
+    expect(readStatus(fixture)["message"]).toContain("rollback to 0.3.0 did not come up");
   });
 
   it("rolls back to the published images the previous version ran even when VE_IMAGE_TAG was not in .env", () => {
@@ -468,18 +508,35 @@ describe("update.sh", () => {
     expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
   });
 
-  it("preserves an admin request when another updater holds the lock", () => {
+  it("waits for another updater's lock before consuming an admin request", () => {
     const fixture = createFixture();
     const request = join(fixture.deploy, "data", "update.request");
+    const lock = join(fixture.deploy, "data", ".update.lock");
+    const marker = join(fixture.state, "lock-acquired");
     writeFileSync(request, "version=0.4.0\nrequested_by=admin\n");
-    writeFileSync(join(fixture.bin, "flock"), "#!/usr/bin/env bash\nexit 1\n");
-    chmodSync(join(fixture.bin, "flock"), 0o755);
 
-    const result = runUpdate(fixture, ["--from-request"]);
+    const result = spawnSync("bash", ["-c", `
+      flock -x "$1" bash -c 'touch "$1"; sleep 0.3' _ "$2" &
+      holder=$!
+      for _ in {1..100}; do [[ -e "$2" ]] && break; sleep 0.01; done
+      [[ -e "$2" ]] || exit 99
+      "$3" --from-request
+      status=$?
+      wait "$holder"
+      exit "$status"
+    `, "test", lock, marker, join(fixture.deploy, "scripts", "update.sh")], {
+      cwd: fixture.deploy,
+      encoding: "utf8",
+      env: {
+        PATH: `${fixture.bin}:${process.env["PATH"] ?? ""}`,
+        HOME: fixture.deploy,
+        FAKE_STATE: fixture.state,
+      },
+    });
 
-    expect(result.status).toBe(1);
-    expect(result.output).toContain("Another update is already running.");
-    expect(existsSync(request)).toBe(true);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(existsSync(request)).toBe(false);
+    expect(readStatus(fixture)).toMatchObject({ state: "succeeded", to: "0.4.0" });
   });
 
   it("marks an admin request in progress before removing its request file", () => {
