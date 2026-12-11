@@ -142,7 +142,7 @@ version_lt() {
 health_url() {
   local host="${1:-127.0.0.1}" port="${2:-3100}"
   case "$host" in
-    ""|0.0.0.0|localhost) host="127.0.0.1" ;;
+    ""|0.0.0.0) host="127.0.0.1" ;;
     ::|"[::]") host="[::1]" ;;
     *:*) [[ "$host" == \[* ]] || host="[${host}]" ;;
   esac

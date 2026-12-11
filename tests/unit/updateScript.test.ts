@@ -142,6 +142,7 @@ describe("update.sh helpers", () => {
 
   it.each([
     ["", "", "http://127.0.0.1:3100/health"],
+    ["localhost", "3100", "http://localhost:3100/health"],
     ["0.0.0.0", "8080", "http://127.0.0.1:8080/health"],
     ["10.0.0.5", "3100", "http://10.0.0.5:3100/health"],
     ["::", "3100", "http://[::1]:3100/health"],
