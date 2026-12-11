@@ -238,6 +238,14 @@ for arg; do url="$arg"; done
 printf 'curl %s\\n' "$url" >> "$FAKE_STATE/log"
 case "$url" in
   */health)
+    if [[ -n "\${FAKE_EXIT_ON_HEALTH_ONCE:-}" && ! -e "$FAKE_STATE/health-exited" ]]; then
+      touch "$FAKE_STATE/health-exited"
+      echo exited > "$FAKE_STATE/container"
+    fi
+    if [[ -n "\${FAKE_EXIT_ON_HEALTH_VERSION:-}" \
+        && "$(cat "$FAKE_STATE/version")" == "$FAKE_EXIT_ON_HEALTH_VERSION" ]]; then
+      echo exited > "$FAKE_STATE/container"
+    fi
     if [[ "$(cat "$FAKE_STATE/version")" == "\${FAKE_UNHEALTHY_VERSION:-none}" ]]; then exit 22; fi ;;
   *) printf '{"tag_name": "v0.4.0"}' ;;
 esac
@@ -300,7 +308,9 @@ function createFixture(): Fixture {
   }
   writeFileSync(join(source, "scripts", "start.sh"), FAKE_START);
   chmodSync(join(source, "scripts", "start.sh"), 0o755);
-  writeFileSync(join(source, ".gitignore"), "data/\n.env\nnew-release-ignored.txt\n");
+  writeFileSync(join(source, ".gitignore"), "data/\n.env\nnew-release-ignored.txt\ndirectory/operator-ignored.txt\n");
+  mkdirSync(join(source, "directory"));
+  writeFileSync(join(source, "directory", "tracked.txt"), "tracked on main\n");
   writeFileSync(join(source, "package.json"), '{\n  "name": "virtual-engineer",\n  "version": "0.3.0",\n}\n');
   git(source, "init", "--initial-branch=main");
   git(source, "config", "user.email", "tests@example.invalid");
@@ -309,9 +319,12 @@ function createFixture(): Fixture {
   git(source, "commit", "-m", "0.3.0");
   git(source, "checkout", "-q", "-b", "release");
   writeFileSync(join(source, "package.json"), '{\n  "name": "virtual-engineer",\n  "version": "0.4.0",\n}\n');
+  rmSync(join(source, "directory", "tracked.txt"));
+  rmSync(join(source, "directory"), { recursive: true });
+  writeFileSync(join(source, "directory"), "release replaces directory with a file\n");
   writeFileSync(join(source, "new-release-file.txt"), "added by release\n");
   writeFileSync(join(source, "new-release-ignored.txt"), "added by release\n");
-  git(source, "add", "package.json", "new-release-file.txt");
+  git(source, "add", "-A");
   git(source, "add", "-f", "new-release-ignored.txt");
   git(source, "commit", "-m", "0.4.0");
   git(source, "tag", "v0.4.0");
@@ -744,6 +757,74 @@ exec /bin/rm "$@"
     expect(result.output).toContain("untracked path");
     expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
     expect(readFileSync(join(fixture.deploy, "new-release-ignored.txt"), "utf8")).toBe("operator data\n");
+  });
+
+  it("refuses ignored descendants when the target release replaces a directory with a file", () => {
+    const fixture = createFixture();
+    const ignored = join(fixture.deploy, "directory", "operator-ignored.txt");
+    writeFileSync(ignored, "operator data\n");
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("untracked path");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+    expect(readFileSync(ignored, "utf8")).toBe("operator data\n");
+  });
+
+  it("refuses untracked descendants when the target release replaces a directory with a file", () => {
+    const fixture = createFixture();
+    const untracked = join(fixture.deploy, "directory", "operator-untracked.txt");
+    writeFileSync(untracked, "operator data\n");
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("untracked path");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+    expect(readFileSync(untracked, "utf8")).toBe("operator data\n");
+  });
+
+  it("aborts before image pulls when the target-tree conflict query fails", () => {
+    const fixture = createFixture();
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    writeFileSync(join(fixture.bin, "git"), `#!/usr/bin/env bash
+for arg; do
+  if [[ "$arg" == "ls-files" ]]; then exit 42; fi
+done
+exec "${realGit}" "$@"
+`);
+    chmodSync(join(fixture.bin, "git"), 0o755);
+
+    const result = runUpdate(fixture, ["0.4.0"]);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("Could not inspect the target release tree");
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker pull"))).toBe(false);
+    expect(dockerLog(fixture).some((line) => line.startsWith("docker stop"))).toBe(false);
+  });
+
+  it("does not accept a healthy response when Docker reports the new orchestrator exited", () => {
+    const fixture = createFixture();
+
+    const result = runUpdate(fixture, ["0.4.0"], { FAKE_EXIT_ON_HEALTH_ONCE: "1" });
+
+    expect(result.status).toBe(1);
+    expect(readStatus(fixture)).toMatchObject({ state: "rolled_back" });
+    expect(readStatus(fixture)["message"]).toContain("not running");
+  });
+
+  it("does not report rollback success when only an external health endpoint answers", () => {
+    const fixture = createFixture();
+
+    const result = runUpdate(fixture, ["0.4.0"], {
+      FAKE_UNHEALTHY_VERSION: "0.4.0",
+      FAKE_EXIT_ON_HEALTH_VERSION: "0.3.0",
+    });
+
+    expect(result.status).toBe(1);
+    expect(readStatus(fixture)).toMatchObject({ state: "failed" });
+    expect(readStatus(fixture)["message"]).toContain("Docker state: exited");
   });
 
   it("writes status outside DATA_DIR when it contains a planted symlink", () => {

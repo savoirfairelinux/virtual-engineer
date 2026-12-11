@@ -351,19 +351,24 @@ rollback() {
   # Restart in the previous image mode so start.sh reuses the restored images
   # instead of rebuilding them from the checkout.
   if (start_previous_version) && wait_for_health "$url"; then
-    running_label=$(docker inspect ve-orchestrator \
-      --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || true)
-    if [[ "$running_label" == "$CURRENT_VERSION" ]]; then
-      if [[ -d "$BACKUP_DIR/database" ]]; then
-        set_status rolled_back "${reason} Restored ${CURRENT_VERSION}; the database was reset to its pre-update backup."
-      else
-        set_status rolled_back "${reason} Restarted ${CURRENT_VERSION}; its database was left untouched."
+    state=$(orchestrator_state) || state="unknown"
+    if [[ "$state" == "running" ]]; then
+      running_label=$(docker inspect ve-orchestrator \
+        --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || true)
+      if [[ "$running_label" == "$CURRENT_VERSION" ]]; then
+        if [[ -d "$BACKUP_DIR/database" ]]; then
+          set_status rolled_back "${reason} Restored ${CURRENT_VERSION}; the database was reset to its pre-update backup."
+        else
+          set_status rolled_back "${reason} Restarted ${CURRENT_VERSION}; its database was left untouched."
+        fi
+        exit 1
       fi
-      exit 1
+      warn "Rollback image reports version '${running_label}', not ${CURRENT_VERSION}."
+    else
+      warn "Rollback health endpoint answered, but Docker reports the orchestrator state as '${state}'."
     fi
-    warn "Rollback image reports version '${running_label}', not ${CURRENT_VERSION}."
   fi
-  fail "${reason} The rollback to ${CURRENT_VERSION} did not come up either; the backup is in ${BACKUP_DIR}."
+  fail "${reason} The rollback to ${CURRENT_VERSION} did not come up either (Docker state: ${state:-unknown}); the backup is in ${BACKUP_DIR}."
 }
 
 # ─── Update ──────────────────────────────────────────────────────────────────
@@ -392,39 +397,59 @@ prefetch_images() {
   done
 }
 
+append_path_prefixes() {
+  local path="$1" full_file="$2" prefixes_file="$3"
+  local remaining="$1" component prefix=""
+  printf '%s\0' "$path" >> "$full_file" || return 1
+  while [[ "$remaining" == */* ]]; do
+    component="${remaining%%/*}"
+    remaining="${remaining#*/}"
+    prefix="${prefix:+$prefix/}$component"
+    printf '%s\0' "$prefix" >> "$prefixes_file" || return 1
+  done
+  printf '%s\0' "$path" >> "$prefixes_file"
+}
+
 find_untracked_checkout_conflict() {
-  local target_ref="$1" target_path candidate relative remaining component target_paths
-  target_paths=$(mktemp "$UPDATER_STATE_DIR/.target-paths.XXXXXX") || return 2
-  if ! git -C "$ROOT_DIR" ls-tree -r -z --name-only "$target_ref" > "$target_paths"; then
-    rm -f "$target_paths"
+  local target_ref="$1" target_path untracked_path source_file path_file temp_dir
+  temp_dir=$(mktemp -d "$UPDATER_STATE_DIR/.checkout-conflicts.XXXXXX") || return 2
+  : > "$temp_dir/target-full" && : > "$temp_dir/target-prefixes" \
+    && : > "$temp_dir/untracked-full" && : > "$temp_dir/untracked-prefixes" \
+    || { rm -rf "$temp_dir"; return 2; }
+  if ! git -C "$ROOT_DIR" ls-tree -r -z --name-only "$target_ref" > "$temp_dir/target-paths" \
+      || ! git -C "$ROOT_DIR" ls-files --others --exclude-standard -z > "$temp_dir/untracked-paths" \
+      || ! git -C "$ROOT_DIR" ls-files --others --ignored --exclude-standard -z > "$temp_dir/ignored-paths"; then
+    rm -rf "$temp_dir"
     return 2
   fi
   while IFS= read -r -d '' target_path; do
-    candidate="$ROOT_DIR"
-    relative=""
-    remaining="$target_path"
-    while [[ "$remaining" == */* ]]; do
-      component="${remaining%%/*}"
-      remaining="${remaining#*/}"
-      candidate="$candidate/$component"
-      relative="${relative:+$relative/}$component"
-      if [[ -L "$candidate" || ( -e "$candidate" && ! -d "$candidate" ) ]] \
-          && ! GIT_LITERAL_PATHSPECS=1 git -C "$ROOT_DIR" ls-files --error-unmatch -- "$relative" >/dev/null 2>&1; then
-        printf '%s\n' "$target_path"
-        rm -f "$target_paths"
-        return 0
-      fi
-    done
-    candidate="$candidate/$remaining"
-    relative="${relative:+$relative/}$remaining"
-    if [[ -e "$candidate" || -L "$candidate" ]] \
-        && ! GIT_LITERAL_PATHSPECS=1 git -C "$ROOT_DIR" ls-files --error-unmatch -- "$relative" >/dev/null 2>&1; then
-      printf '%s\n' "$target_path"
-      rm -f "$target_paths"
-      return 0
-    fi
-  done < "$target_paths"
-  rm -f "$target_paths"
+    append_path_prefixes "$target_path" "$temp_dir/target-full" "$temp_dir/target-prefixes" \
+      || { rm -rf "$temp_dir"; return 2; }
+  done < "$temp_dir/target-paths"
+  for source_file in "$temp_dir/untracked-paths" "$temp_dir/ignored-paths"; do
+    while IFS= read -r -d '' untracked_path; do
+      append_path_prefixes "$untracked_path" "$temp_dir/untracked-full" "$temp_dir/untracked-prefixes" \
+        || { rm -rf "$temp_dir"; return 2; }
+    done < "$source_file"
+  done
+  for path_file in target-full target-prefixes untracked-full untracked-prefixes; do
+    LC_ALL=C sort -zu "$temp_dir/$path_file" -o "$temp_dir/$path_file.sorted" \
+      || { rm -rf "$temp_dir"; return 2; }
+  done
+  if ! LC_ALL=C comm -z -12 "$temp_dir/target-full.sorted" "$temp_dir/untracked-prefixes.sorted" \
+      > "$temp_dir/conflicts" \
+      || ! LC_ALL=C comm -z -12 "$temp_dir/untracked-full.sorted" "$temp_dir/target-prefixes.sorted" \
+      >> "$temp_dir/conflicts"; then
+    rm -rf "$temp_dir"
+    return 2
+  fi
+  if [[ -s "$temp_dir/conflicts" ]]; then
+    IFS= read -r -d '' target_path < "$temp_dir/conflicts" || true
+    printf '%s\n' "$target_path"
+    rm -rf "$temp_dir"
+    return 0
+  fi
+  rm -rf "$temp_dir"
   return 1
 }
 
@@ -502,6 +527,10 @@ run_update() {
   set_status verifying "Waiting for v${TARGET_VERSION} to report healthy..."
   wait_for_health "$url" \
     || rollback "$data_dir" "v${TARGET_VERSION} did not become healthy within ${HEALTH_TIMEOUT}s." "$url"
+  state=$(orchestrator_state) \
+    || rollback "$data_dir" "Docker could not confirm the new orchestrator is running after its health check." "$url"
+  [[ "$state" == "running" ]] \
+    || rollback "$data_dir" "The health endpoint responded, but Docker reports the new orchestrator is not running (state: ${state})." "$url"
   running_label=$(docker inspect ve-orchestrator \
     --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || true)
   [[ "$running_label" == "$TARGET_VERSION" ]] \
