@@ -2,8 +2,9 @@
 #
 # The default target (`workspace`, the last stage) is the slim Copilot-only
 # image `virtual-engineer-workspace:latest`. Every other agent engine is an
-# opt-in target built FROM that base and tagged
-# `virtual-engineer-workspace-<engine>:latest`, e.g.:
+# opt-in target built from the same `base` stage and tagged
+# `virtual-engineer-workspace-<engine>:latest` locally (releases publish it as
+# `virtual-engineer-workspace:<version>-<engine>`, see docker-bake.hcl), e.g.:
 #
 #   docker build -f Dockerfile.agent --target aider \
 #     -t virtual-engineer-workspace-aider:latest .
@@ -14,21 +15,50 @@
 # its CLI at the same /usr/local/bin path the egress policies reference.
 # Package-manager caches are removed in the RUN step that creates them so they
 # never land in a layer.
+#
+# Layer order keeps updates small: system packages, then the engine, then the
+# worker's dependencies, and the worker code last. Every target ends with the
+# same two `COPY --link` worker layers (startScript.test.ts checks this), so a
+# release that changes only the worker re-downloads only its code layer, and
+# an engine bump leaves the worker layers untouched.
+
+# ─── Worker dependencies (not shipped; change only with the dependencies) ────
+# Stage outputs are laid out from / (app/agent-worker/...) so every directory a
+# `COPY --link` adds comes from here, and timestamps are pinned: a rebuild
+# without cache then produces the same layers when the content is unchanged.
+# release-please bumps the version in both manifests every release; it is reset
+# here so a version-only change still hits the cache of the install below.
+FROM node:24-bookworm-slim AS worker-manifest
+WORKDIR /app/agent-worker
+COPY agent-worker/package.json agent-worker/package-lock.json ./
+RUN node -e 'for (const f of ["package.json", "package-lock.json"]) { const j = JSON.parse(require("fs").readFileSync(f, "utf8")); j.version = "0.0.0"; if (j.packages?.[""]) j.packages[""].version = "0.0.0"; require("fs").writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); }'
+
+FROM node:24-bookworm-slim AS worker-deps
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false
+WORKDIR /app/agent-worker
+COPY --from=worker-manifest /app/agent-worker/ ./
+# The Claude Agent SDK (and its platform binaries) is moved aside so only the
+# `claude` engine image ships it; the worker imports it lazily.
+RUN npm ci --omit=dev --no-fund \
+  && npm cache clean --force \
+  && mkdir -p /deps/app/agent-worker /claude-sdk/app/agent-worker/node_modules \
+  && mv node_modules/@anthropic-ai /claude-sdk/app/agent-worker/node_modules/ \
+  && mv node_modules /deps/app/agent-worker/ \
+  && find /deps /claude-sdk -exec touch -h -d @0 {} +
 
 # ─── Worker build (not shipped) ──────────────────────────────────────────────
 FROM node:24-bookworm-slim AS worker-build
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false
-COPY agent-worker/ /app/agent-worker/
-# The Claude Agent SDK (and its platform binaries) is moved aside so only the
-# `claude` engine image ships it; the worker imports it lazily.
-RUN npm --prefix /app/agent-worker ci --no-fund \
-  && npm --prefix /app/agent-worker run build \
-  && npm --prefix /app/agent-worker prune --omit=dev --no-fund \
-  && mkdir -p /engine-modules \
-  && mv /app/agent-worker/node_modules/@anthropic-ai /engine-modules/@anthropic-ai \
-  && npm cache clean --force
+WORKDIR /app/agent-worker
+COPY agent-worker/package.json agent-worker/package-lock.json ./
+RUN npm ci --no-fund && npm cache clean --force
+COPY agent-worker/ ./
+RUN npm run build \
+  && mkdir -p /worker/app/agent-worker \
+  && cp -R package.json dist /worker/app/agent-worker/ \
+  && find /worker -exec touch -h -d @0 {} +
 
-# ─── Base: Copilot-only workspace ────────────────────────────────────────────
+# ─── Base: system packages shared by every target ───────────────────────────
 FROM node:24-bookworm-slim AS base
 
 # Suppress interactive prompts from apt-get and npm
@@ -69,10 +99,10 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
-# Keep the runtime under /app, which OpenShell's default filesystem policy
-# permits as read-only executable content. The Copilot SDK (with its bundled
-# CLI) is the only engine dependency in the base.
-COPY --from=worker-build /app/agent-worker/ /app/agent-worker/
+# The worker runtime is added by each target, after its engine. It lives under
+# /app, which OpenShell's default filesystem policy permits as read-only
+# executable content. The Copilot SDK (with its bundled CLI) comes with the
+# worker's dependencies, so every target can run Copilot.
 
 # Set working directory. The OpenShell sandbox overrides the working directory
 # to `/sandbox` (its writable dir under the default policy); this WORKDIR is only
@@ -86,7 +116,9 @@ CMD ["/bin/bash"]
 # Ships the Claude Agent SDK (and its bundled Claude Code binary) that the
 # worker build moved aside.
 FROM base AS claude
-COPY --from=worker-build /engine-modules/@anthropic-ai/ /app/agent-worker/node_modules/@anthropic-ai/
+COPY --link --from=worker-deps /claude-sdk/ /
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Engine: Aider ───────────────────────────────────────────────────────────
 # Aider (https://aider.chat) wraps any LLM backend via litellm. It is installed
@@ -104,6 +136,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     /tmp/uv/uv tool install --python python3 aider-chat==0.86.2 \
   && rm -rf /tmp/uv /root/.cache \
   && test -x /usr/local/bin/aider
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Engine: Goose ───────────────────────────────────────────────────────────
 # Goose (https://goose-docs.ai) is a Rust CLI installed via the official
@@ -118,6 +152,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends bzip2 libxcb1 \
   && curl -fsSL https://github.com/aaif-goose/goose/releases/download/v1.21.1/download_cli.sh \
     | GOOSE_VERSION=1.21.1 CONFIGURE=false GOOSE_BIN_DIR=/usr/local/bin bash \
   && rm -rf /root/.cache /tmp/*
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Engine: Codex ───────────────────────────────────────────────────────────
 # Codex (https://github.com/openai/codex) is a Rust binary distributed as an
@@ -125,11 +161,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends bzip2 libxcb1 \
 # CLI flags and JSONL event shapes are runtime contracts consumed by the worker.
 FROM base AS codex
 RUN npm install -g @openai/codex@0.155.1 && npm cache clean --force
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Engine: Gemini CLI ──────────────────────────────────────────────────────
 # Gemini CLI (https://github.com/google-gemini/gemini-cli) is a Node package.
 FROM base AS gemini
 RUN npm install -g @google/gemini-cli@0.60.0 && npm cache clean --force
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Engine: OpenCode ────────────────────────────────────────────────────────
 # OpenCode (https://opencode.ai) is a standalone binary distributed as an npm
@@ -138,6 +178,8 @@ FROM base AS opencode
 RUN npm install -g opencode-ai@1.18.16 \
   && npm cache clean --force \
   && rm -rf /root/.cache
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Engine: Cursor ──────────────────────────────────────────────────────────
 # Cursor (https://cursor.com/cli) ships no npm package. Its installer only
@@ -158,6 +200,10 @@ RUN case "$(dpkg --print-architecture)" in \
     | tar --strip-components=1 -xzf - -C /usr/local/lib/cursor-agent \
   && ln -s ../lib/cursor-agent/cursor-agent /usr/local/bin/cursor-agent \
   && /usr/local/bin/cursor-agent --version
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /
 
 # ─── Default target: Copilot-only workspace ──────────────────────────────────
 FROM base AS workspace
+COPY --link --from=worker-deps /deps/ /
+COPY --link --from=worker-build /worker/ /

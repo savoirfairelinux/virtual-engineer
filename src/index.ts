@@ -25,6 +25,8 @@ import { createConcurrencyTracker } from "./orchestrator/concurrencyTracker.js";
 import { TaskLifecycleCoordinator } from "./orchestrator/taskLifecycleCoordinator.js";
 import { createAdminServer } from "./admin/adminServer.js";
 import { AgentEngineStateStore, initializeAgentEngineState } from "./agents/agentEngines.js";
+import { createReleaseChecker } from "./runtime/releaseCheck.js";
+import { UpdateHandshakeStore } from "./runtime/updateHandshake.js";
 import { dirname } from "node:path";
 import { closeAdminServer } from "./admin/closeAdminServer.js";
 import { startAdminServer } from "./admin/startAdminServer.js";
@@ -544,6 +546,13 @@ async function main(): Promise<void> {
         address: openShellGateway,
       },
       agentEngines,
+      updates: {
+        handshake: new UpdateHandshakeStore(
+          dirname(config.databasePath),
+          process.env["VE_UPDATER_SHARED_DIR"] ?? dirname(config.databasePath),
+        ),
+        releases: createReleaseChecker(),
+      },
     });
 
     await startAdminServer(adminServer, config.adminApiPort, config.adminApiHost);

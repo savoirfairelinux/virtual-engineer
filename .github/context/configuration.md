@@ -79,6 +79,17 @@ These launcher settings are not part of `AppConfig`:
 |---|---|---|
 | `AGENT_ENGINES` | _(empty)_ | Extra engine images to build on top of the admin selection: comma-separated engine ids or `all`. Unknown ids abort the launcher. |
 | `REVIEW_DIFF_TMPFS_SIZE` | `2g` | Size limit for the orchestrator's `/tmp/ve-review-diffs` tmpfs, shared by concurrent Gerrit diff fetches. Accepts a positive integer followed by `m` (MiB) or `g` (GiB); empty uses the default, zero and malformed values fail before startup side effects. |
+| `VE_IMAGE_TAG` | _(empty)_ | Release version (`X.Y.Z` or `vX.Y.Z`). When set, the launcher pulls the published orchestrator and agent-engine images for that release and tags them under the local names instead of building this checkout; an image already present is reused offline. `scripts/update.sh` sets it. Empty builds locally. |
+| `VE_IMAGE_REPO` | `docker.io/sflinux/virtual-engineer` | Orchestrator image repository for `VE_IMAGE_TAG`. |
+| `VE_AGENT_IMAGE_REPO` | `docker.io/sflinux/virtual-engineer-workspace` | Agent image repository for `VE_IMAGE_TAG`, shared by every engine: Copilot is tagged `<version>`, other engines `<version>-<engine>`. |
+
+`scripts/update.sh` (see [architecture.md](architecture.md#deployment)) reads the
+same `.env` plus `VE_UPDATE_REMOTE` (Git remote with release tags, default
+`origin`), `VE_UPDATE_HEALTH_TIMEOUT` (seconds, default 300),
+`VE_UPDATE_KEEP_BACKUPS` (default 3) and `VE_RELEASES_API` (latest-release
+endpoint, default the GitHub API). `VE_RELEASES_API` also configures the
+release checker used by the Admin API and Updates panel; shell environment
+values override `.env` for the host updater.
 
 This remains RAM-backed storage (potentially swapped), not a disk quota. Size it
 for available memory and concurrent reviews; Git shallow fetches can still be
