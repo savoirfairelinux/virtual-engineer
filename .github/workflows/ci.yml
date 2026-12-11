@@ -1,14 +1,24 @@
 name: CI
 
+# Pull requests run through the pull_request event; push is limited to main so
+# a branch pushed to this repository does not run CI twice.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  ci:
-    name: Build & Test
+  audit:
+    name: Audit
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
 
@@ -36,11 +46,47 @@ jobs:
       - name: Audit agent-worker dev-tooling dependencies (informational)
         run: cd agent-worker && npm audit --audit-level=high || true
 
+  lint-typecheck:
+    name: Lint & Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install agent-worker dependencies
+        run: cd agent-worker && npm ci
+
       - name: Type check
         run: npm run typecheck
 
       - name: Lint
         run: npm run lint
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install agent-worker dependencies
+        run: cd agent-worker && npm ci
 
       - name: Provide OpenLDAP for directory tests
         # The install brings slapd's shared libraries; tests run an extracted copy that the system AppArmor profile does not confine.
@@ -54,6 +100,24 @@ jobs:
         run: npm run test:coverage
         env:
           VE_REQUIRE_LDAP_TESTS: "1"
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install agent-worker dependencies
+        run: cd agent-worker && npm ci
 
       - name: Build
         run: npm run build
