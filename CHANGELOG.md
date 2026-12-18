@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.4.0](https://github.com/savoirfairelinux/virtual-engineer/compare/v0.3.0...v0.4.0) (2026-12-11)
+
+
+### Features
+
+* **admin:** audit timestamped update logs ([ae96b34](https://github.com/savoirfairelinux/virtual-engineer/commit/ae96b34ff7e13bde879eee034e05cde1dd72d374))
+* **admin:** match task queue search against project name ([e147d54](https://github.com/savoirfairelinux/virtual-engineer/commit/e147d548e0951ebdefaf01012404875d8a942335))
+* **admin:** match task queue search against project name ([1c9a706](https://github.com/savoirfairelinux/virtual-engineer/commit/1c9a70635b8cb6527fba9c7dc0707969e2d151ce))
+* **connectors:** mark Gerrit review output as AI ([7b6a50e](https://github.com/savoirfairelinux/virtual-engineer/commit/7b6a50e39a68ca60248bc8602b9f2a8e3d7041ea))
+* **orchestrator:** drain running task workflows on shutdown ([5ebf364](https://github.com/savoirfairelinux/virtual-engineer/commit/5ebf3643e064674f1a7e730307d53e6d554e4f3c))
+* update deployments from release images ([c81cc31](https://github.com/savoirfairelinux/virtual-engineer/commit/c81cc3196c2e5246aa33860b9a8e1ae7442dc43e))
+
+
+### Bug Fixes
+
+* **admin:** bound copy scan and ambiguous resume ([7c7fbc3](https://github.com/savoirfairelinux/virtual-engineer/commit/7c7fbc31b7a29a0082d5b565adf3ddffb073fbc1))
+* **admin:** count mirrored log events once ([180c9ea](https://github.com/savoirfairelinux/virtual-engineer/commit/180c9ea1ada19e56667c0a3a41e121bd622ad682))
+* **admin:** guard and bound live log delivery ([22c5927](https://github.com/savoirfairelinux/virtual-engineer/commit/22c59276b7dd6f0f7f350b8a21ee331742b6cbcd))
+* **admin:** honor newer stream authorization ([d17e8b6](https://github.com/savoirfairelinux/virtual-engineer/commit/d17e8b64ab25a2a6446eace57354663ea3edbf26))
+* **admin:** keep stream status out of log window ([4163b8e](https://github.com/savoirfairelinux/virtual-engineer/commit/4163b8effd477493cd6ed3bd9c2f41e1c868c0f5))
+* **admin:** prevent duplicate update requests ([8163c20](https://github.com/savoirfairelinux/virtual-engineer/commit/8163c20afe16f0d56e52e3e79c9384d73eaf2b26))
+* **admin:** resume log streams only from buffer ([fcf002a](https://github.com/savoirfairelinux/virtual-engineer/commit/fcf002aa27d72a67959f9d21b9b836f181981aaf))
+* **admin:** revalidate SSE authorization ([1aef3b1](https://github.com/savoirfairelinux/virtual-engineer/commit/1aef3b174466cd24dfa602e5840c187fcdf3610d))
+* **connectors:** read Gerrit SSH inline comments ([0c0c858](https://github.com/savoirfairelinux/virtual-engineer/commit/0c0c858886d9a7d4af870b1548f449909e8f4e42))
+* **deps:** bump cross-spawn and minimatch past new advisories ([67a3734](https://github.com/savoirfairelinux/virtual-engineer/commit/67a3734ea5fe67463d2d3258dc5f41964a85963e))
+* **gerrit:** prevent SSH option injection ([31cfd50](https://github.com/savoirfairelinux/virtual-engineer/commit/31cfd50b0381ebfde4e9fc4628e4b8b58eda2768))
+* **gerrit:** prevent SSH option injection ([7af44e5](https://github.com/savoirfairelinux/virtual-engineer/commit/7af44e591a991c3c08582a2ed1cd189a5cc4dd1e))
+* **gerrit:** propagate REST lookup cancellation ([cd774a9](https://github.com/savoirfairelinux/virtual-engineer/commit/cd774a9f878e90fa5608cea3dae3272da2304dcd))
+* **gerrit:** separate patchset replies ([456310f](https://github.com/savoirfairelinux/virtual-engineer/commit/456310f4ac05da6c5370d14b472a2a275a2db308))
+* **gerrit:** split inline comment sides ([f95556b](https://github.com/savoirfairelinux/virtual-engineer/commit/f95556b4636ae58cb14d730e3ea23dd863f7aa98))
+* **orchestrator:** close shutdown drain gaps ([4f90953](https://github.com/savoirfairelinux/virtual-engineer/commit/4f90953ac0219455de2d2a229fab61fc5c76f588))
+* **orchestrator:** dispatch events to every task ([6d61540](https://github.com/savoirfairelinux/virtual-engineer/commit/6d61540880cfe20c08e9ec3146af1b40080d7632))
+* **orchestrator:** handle missing GitHub tickets ([3ba5a98](https://github.com/savoirfairelinux/virtual-engineer/commit/3ba5a9846242449b36a6e3aec7bc57a87e37cd21))
+* **orchestrator:** poll native hosted reviews ([9a25cc2](https://github.com/savoirfairelinux/virtual-engineer/commit/9a25cc2468e481c888cc54bbbd6aa9fec8c750f2))
+* **orchestrator:** preserve feedback on retry ([492588d](https://github.com/savoirfairelinux/virtual-engineer/commit/492588dd353d918e1cdfa6eb462bfa4f433846fe))
+* **orchestrator:** reuse Change-Ids per target ([c561ed7](https://github.com/savoirfairelinux/virtual-engineer/commit/c561ed793fc4fd6a7b18b7f6c962787bd71aa680))
+* **orchestrator:** scope hosted webhooks by repo ([51c26eb](https://github.com/savoirfairelinux/virtual-engineer/commit/51c26eb7cfc9b8f806a5f53a6d56df394d18a11a))
+* **orchestrator:** update all review watchers ([8f14002](https://github.com/savoirfairelinux/virtual-engineer/commit/8f14002a0e090ddfaba76ee2b65e0e16c2d0e458))
+* **runtime:** drain before Docker gateway changes ([bc8248f](https://github.com/savoirfairelinux/virtual-engineer/commit/bc8248fdfe7a8155d89eee4eba30225fb1f69fae))
+* **state:** keep recorded rows over legacy ids ([8ef21bb](https://github.com/savoirfairelinux/virtual-engineer/commit/8ef21bbb6cbfdfff773bdd3c8b890ac27f2d2daf))
+* **updater:** harden update rollback ([00c63f3](https://github.com/savoirfairelinux/virtual-engineer/commit/00c63f3a0739954f9338a0c5d7076b92e167960d))
+* **updater:** isolate host update state ([f0acf57](https://github.com/savoirfairelinux/virtual-engineer/commit/f0acf571e1d612690c67865dab3ce2e731bb52db))
+* **updater:** preserve localhost health checks ([c6c9832](https://github.com/savoirfairelinux/virtual-engineer/commit/c6c98329ebffa1e256dda204482a6d5eaf110b26))
+* **updater:** require running-state verification ([44425dd](https://github.com/savoirfairelinux/virtual-engineer/commit/44425ddf7243f99be8094d66d8d6ef1bc5e978f5))
+* **updater:** secure rollback snapshots ([361a9c9](https://github.com/savoirfairelinux/virtual-engineer/commit/361a9c99351ac72fa799c00a6ba696dbb730109e))
+* **vcs:** enforce trusted push-target origins ([3c2576b](https://github.com/savoirfairelinux/virtual-engineer/commit/3c2576bb5484e8985662d54140e68bda2aace2dd))
+* **vcs:** harden hosted identity repair lookups ([8585804](https://github.com/savoirfairelinux/virtual-engineer/commit/85858049e531f00c8b26a2fca4a8af1b18a27ebd))
+* **vcs:** preserve native PR and MR identities ([285654e](https://github.com/savoirfairelinux/virtual-engineer/commit/285654e9e5b947884ed80f52a549cbd89e29b516))
+* **vcs:** prove repair branch per repository ([fd972c4](https://github.com/savoirfairelinux/virtual-engineer/commit/fd972c4b67b0146f619271fafc4bdfe0692c2013))
+* **workspace:** accept Unicode whitespace in HEAD ([66af644](https://github.com/savoirfairelinux/virtual-engineer/commit/66af644442c5640d57ee1da40e179152c229776b))
+* **workspace:** bound HEAD reads and check access ([cefbd43](https://github.com/savoirfairelinux/virtual-engineer/commit/cefbd43c4a109bea5d84659cc8c4d276a7577928))
+* **workspace:** harden updater rollback ([452d8c8](https://github.com/savoirfairelinux/virtual-engineer/commit/452d8c8f305ddfd8e35876ee55a18df34cba2522))
+* **workspace:** reject shared Git metadata ([5412418](https://github.com/savoirfairelinux/virtual-engineer/commit/5412418050bd28a735b6f657b25265fa2d95e389))
+* **workspace:** strip leftover linked worktrees ([80331ec](https://github.com/savoirfairelinux/virtual-engineer/commit/80331ecf60924d65fb051ed8980258417b583037))
+
+
+### Performance Improvements
+
+* **admin:** bound task log stream replay ([59fa949](https://github.com/savoirfairelinux/virtual-engineer/commit/59fa9490b8111f65202401ebe83b38020aa77558))
+* **admin:** defer and bound task log replay ([aa5dc83](https://github.com/savoirfairelinux/virtual-engineer/commit/aa5dc833b68bd3879bb67db9cba1c5d9de43d1c7))
+* **admin:** open task logs on demand ([cf9fdee](https://github.com/savoirfairelinux/virtual-engineer/commit/cf9fdeee684b5bd2f14b356d7ab64b3c9165f04e))
+
 ## [0.3.0](https://github.com/savoirfairelinux/virtual-engineer/compare/v0.2.0...v0.3.0) (2026-10-29)
 
 
