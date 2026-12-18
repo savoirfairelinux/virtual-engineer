@@ -69,6 +69,8 @@ describe("runAiderAgent", () => {
     expect(args).toContain("--no-pretty");
     expect(args).toContain("--no-stream");
     expect(args).toContain("--auto-commits");
+    expect(args).toContain("--no-attribute-author");
+    expect(args).toContain("--no-attribute-committer");
     expect(args).toContain("--commit-prompt");
     expect(args).toContain("--model");
     expect(args).toContain("gpt-4o");
@@ -182,7 +184,7 @@ describe("runAiderAgent", () => {
     const env = spawnMock.mock.calls[0]![2] as { env: Record<string, string> };
     expect(env.env["OPENAI_API_KEY"]).toBe("sk-test");
     expect(env.env["SECRET_LEAK"]).toBeUndefined();
-    expect(env.env["GIT_AUTHOR_NAME"]).toBeDefined();
+    expect(env.env["GIT_AUTHOR_NAME"]).toBeUndefined();
     delete process.env["OPENAI_API_KEY"];
     delete process.env["SECRET_LEAK"];
   });

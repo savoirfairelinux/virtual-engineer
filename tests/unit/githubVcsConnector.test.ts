@@ -81,6 +81,82 @@ describe("GitHubVcsConnector", () => {
     vi.clearAllMocks();
   });
 
+  describe("resolveCommitIdentity", () => {
+    const resolveFor = (overrides: Partial<ConstructorParameters<typeof GitHubVcsConnector>[0]> = {}) => makeConnector({
+      gitAuthorName: "",
+      gitAuthorEmail: "",
+      ...overrides,
+    }).resolveCommitIdentity();
+
+    it("uses the authenticated GitHub Enterprise profile and its public email", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot", name: "VE Bot", email: "bot@example.com" }));
+      await expect(resolveFor({ apiBaseUrl: "https://ghe.example.com/api/v3/" }))
+        .resolves.toEqual({ name: "VE Bot", email: "bot@example.com" });
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://ghe.example.com/api/v3/user",
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: `Bearer ${TOKEN}` }) }),
+      );
+    });
+
+    it("uses login and the numeric-id noreply address when profile fields are missing", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot", name: "", email: null }));
+      await expect(resolveFor()).resolves.toEqual({ name: "ve-bot", email: "42+ve-bot@users.noreply.github.com" });
+    });
+
+    it("does not construct a GitHub.com noreply address for an Enterprise account", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot", email: null }));
+      await expect(resolveFor({ apiBaseUrl: "https://ghe.example.com/api/v3" }))
+        .resolves.toEqual({ name: "ve-bot", email: "ve@virtual-engineer.local" });
+    });
+
+    it("looks up the account when the old hidden form defaults are stored", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot" }));
+      await expect(resolveFor({ gitAuthorName: "Virtual Engineer", gitAuthorEmail: "ve@virtual-engineer.local" }))
+        .resolves.toEqual({ name: "ve-bot", email: "42+ve-bot@users.noreply.github.com" });
+    });
+
+    it("applies each override independently", async () => {
+      fetchMock.mockImplementation(async () => jsonResponse({ id: 42, login: "ve-bot", name: "VE Bot", email: null }));
+      await expect(resolveFor({ gitAuthorName: " Custom Bot " }))
+        .resolves.toEqual({ name: "Custom Bot", email: "42+ve-bot@users.noreply.github.com" });
+      await expect(resolveFor({ gitAuthorEmail: "bot@example.com" }))
+        .resolves.toEqual({ name: "VE Bot", email: "bot@example.com" });
+    });
+
+    it("skips lookup when both overrides are set", async () => {
+      await expect(resolveFor({ gitAuthorName: "Custom Bot", gitAuthorEmail: "bot@example.com" }))
+        .resolves.toEqual({ name: "Custom Bot", email: "bot@example.com" });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("uses each integration's token rather than sharing a resolved account", async () => {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ id: 8, login: "first" }))
+        .mockResolvedValueOnce(jsonResponse({ id: 9, login: "second" }));
+      await expect(resolveFor()).resolves.toEqual({ name: "first", email: "8+first@users.noreply.github.com" });
+      await expect(resolveFor({ token: "other-token" }))
+        .resolves.toEqual({ name: "second", email: "9+second@users.noreply.github.com" });
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        `${API_BASE_URL}/user`,
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer other-token" }) }),
+      );
+    });
+
+    const lookupFailures = [
+      ["HTTP error", () => Promise.resolve(jsonResponse({ message: TOKEN }, 401))],
+      ["network error", () => Promise.reject(new Error(TOKEN))],
+      ["malformed profile", () => Promise.resolve(jsonResponse({ message: TOKEN }))],
+    ] as const;
+    it.each(lookupFailures)("warns safely on %s and fills only the missing override", async (_reason, failure) => {
+      fetchMock.mockImplementationOnce(failure);
+      await expect(resolveFor({ gitAuthorName: "Custom Bot" }))
+        .resolves.toEqual({ name: "Custom Bot", email: "ve@virtual-engineer.local" });
+      expect(logger.warn).toHaveBeenCalledOnce();
+      expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(TOKEN);
+    });
+  });
+
   describe("static contract", () => {
     it("declares useChangeIdContinuity=false and reviewSystemLabel=github", () => {
       const c = makeConnector();

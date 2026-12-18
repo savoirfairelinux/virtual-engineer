@@ -11,6 +11,21 @@
  */
 import type { PatchsetCheckoutOptions, ReviewComment, ReviewSystem } from "../interfaces.js";
 
+export interface GitCommitIdentity {
+  name: string;
+  email: string;
+}
+
+export const DEFAULT_GIT_COMMIT_IDENTITY: Readonly<GitCommitIdentity> = Object.freeze({
+  name: "Virtual Engineer",
+  email: "ve@virtual-engineer.local",
+});
+
+/** Blank identity settings are treated as unset. */
+export function normalizeGitIdentityValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
 /**
  * Result of a push operation.
  * Represents the change/MR that was created or updated.
@@ -135,13 +150,19 @@ export interface VcsConnector {
   resolvePatchsetOptions?(changeId: string): Promise<PatchsetCheckoutOptions>;
 
   /**
+   * Resolve the author and committer identity for this source-control integration.
+   * Implementations fill missing fields from the account or the shared default.
+   */
+  resolveCommitIdentity?(): Promise<GitCommitIdentity>;
+
+  /**
    * Best-effort lookup of the real name/email this connector's credentials
    * authenticate as, so commit authorship matches the actual pushing account
    * instead of a static placeholder. Only implemented by connectors that can
    * derive identity from their existing credentials (Gerrit, via SSH).
    * Returns `undefined` when the lookup isn't supported or fails.
    */
-  queryAuthorIdentity?(): Promise<{ name: string; email: string } | undefined>;
+  queryAuthorIdentity?(): Promise<GitCommitIdentity | undefined>;
 }
 
 /**

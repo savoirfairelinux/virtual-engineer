@@ -6,6 +6,7 @@ import type {
   ProjectRecord,
   ResolvedAgentConfig,
   RepositoryMap,
+  RepositoryMapEntry,
   Task,
   TaskContext,
   TaskId,
@@ -14,7 +15,7 @@ import type {
   WorkspaceHandle,
 } from "../interfaces.js";
 import { formatTicketFooter } from "../utils/ticketFooterFormatter.js";
-import type { VcsConnector } from "../vcs/vcsConnector.js";
+import type { GitCommitIdentity } from "../vcs/vcsConnector.js";
 
 /** Resolved agent adapter + config for a project's configured agent. */
 export interface ProjectAgentRuntime {
@@ -37,32 +38,25 @@ export function extractAcceptanceCriteria(description: string): string[] {
  * The target with `localPath === "."` (or the lowest `commitOrder` if none) is
  * treated as the superproject; all others become submodules.
  */
-export function buildRepositoryMap(pushTargets: ProjectPushTargetRecord[]): RepositoryMap {
+export function buildRepositoryMap(
+  pushTargets: ProjectPushTargetRecord[],
+  commitIdentities?: ReadonlyMap<number, GitCommitIdentity>,
+): RepositoryMap {
   const sorted = [...pushTargets].sort((a, b) => a.commitOrder - b.commitOrder);
   const rootIdx = sorted.findIndex((t) => t.localPath === ".");
   const root = rootIdx >= 0 ? sorted[rootIdx]! : sorted[0]!;
-  const rest = sorted.filter((t) => t !== root);
-
-  return {
-    superproject: { repoKey: root.repoKey, localPath: root.localPath },
-    submodules: rest.map((t) => ({ repoKey: t.repoKey, localPath: t.localPath })),
+  const toEntry = (target: ProjectPushTargetRecord): RepositoryMapEntry => {
+    const identity = commitIdentities?.get(target.id);
+    return {
+      repoKey: target.repoKey,
+      localPath: target.localPath,
+      ...(identity ? { commitIdentity: identity } : {}),
+    };
   };
-}
-
-/**
- * Repositories whose own push target uses Change-Id continuity. Targets are
- * resolved individually because one project may mix Gerrit and branch-based
- * (GitHub/GitLab) repositories; an unresolvable target gets no continuity.
- */
-export async function resolveChangeIdContinuityRepoKeys(
-  pushTargets: ProjectPushTargetRecord[],
-  resolveConnector: (target: ProjectPushTargetRecord) => Promise<Pick<VcsConnector, "useChangeIdContinuity"> | undefined>,
-): Promise<Set<string>> {
-  const repoKeys = new Set<string>();
-  for (const target of pushTargets) {
-    if ((await resolveConnector(target))?.useChangeIdContinuity === true) repoKeys.add(target.repoKey);
-  }
-  return repoKeys;
+  return {
+    superproject: toEntry(root),
+    submodules: sorted.filter((target) => target !== root).map(toEntry),
+  };
 }
 
 /** Inputs required to assemble the {@link TaskContext} passed to the agent adapter for one cycle. */
@@ -88,8 +82,8 @@ export interface BuildAgentTaskContextParams {
   vendorComponents: VendorComponentPromptEntry[];
   projectRecord: ProjectRecord;
   agentContainerImage: string;
-  gitAuthorName: string;
-  gitAuthorEmail: string;
+  rootCommitIdentity: GitCommitIdentity;
+  commitIdentities: ReadonlyMap<number, GitCommitIdentity>;
   getChangesForTask: (taskId: TaskId) => Promise<ChangePerRepository[]>;
 }
 
@@ -120,8 +114,8 @@ export async function buildAgentTaskContext(params: BuildAgentTaskContextParams)
     vendorComponents,
     projectRecord,
     agentContainerImage,
-    gitAuthorName,
-    gitAuthorEmail,
+    rootCommitIdentity,
+    commitIdentities,
     getChangesForTask,
   } = params;
 
@@ -180,8 +174,8 @@ export async function buildAgentTaskContext(params: BuildAgentTaskContextParams)
         }
         return Object.keys(result).length > 0 ? result : undefined;
       })(),
-      gitAuthorName,
-      gitAuthorEmail,
+      gitAuthorName: rootCommitIdentity.name,
+      gitAuthorEmail: rootCommitIdentity.email,
       githubToken: projectAgentRuntime.config.apiKey,
       ...(projectAgentRuntime.config.encryptedSessionToken
         ? { encryptedSessionToken: projectAgentRuntime.config.encryptedSessionToken }
@@ -234,7 +228,7 @@ export async function buildAgentTaskContext(params: BuildAgentTaskContextParams)
         ? { openCodeApiBase: projectAgentRuntime.config.extra["openCodeApiBase"] }
         : {}),
       ...(projectPushTargets.length > 1 || projectPushTargets.some((t) => t.localPath !== ".")
-        ? { repositoryMap: buildRepositoryMap(projectPushTargets) }
+        ? { repositoryMap: buildRepositoryMap(projectPushTargets, commitIdentities) }
         : {}),
       ...(vendorComponents.length > 0 ? { vendorComponents } : {}),
       ...(projectRecord.skillSourcesJson !== "[]"

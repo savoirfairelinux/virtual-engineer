@@ -22,6 +22,15 @@ clone. If a previously saved target no longer matches, the cycle stops before
 cloning any target. Correct the saved URL or its integration before retrying.
 Gerrit SSH targets are unaffected.
 
+## Commit identity
+
+The author and committer come from each push target's linked integration, not
+from the coding agent's login. GitHub uses the pushing token's profile name
+(or login) and public email. On GitHub.com, it uses the account's noreply
+address when the public email is missing. In the GitHub or GitLab integration settings, set **Git
+author name** or **Git author email** to override either field. For GitHub
+attribution, use an email associated with the account.
+
 ## Reviewers
 
 Each target may carry up to 20 reviewer email addresses, and each provider treats them differently.

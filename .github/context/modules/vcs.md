@@ -19,6 +19,8 @@ The VCS layer is host-owned. The agent sandbox may edit files and create local c
 
 ```ts
 interface VcsConnector {
+  /** Resolve the author and committer for this source-control integration. */
+  resolveCommitIdentity?(): Promise<GitCommitIdentity>;
   /** Push agent-created commits directly without a host commit step. */
   pushDirect?(
     repoDir: string,
@@ -30,6 +32,14 @@ interface VcsConnector {
   findExistingReview?(sourceBranch: string): Promise<ExistingReview | null>;
 }
 ```
+
+`GitCommitIdentity` is `{ name: string; email: string }`. Each configured
+author override takes precedence independently; blank values are unset.
+Connectors fill missing values from their own integration's account where
+supported, then from `DEFAULT_GIT_COMMIT_IDENTITY` (`Virtual Engineer
+<ve@virtual-engineer.local>`). Callers can also use this default if a connector
+doesn't offer a resolver. Account lookup failures are non-fatal and warnings
+omit raw errors, responses, and credentials.
 
 The optional feedback methods use the shared `ReviewComment` contract. Built-in VCS fallbacks that return comments attach `reviewSystem` (`gerrit` or `gitlab`); the orchestrator emits human review feedback with the generic `review_comment` source. GitHub's VCS connector omits both comment methods, so review progress reads and resolves PR comments (and CI check failures) through the `code_review` connector bound to the change row's own repository — never through a task-level connector that could belong to another repository.
 
@@ -70,6 +80,7 @@ Application revalidates complete task, integration, push-target, and change-row 
 - Pushes via SSH: `git push <ssh-url> HEAD:refs/for/<branch>%topic=...`.
 - Reuses `existingChangeId` to keep the same Gerrit change across patchsets.
 - Uses SSH for change-status lookup and comment-thread follow-up (`gerrit query`, `gerrit review --json`) instead of Gerrit REST credentials.
+- Prefers the bound integration's `owner:self` SSH account identity, falling back to that integration's configured fields if the lookup misses.
 - `baseUrl` is optional and used only to build clickable review URLs.
 - Requires `sshHost`, `sshPort`, and `sshUser` from the resolved Gerrit integration; `sshKeyPath`, `sshAgentPubKeyPath`, and `sshKnownHostsPath` are optional (SSH agent authentication and trust-on-first-use fallbacks).
 - Git SSH commands use `buildGerritGitSshCommand()` from the shared Gerrit transport. It validates users/hosts before Git starts, pins the login with `-l`, and POSIX-quotes each option value. Direct SSH commands use `buildGerritSshArgs()` with `--` before the host. Raw and bracketed IPv6 configured hosts work with SSH clone validation and bracketed patchset URLs.
@@ -77,6 +88,7 @@ Application revalidates complete task, integration, push-target, and change-row 
 
 ### `gitlabVcsConnector.ts`
 - Pushes via HTTPS using the project access token.
+- Resolves Git author fields from integration overrides or the shared default; it doesn't query the GitLab account.
 - Creates or updates a Merge Request via the REST API; reuses the same source branch when `existingChangeId` is set.
 - The target GitLab project can come either from legacy integration config (`projectId`) or from the VE project push-target binding (`repoKey`) passed through `vcsFactory`.
 - Returns the MR web URL.
@@ -86,6 +98,7 @@ Application revalidates complete task, integration, push-target, and change-row 
 
 ### `githubVcsConnector.ts`
 - HTTP-based clone and push for GitHub, mirroring the GitLab design: clones via HTTPS with the token in the remote URL, pushes a feature branch, and creates or updates a Pull Request via the GitHub REST API (`apiBaseUrl` supports both `api.github.com` and GHE `/api/v3`).
+- Resolves missing Git author fields through `GET /user` on the configured API. Uses the public profile email when present and constructs `<id>+<login>@users.noreply.github.com` only for GitHub.com; uses the login when the display name is blank. If both overrides are set, it skips the lookup unless they match the exact legacy placeholder pair.
 - `reviewSystemLabel = "github"`, `useChangeIdContinuity = false`.
 - `buildPushSpec(baseBranch, taskId, ticketTitle)` derives the branch ref via `buildFeatureBranchRef` (no Gerrit topic).
 - Does not implement `getUnresolvedComments` / `resolveComments`: PR review comments, CI check runs, and thread resolution come from the repository-bound `GitHubPullRequestReviewConnector`.

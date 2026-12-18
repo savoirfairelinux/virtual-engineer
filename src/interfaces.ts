@@ -15,6 +15,7 @@ import {
   type TaskWorkflowBucket,
 } from "./domain/tasks.js";
 import { sanitizeErrorDetail } from "./utils/redactUrl.js";
+import type { GitCommitIdentity } from "./vcs/vcsConnector.js";
 
 export {
   makeAgentId,
@@ -414,6 +415,7 @@ export interface FeedbackItem {
 export interface RepositoryMapEntry {
   repoKey: string;
   localPath: string;
+  commitIdentity?: GitCommitIdentity | undefined;
 }
 
 /** Multi-repo workspace layout passed to the agent container via REPOSITORY_MAP_JSON. */

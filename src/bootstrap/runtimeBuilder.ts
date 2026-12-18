@@ -6,10 +6,9 @@
  * helpers used by the review and admin bootstrap modules.
  */
 import { PluginManager } from "../plugins/pluginManager.js";
-import { getProviderDescriptor } from "../plugins/registry.js";
-import { createVcsConnectorForIntegration } from "../vcs/vcsFactory.js";
+import { DEFAULT_GIT_COMMIT_IDENTITY } from "../vcs/vcsConnector.js";
 import type {
-  WorkspaceRunner, AgentAdapter, ConfigurableAdapter, Integration, ProviderId, PromptStore } from "../interfaces.js";
+  WorkspaceRunner, AgentAdapter, ConfigurableAdapter, Integration, PromptStore } from "../interfaces.js";
 import type { AppConfig } from "../config.js";
 
 // ─── Shared low-level helpers ────────────────────────────────────────────────
@@ -34,19 +33,6 @@ export function parseIntegrationConfig(integration: Integration | null): Record<
   } catch {
     return null;
   }
-}
-
-/** Return all active integrations of `provider`, sorted newest-first. */
-function getActiveIntegrationsByType(pluginManager: PluginManager, provider: ProviderId): Integration[] {
-  return pluginManager
-    .getActiveIntegrationsByProvider(provider)
-    .slice()
-    .sort((left, right) => right.updatedAt.getTime() - left.updatedAt.getTime());
-}
-
-/** Return the most-recently-updated active integration of `provider`, or null. */
-function getPrimaryActiveIntegration(pluginManager: PluginManager, provider: ProviderId): Integration | null {
-  return getActiveIntegrationsByType(pluginManager, provider)[0] ?? null;
 }
 
 // ─── Agent adapter ───────────────────────────────────────────────────────────
@@ -83,71 +69,18 @@ export function buildRuntimeDependencies(pluginManager: PluginManager): RuntimeD
 
 // ─── Orchestrator config ─────────────────────────────────────────────────────
 
-/** Build the `OrchestratorConfig` by merging app config with VCS integration settings. */
-export async function buildOrchestratorConfig(
+/** Build the process defaults; coding cycles resolve identity from their push targets. */
+export function buildOrchestratorConfig(
   config: AppConfig,
-  pluginManager: PluginManager
-): Promise<import("../orchestrator/orchestrator.js").OrchestratorConfig> {
-  // Resolve gitAuthorName/gitAuthorEmail through the descriptor Zod schemas so
-  // that defaults declared in the schema apply even for DB rows that predate
-  // this field (i.e. rows stored without the key).
-  const gitLabIntegration = getPrimaryActiveIntegration(pluginManager, "gitlab");
-  const gerritIntegration = getPrimaryActiveIntegration(pluginManager, "gerrit");
-
-  let gitAuthorName: string | undefined;
-  let gitAuthorEmail: string | undefined;
-
-  // Prefer the real identity the pushing account is registered under in the
-  // VCS itself (e.g. Gerrit's own account DB, looked up over the SSH
-  // credentials already configured for the source_control capability) over
-  // any stored config value or hardcoded placeholder. This keeps commit
-  // authorship correct automatically, without a new credential type, a new
-  // admin-UI field, or manual per-integration DB edits.
-  //
-  // Try every active integration of each provider (not just the "primary"
-  // one) since the account whose commits actually need attribution may not
-  // be the most-recently-updated one — e.g. a review-only Gerrit account
-  // (virtual-reviewer) never owns a change, so its lookup always misses and
-  // the loop must still reach the coding account (virtual-engineer).
-  for (const provider of ["gerrit"] as const) {
-    if (gitAuthorName && gitAuthorEmail) break;
-    for (const integration of getActiveIntegrationsByType(pluginManager, provider)) {
-      let connector: import("../vcs/vcsConnector.js").VcsConnector | undefined;
-      try {
-        connector = createVcsConnectorForIntegration(integration, undefined, config.adminAuthSecret);
-      } catch {
-        continue;
-      }
-      const identity = await connector.queryAuthorIdentity?.().catch(() => undefined);
-      if (identity) {
-        gitAuthorName ??= identity.name;
-        gitAuthorEmail ??= identity.email;
-        break;
-      }
-    }
-  }
-
-  for (const integration of [gitLabIntegration, gerritIntegration]) {
-    if (gitAuthorName && gitAuthorEmail) break;
-    if (!integration) continue;
-    const raw = parseIntegrationConfig(integration);
-    const descriptor = getProviderDescriptor(integration.provider);
-    const result = descriptor?.configSchema.safeParse(raw ?? {});
-    if (result?.success) {
-      const data = result.data as Record<string, unknown>;
-      gitAuthorName ??= typeof data["gitAuthorName"] === "string" ? data["gitAuthorName"] : undefined;
-      gitAuthorEmail ??= typeof data["gitAuthorEmail"] === "string" ? data["gitAuthorEmail"] : undefined;
-    }
-  }
-
+): import("../orchestrator/orchestrator.js").OrchestratorConfig {
   return {
     maxAgentCycles: config.maxAgentCycles,
     maxRetryAttempts: config.maxRetryAttempts,
     agentTimeoutMs: config.agentTimeoutMs,
     ticketCloseMaxRetries: config.ticketCloseMaxRetries,
     ticketCloseRetryMinTimeoutMs: config.ticketCloseRetryMinTimeoutMs,
-    gitAuthorName: gitAuthorName ?? "Virtual Engineer",
-    gitAuthorEmail: gitAuthorEmail ?? "ve@virtual-engineer.local",
+    gitAuthorName: DEFAULT_GIT_COMMIT_IDENTITY.name,
+    gitAuthorEmail: DEFAULT_GIT_COMMIT_IDENTITY.email,
     agentContainerImage: config.agentContainerImage,
     ...(config.adminAuthSecret !== undefined ? { adminAuthSecret: config.adminAuthSecret } : {}),
   };

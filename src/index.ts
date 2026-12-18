@@ -172,7 +172,7 @@ async function main(): Promise<void> {
   const orchestratorProjectMode: import("./orchestrator/orchestrator.js").ProjectModeDeps = projectModeBase;
   const pollingProjectMode: NonNullable<Parameters<PollingLoop["setProjectMode"]>[0]> = projectModeBase;
   const orchestrator = new Orchestrator(
-    await buildOrchestratorConfig(config, pluginManager),
+    buildOrchestratorConfig(config),
     stateStore,
     workspaceRunner,
     undefined,
@@ -368,7 +368,7 @@ async function main(): Promise<void> {
     openShellRunnerDeps.agentAdapter = runtimeDependencies.agentAdapter;
     configureAgentAdapters(runtimeDependencies.agentAdapters, stateStore, workspaceRunner);
     orchestrator.updateRuntime({
-      config: await buildOrchestratorConfig(config, pluginManager),
+      config: buildOrchestratorConfig(config),
     });
     if (typeof pollingLoop.setProjectMode === "function") {
       pollingLoop.setProjectMode(pollingProjectMode);
@@ -425,7 +425,7 @@ async function main(): Promise<void> {
         ticketIntervalMs: config.pollingIntervalMs,
         maxRetryAttempts: config.maxRetryAttempts,
       });
-      orchestrator.updateRuntime({ config: await buildOrchestratorConfig(config, pluginManager) });
+      orchestrator.updateRuntime({ config: buildOrchestratorConfig(config) });
       adminRuntimeConfig.pollingIntervalMs = config.pollingIntervalMs;
       adminRuntimeConfig.maxAgentCycles = config.maxAgentCycles;
       adminRuntimeConfig.maxRetryAttempts = config.maxRetryAttempts;

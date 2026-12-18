@@ -19,6 +19,7 @@
  */
 
 import { hardenedGit } from './gitHardened.js';
+import { configureCodingGit } from './gitIdentity.js';
 import { join } from 'path';
 
 import type { AgentLogEvent, AgentResult, CommitDescriptor, RepositoryMap } from '../../src/interfaces.js';
@@ -57,10 +58,6 @@ const ACTIVE_PROVIDER = resolveProvider(AGENT_PROVIDER);
 const ACTIVE_MODEL = ACTIVE_PROVIDER.resolveModel();
 let ACTIVE_MODEL_LABEL = ACTIVE_MODEL || ACTIVE_PROVIDER.defaultModelLabel;
 const ADAPTER_LABEL = ACTIVE_PROVIDER.adapterLabel;
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 const TASK_ID = process.env['TASK_ID'] ?? '';
 const MAX_COMMITS_PER_CYCLE = Number(process.env['MAX_COMMITS_PER_CYCLE']) || 10;
 /** Change-Id to reuse for the root-repo's first commit on retry cycles. */
@@ -284,32 +281,12 @@ async function main(): Promise<AgentResult> {
     return runReviewMode();
   }
 
-  // 1. Configure git identity in the pre-cloned repository.
+  // Configure the pre-cloned repositories and record their starting tips.
   process.chdir(REPO_PATH);
-  git(['config', 'user.name', GIT_AUTHOR_NAME]);
-  git(['config', 'user.email', GIT_AUTHOR_EMAIL]);
-  git(['config', 'commit.gpgsign', 'false']);
-
-  if (REPOSITORY_MAP != null && Array.isArray(REPOSITORY_MAP.submodules)) {
-    for (const sub of REPOSITORY_MAP.submodules) {
-      if (sub.localPath && sub.localPath !== '.') {
-        const subPath = join(REPO_PATH, sub.localPath);
-        try {
-          git(['config', 'user.name', GIT_AUTHOR_NAME], subPath);
-          git(['config', 'user.email', GIT_AUTHOR_EMAIL], subPath);
-          git(['config', 'commit.gpgsign', 'false'], subPath);
-          process.stderr.write(`configured git identity in sub-repo ${sub.repoKey} (${sub.localPath})\n`);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`Warning: failed to configure git in ${sub.localPath}: ${msg}\n`);
-        }
-      }
-    }
-  }
-
+  const configureGit = configureCodingGit(git);
+  configureGit(REPO_PATH, REPOSITORY_MAP?.superproject?.commitIdentity);
   process.stderr.write(`working directory set to ${REPO_PATH}\n`);
 
-  // 2. Record base commit SHAs before the agent runs.
   const baseSha = git(['rev-parse', 'HEAD']).trim();
   const subRepoBaseShas: Record<string, string> = {};
   if (REPOSITORY_MAP != null && Array.isArray(REPOSITORY_MAP.submodules)) {
@@ -317,10 +294,19 @@ async function main(): Promise<AgentResult> {
       if (sub.localPath && sub.localPath !== '.') {
         const subPath = join(REPO_PATH, sub.localPath);
         try {
-          subRepoBaseShas[sub.localPath] = git(['rev-parse', 'HEAD'], subPath).trim();
+          // A failed secondary clone may leave a directory inside the root
+          // checkout. Do not let Git discover (and reconfigure) the parent.
+          if (git(['rev-parse', '--show-prefix'], subPath).trim() !== '') {
+            process.stderr.write(`Warning: skipping ${sub.localPath}: not a repository root\n`);
+            continue;
+          }
+          const subBase = git(['rev-parse', 'HEAD'], subPath).trim();
+          configureGit(subPath, sub.commitIdentity);
+          subRepoBaseShas[sub.localPath] = subBase;
+          process.stderr.write(`configured git identity in sub-repo ${sub.repoKey} (${sub.localPath})\n`);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`Warning: could not read HEAD in ${sub.localPath}: ${msg}\n`);
+          process.stderr.write(`Warning: failed to prepare git in ${sub.localPath}: ${msg}\n`);
         }
       }
     }
@@ -435,10 +421,7 @@ async function main(): Promise<AgentResult> {
               existingChangeId: rootExistingChange.changeId,
               repoKeyForLookup: rootExistingChange.repoKey,
               perRepoChangeIds: PER_REPO_CHANGE_IDS,
-              gitAuthorName: GIT_AUTHOR_NAME,
-              gitAuthorEmail: GIT_AUTHOR_EMAIL,
-              gitCommitterName: GIT_COMMITTER_NAME,
-              gitCommitterEmail: GIT_COMMITTER_EMAIL,
+              repositoryMap: REPOSITORY_MAP,
               ticketFooterLine: TICKET_FOOTER_LINE,
             });
           }
@@ -463,14 +446,11 @@ async function main(): Promise<AgentResult> {
                 existingChangeId: subChangeId,
                 repoKeyForLookup: subRepoKey,
                 perRepoChangeIds: PER_REPO_CHANGE_IDS,
-                gitAuthorName: GIT_AUTHOR_NAME,
-                gitAuthorEmail: GIT_AUTHOR_EMAIL,
-                gitCommitterName: GIT_COMMITTER_NAME,
-                gitCommitterEmail: GIT_COMMITTER_EMAIL,
                 ticketFooterLine: TICKET_FOOTER_LINE,
               });
               const repoKey = subMeta ? subMeta.repoKey : localPath;
-              subRepoCommits = subRepoCommits.filter((c) => c.repoKey !== repoKey).concat(injected);
+              subRepoCommits = subRepoCommits.filter((c) => c.repoKey !== repoKey)
+                .concat(injected.map((commit) => ({ ...commit, repoKey })));
             }
           }
 
