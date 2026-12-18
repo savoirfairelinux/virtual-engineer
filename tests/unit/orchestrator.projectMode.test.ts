@@ -389,6 +389,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       makePushTarget({ id: 2, commitOrder: 2, localPath: "libs/core", integrationId: "vcs-core", repoKey: "core" }),
     ];
     const vcsRoot: VcsConnector = {
+      resolveCommitIdentity: vi.fn().mockResolvedValue({ name: "Root Bot", email: "root@example.com" }),
       clone: vi.fn(),
       push: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
       pushDirect: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
@@ -399,6 +400,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       sshKnownHostsPath: "/secrets/root_known_hosts",
     } as unknown as VcsConnector;
     const vcsCore: VcsConnector = {
+      resolveCommitIdentity: vi.fn().mockResolvedValue({ name: "Core Bot", email: "core@example.com" }),
       clone: vi.fn(),
       push: vi.fn().mockResolvedValue({ changeId: "Icore", url: "u-core", status: "OPEN" }),
       pushDirect: vi.fn().mockResolvedValue({ changeId: "Icore", url: "u-core", status: "OPEN" }),
@@ -432,6 +434,29 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     const task = makeTask({ state: "AGENT_RUNNING" });
     await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(task);
+
+    expect(ws.runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        agentSession: expect.objectContaining({
+          gitAuthorName: "Root Bot",
+          gitAuthorEmail: "root@example.com",
+          repositoryMap: {
+            superproject: {
+              repoKey: "root", localPath: ".",
+              commitIdentity: { name: "Root Bot", email: "root@example.com" },
+            },
+            submodules: [{
+              repoKey: "core", localPath: "libs/core",
+              commitIdentity: { name: "Core Bot", email: "core@example.com" },
+            }],
+          },
+        }),
+      }),
+      expect.anything(),
+    );
+    expect(vcsRoot.resolveCommitIdentity).toHaveBeenCalledTimes(1);
+    expect(vcsCore.resolveCommitIdentity).toHaveBeenCalledTimes(1);
 
     expect(stateStore.startAgentCycle).toHaveBeenCalledWith(
       task.taskId,
@@ -581,7 +606,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     });
   });
 
-  it("reuses the interrupted running cycle after restart", async () => {
+  it("reuses the interrupted running cycle and supplies the single target's identity", async () => {
     const task = makeTask({ state: "AGENT_RUNNING", cycleCount: 1 });
     const stateStore = makeStateStore({
       getAgentCycles: vi.fn().mockResolvedValue([{
@@ -600,6 +625,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       clone: vi.fn(), push: vi.fn(), pushDirect: vi.fn().mockResolvedValue({ changeId: "Iabc", url: "u", status: "OPEN" }),
       getChangeStatus: vi.fn(), buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main", topic: "VE-t-1" }),
       useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      resolveCommitIdentity: vi.fn().mockResolvedValue({ name: "Repository Bot", email: "repo@example.com" }),
     } as unknown as VcsConnector;
     const projectMode: ProjectModeDeps = {
       projectStore: {
@@ -612,11 +638,22 @@ describe("Orchestrator — Phase 4 project mode", () => {
       pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
       resolveVcsForIntegration: vi.fn(async () => vcsRoot),
     };
-    const orch = new Orchestrator(baseConfig(), stateStore, makeWorkspaceRunner(), undefined, undefined, projectMode);
+    const ws = makeWorkspaceRunner();
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
 
     await (orch as unknown as { runAgentCycle: (current: Task) => Promise<void> }).runAgentCycle(task);
 
     expect(stateStore.startAgentCycle).not.toHaveBeenCalled();
+    expect(ws.runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        agentSession: expect.objectContaining({
+          gitAuthorName: "Repository Bot",
+          gitAuthorEmail: "repo@example.com",
+        }),
+      }),
+      expect.anything(),
+    );
     expect(stateStore.saveAgentCycle).toHaveBeenCalledWith(
       task.taskId,
       1,

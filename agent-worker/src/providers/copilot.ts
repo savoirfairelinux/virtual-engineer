@@ -28,6 +28,7 @@ import {
 } from '../networkGuard.js';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
@@ -102,10 +103,6 @@ export function buildNativeReviewPrompt(vePrompt: string, repositoryRoot: string
 }
 
 // Git identity forwarded into the headless CLI subprocess environment.
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 // ── Port readiness helper ─────────────────────────────────────────────────────
 function waitForPort(host: string, port: number, timeoutMs: number): Promise<void> {
@@ -149,7 +146,7 @@ export async function initializeCopilotClient(
   }
 }
 
-async function startLocalCliServer(cwd: string): Promise<LocalCliServer> {
+async function startLocalCliServer(cwd: string, mode: AgentRunOptions['mode']): Promise<LocalCliServer> {
   const cliPath = '/app/agent-worker/node_modules/.bin/copilot';
   const port = 3000;
   // These buffers only feed the startup-failure error detail, but the stream
@@ -169,10 +166,7 @@ async function startLocalCliServer(cwd: string): Promise<LocalCliServer> {
     cwd,
     env: {
       GITHUB_TOKEN: process.env['GITHUB_TOKEN'] ?? '',
-      GIT_AUTHOR_NAME,
-      GIT_AUTHOR_EMAIL,
-      GIT_COMMITTER_NAME,
-      GIT_COMMITTER_EMAIL,
+      ...nativeGitIdentityEnv(mode),
       PATH: process.env['PATH'] ?? '',
       HOME: process.env['HOME'] ?? '',
       TMPDIR: process.env['TMPDIR'] ?? '',
@@ -257,7 +251,7 @@ async function runSession(
   options: AgentRunOptions,
 ): Promise<{ session: CopilotSession; client: CopilotClient; localCliServer: LocalCliServer; config: SessionConfig }> {
   const { cwd } = options;
-  const localCliServer = await startLocalCliServer(cwd);
+  const localCliServer = await startLocalCliServer(cwd, options.mode);
   const client = new CopilotClient({ cliUrl: localCliServer.cliUrl });
 
   try {

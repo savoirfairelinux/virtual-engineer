@@ -7,7 +7,14 @@
  */
 
 import { getLogger } from "../logger.js";
-import type { ExistingReview, VcsConnector, VcsPushResult } from "./vcsConnector.js";
+import {
+  DEFAULT_GIT_COMMIT_IDENTITY,
+  normalizeGitIdentityValue,
+  type ExistingReview,
+  type GitCommitIdentity,
+  type VcsConnector,
+  type VcsPushResult,
+} from "./vcsConnector.js";
 import { buildFeatureBranchRef } from "./branchNaming.js";
 import { ReviewApiError } from "../interfaces.js";
 import { redactUrls, sanitizeErrorDetail } from "../utils/redactUrl.js";
@@ -18,6 +25,12 @@ import { isSameRepository } from "../domain/identifiers.js";
 import { z } from "zod";
 
 const log = getLogger("github-vcs");
+const authenticatedUserSchema = z.object({
+  login: z.string().trim().min(1),
+  id: z.unknown().optional(),
+  name: z.unknown().optional(),
+  email: z.unknown().optional(),
+});
 const branchPullRequestsSchema = z.array(z.object({
   number: z.number().int().positive(),
   html_url: z.url(),
@@ -39,9 +52,9 @@ export interface GitHubVcsConnectorConfig {
   /** OAuth or PAT token used for git push and REST API calls */
   token: string;
   /** Git author name used when the agent creates commits */
-  gitAuthorName: string;
+  gitAuthorName?: string | undefined;
   /** Git author email used when the agent creates commits */
-  gitAuthorEmail: string;
+  gitAuthorEmail?: string | undefined;
   /** Target branch for PR creation. Defaults to "main". */
   targetBranch?: string;
 }
@@ -54,6 +67,46 @@ export class GitHubVcsConnector implements VcsConnector {
     private readonly config: GitHubVcsConnectorConfig,
     private readonly gitRunner: GitRunner = new NodeGitRunner()
   ) {}
+
+  async resolveCommitIdentity(): Promise<GitCommitIdentity> {
+    const storedName = normalizeGitIdentityValue(this.config.gitAuthorName);
+    const storedEmail = normalizeGitIdentityValue(this.config.gitAuthorEmail);
+    // Older integration forms saved this exact pair without exposing either field.
+    const legacyDefaults = storedName === DEFAULT_GIT_COMMIT_IDENTITY.name
+      && storedEmail === DEFAULT_GIT_COMMIT_IDENTITY.email;
+    const name = legacyDefaults ? undefined : storedName;
+    const email = legacyDefaults ? undefined : storedEmail;
+    if (name && email) return { name, email };
+
+    try {
+      const response = await globalThis.fetch(`${this.config.apiBaseUrl.replace(/\/+$/, "")}/user`, {
+        headers: this.authHeaders(),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) {
+        const account = authenticatedUserSchema.safeParse(await response.json());
+        if (account.success) {
+          const { id, login } = account.data;
+          const isGitHubDotCom = new URL(this.config.apiBaseUrl).hostname === "api.github.com";
+          const noreplyEmail = isGitHubDotCom && typeof id === "number" && Number.isSafeInteger(id) && id > 0
+            ? `${id}+${login}@users.noreply.github.com`
+            : undefined;
+          return {
+            name: name ?? normalizeGitIdentityValue(account.data.name) ?? login,
+            email: email ?? normalizeGitIdentityValue(account.data.email) ?? noreplyEmail ?? DEFAULT_GIT_COMMIT_IDENTITY.email,
+          };
+        }
+      }
+    } catch {
+      // Do not log request errors or response data; either could contain credentials.
+    }
+
+    log.warn("Could not resolve GitHub commit identity; using defaults for unset fields");
+    return {
+      name: name ?? DEFAULT_GIT_COMMIT_IDENTITY.name,
+      email: email ?? DEFAULT_GIT_COMMIT_IDENTITY.email,
+    };
+  }
 
   buildPushSpec(_baseBranch: string, taskId: string, ticketTitle?: string | null): { ref: string; topic?: string } {
     return { ref: buildFeatureBranchRef(taskId, ticketTitle ?? null) };

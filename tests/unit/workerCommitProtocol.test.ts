@@ -6,11 +6,13 @@
  * Functions are imported directly from source — no duplication.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { tmpdir } from "os";
+import type { AgentResult } from "../../src/interfaces.js";
+import type { AgentRunner } from "../../agent-worker/src/providers/types.js";
 import {
   collectCommits,
   validateCommits,
@@ -19,6 +21,31 @@ import {
   resolveExistingRootChange,
   squashIntoBaseIfNeeded,
 } from "../../agent-worker/src/commitUtils.js";
+
+const worker = vi.hoisted(() => ({
+  runner: vi.fn<AgentRunner>(),
+  register: vi.fn<(main: () => Promise<AgentResult>) => void>(),
+}));
+
+vi.mock("../../agent-worker/src/providers/registry.js", () => ({
+  AGENT_PROVIDER_IDS: ["copilot"],
+  isAgentProvider: () => true,
+  resolveProvider: () => ({
+    runner: worker.runner,
+    adapterLabel: "copilot",
+    defaultModelLabel: "test",
+    resolveModel: () => "",
+    submissionTransport: "text",
+  }),
+}));
+
+vi.mock("../../agent-worker/src/promptLoader.js", () => ({
+  loadWorkerPrompts: () => ({ systemPrompt: "instructions", userPrompt: "task" }),
+}));
+
+vi.mock("../../agent-worker/src/workerResult.js", () => ({
+  runWorker: worker.register,
+}));
 
 // ── Test-local git helper (used by initRepo / addCommit only) ─────────────────
 function git(args: string[], cwd: string): string {
@@ -56,6 +83,22 @@ function addCommit(dir: string, filename: string, content: string, message: stri
   git(["commit", "-m", message], dir);
 }
 
+async function runCodingWorker(): Promise<AgentResult> {
+  vi.resetModules();
+  worker.register.mockClear();
+  vi.stubEnv("TASK_ID", "test-task");
+  vi.stubEnv("REVIEW_MODE", "0");
+  vi.stubEnv("REVIEW_STRATEGY", "ve_direct");
+  const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(repoDir);
+  vi.spyOn(process, "chdir").mockImplementation(() => undefined);
+  try {
+    await import("../../agent-worker/src/index.js");
+  } finally {
+    cwdSpy.mockRestore();
+  }
+  return worker.register.mock.calls[0]![0]();
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("agent-worker multi-commit protocol", () => {
@@ -65,6 +108,86 @@ describe("agent-worker multi-commit protocol", () => {
 
   afterEach(() => {
     rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("uses each checkout's identity for native commits and Change-Id injection", async () => {
+    const subPath = join(repoDir, "child");
+    const fallbackPath = join(repoDir, "fallback");
+    git(["clone", ".", subPath], repoDir);
+    git(["clone", ".", fallbackPath], repoDir);
+    mkdirSync(join(repoDir, "missing"));
+    const rootChangeId = "I1234567890abcdef1234567890abcdef12345678";
+    let rootCommitSha = "";
+    worker.runner.mockImplementation(() => {
+      addCommit(repoDir, "root.txt", "root\n", `feat: add root\n\nChange-Id: ${rootChangeId}`);
+      rootCommitSha = git(["rev-parse", "HEAD"], repoDir).trim();
+      addCommit(subPath, "child.txt", "child\n", "feat: add child");
+      addCommit(subPath, "more.txt", "more\n", "feat: add more");
+      addCommit(fallbackPath, "fallback.txt", "fallback\n", "feat: add fallback");
+      return Promise.resolve({
+        content: "done", toolCallCount: 0, toolsByKind: {}, cleanup: () => Promise.resolve(),
+      });
+    });
+
+    vi.stubEnv("ROOT_CHANGE_ID", undefined);
+    vi.stubEnv("PER_REPO_CHANGE_IDS_JSON", undefined);
+    vi.stubEnv("TICKET_FOOTER_LINE", undefined);
+    vi.stubEnv("GIT_AUTHOR_NAME", "Session Author");
+    vi.stubEnv("GIT_AUTHOR_EMAIL", "author@example.test");
+    vi.stubEnv("GIT_COMMITTER_NAME", "Session Committer");
+    vi.stubEnv("GIT_COMMITTER_EMAIL", "committer@example.test");
+    vi.stubEnv("REPOSITORY_MAP_JSON", JSON.stringify({
+      superproject: { repoKey: "root", localPath: ".", commitIdentity: { name: "Root Bot", email: "root@example.test" } },
+      submodules: [
+        { repoKey: "child", localPath: "child", commitIdentity: { name: "Child Bot", email: "child@example.test" } },
+        { repoKey: "fallback", localPath: "fallback" },
+        { repoKey: "missing", localPath: "missing", commitIdentity: { name: "Not Cloned", email: "missing@example.test" } },
+      ],
+    }));
+    const result = await runCodingWorker();
+
+    const identities = (dir: string, count = 1): string[] =>
+      git(["log", `-${count}`, "--format=%an <%ae> | %cn <%ce>"], dir).trim().split("\n");
+    expect(result.status).toBe("success");
+    expect(result.commits?.map(({ repoKey }) => repoKey)).toEqual(["root", "child", "child", "fallback"]);
+    expect(result.commits?.every(({ changeId }) => /^I[0-9a-f]{40}$/.test(changeId))).toBe(true);
+    expect(git(["rev-parse", "HEAD"], repoDir).trim()).toBe(rootCommitSha);
+    expect(identities(repoDir)).toEqual(["Root Bot <root@example.test> | Root Bot <root@example.test>"]);
+    expect(identities(subPath, 2)).toEqual(Array<string>(2).fill("Child Bot <child@example.test> | Child Bot <child@example.test>"));
+    expect(identities(fallbackPath)).toEqual(["Session Author <author@example.test> | Session Committer <committer@example.test>"]);
+  });
+
+  it("preserves the prior Gerrit patchset author and Change-Id on a retry", async () => {
+    const upstream = git(["rev-parse", "HEAD"], repoDir).trim();
+    const changeId = "I1234567890abcdef1234567890abcdef12345678";
+    addCommit(repoDir, "work.txt", "before\n", `feat: add work\n\nChange-Id: ${changeId}`);
+    const priorAuthor = git(["log", "-1", "--format=%an <%ae>"], repoDir).trim();
+    worker.runner.mockImplementation(() => {
+      addCommit(repoDir, "work.txt", "after\n", "fix: address feedback");
+      return Promise.resolve({
+        content: "done", toolCallCount: 0, toolsByKind: {}, cleanup: () => Promise.resolve(),
+      });
+    });
+    vi.stubEnv("ROOT_CHANGE_ID", changeId);
+    vi.stubEnv("PER_REPO_CHANGE_IDS_JSON", undefined);
+    vi.stubEnv("TICKET_FOOTER_LINE", undefined);
+    vi.stubEnv("GIT_AUTHOR_NAME", "Session Author");
+    vi.stubEnv("GIT_AUTHOR_EMAIL", "author@example.test");
+    vi.stubEnv("GIT_COMMITTER_NAME", "Session Committer");
+    vi.stubEnv("GIT_COMMITTER_EMAIL", "committer@example.test");
+    vi.stubEnv("REPOSITORY_MAP_JSON", JSON.stringify({
+      superproject: { repoKey: "root", localPath: ".", commitIdentity: { name: "Root Bot", email: "root@example.test" } },
+      submodules: [],
+    }));
+
+    const result = await runCodingWorker();
+    expect(result.status).toBe("success");
+    expect(result.commits?.map(({ repoKey, changeId }) => ({ repoKey, changeId }))).toEqual([{ repoKey: "root", changeId }]);
+    expect(git(["rev-parse", "HEAD^"], repoDir).trim()).toBe(upstream);
+    expect(git(["log", "-1", "--format=%an <%ae> | %cn <%ce>"], repoDir).trim())
+      .toBe(`${priorAuthor} | Root Bot <root@example.test>`);
   });
 
   describe("collectCommits", () => {

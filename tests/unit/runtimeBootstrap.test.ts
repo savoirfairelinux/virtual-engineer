@@ -909,7 +909,7 @@ describe("runtime bootstrap provider selection", () => {
     );
   });
 
-  it("derives gitAuthorName/gitAuthorEmail from the Gerrit account's own registered identity instead of stored config or the placeholder default", async () => {
+  it("does not look up a global commit identity from active integrations at startup", async () => {
     const queryAuthorIdentity = vi.fn(async () => ({ name: "Virtual Engineer", email: "virtual-engineer@jami.net" }));
 
     const runtime = await importRuntime(
@@ -928,44 +928,12 @@ describe("runtime bootstrap provider selection", () => {
       { vcsConnectorsByProvider: { gerrit: { queryAuthorIdentity } } }
     );
 
-    expect(queryAuthorIdentity).toHaveBeenCalledTimes(1);
+    expect(queryAuthorIdentity).not.toHaveBeenCalled();
     expect(runtime.Orchestrator).toHaveBeenCalledWith(
       expect.objectContaining({
         gitAuthorName: "Virtual Engineer",
-        gitAuthorEmail: "virtual-engineer@jami.net",
+        gitAuthorEmail: "ve@virtual-engineer.local",
       }),
-      expect.anything(),
-      expect.anything(),
-      undefined,
-      expect.anything(),
-      expect.anything(),
-      expect.anything()
-    );
-  });
-
-  it("falls back to the stored config value when the Gerrit identity lookup returns nothing", async () => {
-    const queryAuthorIdentity = vi.fn(async () => undefined);
-
-    const runtime = await importRuntime(
-      {},
-      {
-        gerrit: makeIntegration({
-          id: "gerrit-db",
-          provider: "gerrit",
-          configJson: JSON.stringify({
-            sshHost: "db-gerrit-ssh.test",
-            sshUser: "virtual-reviewer",
-            gitAuthorEmail: "configured@example.com",
-            sshKnownHostsPath: "/keys/known_hosts",
-          }),
-        }),
-      },
-      { vcsConnectorsByProvider: { gerrit: { queryAuthorIdentity } } }
-    );
-
-    expect(queryAuthorIdentity).toHaveBeenCalledTimes(1);
-    expect(runtime.Orchestrator).toHaveBeenCalledWith(
-      expect.objectContaining({ gitAuthorEmail: "configured@example.com" }),
       expect.anything(),
       expect.anything(),
       undefined,

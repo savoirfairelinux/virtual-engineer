@@ -43,16 +43,13 @@ import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
   buildSubmissionMcpConfig,
 } from '../mcpSubmission.js';
 
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 /** Resolve the gemini binary path. Falls back to `gemini` on PATH. */
 function resolveGeminiBinary(): string {
@@ -69,7 +66,7 @@ function resolveGeminiHome(): string {
  * Environment Variable Allowlist (Security): the subprocess receives only
  * whitelisted env vars to prevent secrets leakage.
  */
-function buildGeminiEnv(): Record<string, string> {
+function buildGeminiEnv(mode: AgentRunOptions['mode']): Record<string, string> {
   const allowlist = [
     'PATH',
     'HOME',
@@ -86,10 +83,6 @@ function buildGeminiEnv(): Record<string, string> {
     'SSL_CERT_FILE',
     'CURL_CA_BUNDLE',
     'REQUESTS_CA_BUNDLE',
-    'GIT_AUTHOR_NAME',
-    'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_NAME',
-    'GIT_COMMITTER_EMAIL',
     'GEMINI_API_KEY',
     'GOOGLE_API_KEY',
     'GOOGLE_GENAI_USE_VERTEXAI',
@@ -103,11 +96,7 @@ function buildGeminiEnv(): Record<string, string> {
       env[key] = value;
     }
   }
-  env['GIT_AUTHOR_NAME'] = GIT_AUTHOR_NAME;
-  env['GIT_AUTHOR_EMAIL'] = GIT_AUTHOR_EMAIL;
-  env['GIT_COMMITTER_NAME'] = GIT_COMMITTER_NAME;
-  env['GIT_COMMITTER_EMAIL'] = GIT_COMMITTER_EMAIL;
-  return env;
+  return { ...env, ...nativeGitIdentityEnv(mode) };
 }
 
 /**
@@ -311,7 +300,7 @@ export async function runGeminiAgent(
   const submission = buildSubmissionMcpConfig(mode, submissionSchema);
   const fullAgentInstructions = appendSubmissionInstruction(agentInstructions, submission.toolName);
 
-  const env = buildGeminiEnv();
+  const env = buildGeminiEnv(mode);
   const home = resolveGeminiHome();
   const settingsPath = writeGeminiSettings(submission.server, home);
 

@@ -33,16 +33,13 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
   buildSubmissionMcpConfig,
 } from '../mcpSubmission.js';
 
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 const DEFAULT_OLLAMA_BASE = 'http://127.0.0.1:11434/v1';
 
@@ -57,7 +54,7 @@ function resolveOpenCodeBinary(): string {
  * whitelisted env vars to prevent secrets leakage. The allowlist covers all
  * supported OpenCode providers (same set as Goose).
  */
-function buildOpenCodeEnv(configPath: string): Record<string, string> {
+function buildOpenCodeEnv(configPath: string, mode: AgentRunOptions['mode']): Record<string, string> {
   const allowlist = [
     'PATH',
     'HOME',
@@ -67,10 +64,6 @@ function buildOpenCodeEnv(configPath: string): Record<string, string> {
     'USER',
     'LANG',
     'LC_ALL',
-    'GIT_AUTHOR_NAME',
-    'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_NAME',
-    'GIT_COMMITTER_EMAIL',
     // Provider auth env vars — supported OpenCode providers.
     'ANTHROPIC_API_KEY',
     'OPENAI_API_KEY',
@@ -99,15 +92,11 @@ function buildOpenCodeEnv(configPath: string): Record<string, string> {
     const value = process.env[key];
     if (value !== undefined && value !== '') env[key] = value;
   }
-  env['GIT_AUTHOR_NAME'] = GIT_AUTHOR_NAME;
-  env['GIT_AUTHOR_EMAIL'] = GIT_AUTHOR_EMAIL;
-  env['GIT_COMMITTER_NAME'] = GIT_COMMITTER_NAME;
-  env['GIT_COMMITTER_EMAIL'] = GIT_COMMITTER_EMAIL;
   // Scope config/credentials to an isolated per-run directory so concurrent/
   // successive runs never see each other's MCP registration or auth state.
   env['OPENCODE_CONFIG'] = configPath;
   env['OPENCODE_DISABLE_AUTOUPDATE'] = 'true';
-  return env;
+  return { ...env, ...nativeGitIdentityEnv(mode) };
 }
 
 /**
@@ -383,7 +372,7 @@ export async function runOpenCodeAgent(
   const tmpDir = mkdtempSync(join('/tmp', 've-opencode-'));
   const providerConfigEntry = buildProviderConfigEntry(providerId, openCodeProviderSelector);
   const configPath = writeOpenCodeConfig(tmpDir, submission.server, providerId, providerConfigEntry, mode);
-  const env = buildOpenCodeEnv(configPath);
+  const env = buildOpenCodeEnv(configPath, mode);
 
   const args = buildOpenCodeArgs(
     `${prompt}\n\n${fullAgentInstructions}`,

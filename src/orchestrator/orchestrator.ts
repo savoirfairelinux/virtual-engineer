@@ -37,14 +37,13 @@ import {
 import { clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { normalizeAgentResult, getModifiedFileCount } from "../agents/agentEventTypes.js";
 import { resolveProviderOptions } from "../agents/providerOptions.js";
-import type { VcsConnector } from "../vcs/vcsConnector.js";
+import type { GitCommitIdentity, VcsConnector } from "../vcs/vcsConnector.js";
 import { VcsConnectorFactory } from "../vcs/vcsFactory.js";
 import { redactUrls } from "../utils/redactUrl.js";
 import { toRejectionError } from "../utils/rejection.js";
 import { describeContextOverflow, isInfrastructureError } from "../utils/errorClassifier.js";
 import {
   buildAgentTaskContext,
-  resolveChangeIdContinuityRepoKeys,
   type ProjectAgentRuntime,
 } from "./agentContextBuilder.js";
 import { AgentRuntimeResolver } from "./agentRuntimeResolver.js";
@@ -820,12 +819,25 @@ export class Orchestrator {
       );
 
       const hasPriorPatchset = await this.checkoutPriorPatchset(task, cycleNumber, activeHandle, root, rootConnector);
-      const changeIdContinuityRepoKeys = await resolveChangeIdContinuityRepoKeys(
-        projectPushTargets,
-        (target) => this.tryResolveVcsConnectorForTarget(target.integrationId, {
-          repoKey: target.repoKey,
-          targetBranch: target.targetBranch,
-        }),
+      const defaultIdentity = { name: this.config.gitAuthorName, email: this.config.gitAuthorEmail };
+      const targetSettings = await Promise.all(projectPushTargets.map(async (target) => {
+        const connector = target.id === root.id
+          ? rootConnector
+          : await this.tryResolveVcsConnectorForTarget(target.integrationId, {
+            repoKey: target.repoKey,
+            targetBranch: target.targetBranch,
+          });
+        return {
+          target,
+          identity: await connector?.resolveCommitIdentity?.() ?? defaultIdentity,
+          useChangeIdContinuity: connector?.useChangeIdContinuity === true,
+        };
+      }));
+      const commitIdentities = new Map<number, GitCommitIdentity>(
+        targetSettings.map(({ target, identity }) => [target.id, identity]),
+      );
+      const changeIdContinuityRepoKeys = new Set(
+        targetSettings.filter((settings) => settings.useChangeIdContinuity).map(({ target }) => target.repoKey),
       );
       const context = await buildAgentTaskContext({
         task,
@@ -847,8 +859,8 @@ export class Orchestrator {
         vendorComponents,
         projectRecord,
         agentContainerImage: this.config.agentContainerImage,
-        gitAuthorName: this.config.gitAuthorName,
-        gitAuthorEmail: this.config.gitAuthorEmail,
+        rootCommitIdentity: commitIdentities.get(root.id) ?? defaultIdentity,
+        commitIdentities,
         getChangesForTask: (taskId) => this.stateStore.getChangesForTask(taskId),
       });
 

@@ -6,7 +6,13 @@
 import { isIPv6 } from "node:net";
 import { getLogger } from "../logger.js";
 import { trustedGitEnv } from "../utils/gitExec.js";
-import type { VcsConnector, VcsPushResult } from "./vcsConnector.js";
+import {
+  DEFAULT_GIT_COMMIT_IDENTITY,
+  normalizeGitIdentityValue,
+  type GitCommitIdentity,
+  type VcsConnector,
+  type VcsPushResult,
+} from "./vcsConnector.js";
 import type { PatchsetCheckoutOptions, ReviewComment } from "../interfaces.js";
 import { GerritSshClient, buildGerritGitSshCommand } from "../connectors/gerritSshClient.js";
 import { buildGerritTopic } from "./branchNaming.js";
@@ -29,8 +35,8 @@ export interface GerritVcsConnectorConfig {
   sshAgentPubKeyPath?: string | undefined;
   /** Path to a known_hosts file. When set, SSH uses strict host key verification. */
   sshKnownHostsPath?: string | undefined;
-  gitAuthorName: string;
-  gitAuthorEmail: string;
+  gitAuthorName?: string | undefined;
+  gitAuthorEmail?: string | undefined;
 }
 
 /** Build the GIT_SSH_COMMAND string for authenticating git over SSH with the given config. */
@@ -106,8 +112,21 @@ export class GerritVcsConnector implements VcsConnector {
    * `GerritSshClient.queryOwnAccountIdentity`). Used to derive commit
    * author/committer identity automatically instead of a placeholder.
    */
-  async queryAuthorIdentity(): Promise<{ name: string; email: string } | undefined> {
+  async queryAuthorIdentity(): Promise<GitCommitIdentity | undefined> {
     return this.sshClient.queryOwnAccountIdentity();
+  }
+
+  async resolveCommitIdentity(): Promise<GitCommitIdentity> {
+    const account = await this.queryAuthorIdentity().catch(() => undefined);
+    if (!account) log.debug("Could not resolve Gerrit commit identity; using configured or default fields");
+    return {
+      name: normalizeGitIdentityValue(account?.name)
+        ?? normalizeGitIdentityValue(this.config.gitAuthorName)
+        ?? DEFAULT_GIT_COMMIT_IDENTITY.name,
+      email: normalizeGitIdentityValue(account?.email)
+        ?? normalizeGitIdentityValue(this.config.gitAuthorEmail)
+        ?? DEFAULT_GIT_COMMIT_IDENTITY.email,
+    };
   }
 
   /** Resolve a Change-Id to PatchsetCheckoutOptions by querying Gerrit via SSH. */

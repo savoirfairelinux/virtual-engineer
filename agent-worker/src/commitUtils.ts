@@ -234,6 +234,8 @@ export interface InjectChangeIdsOptions {
   repoKeyForLookup?: string | null | undefined;
   /** Full PER_REPO_CHANGE_IDS map from the orchestrator env. */
   perRepoChangeIds?: Record<string, string | Record<string, string>> | null | undefined;
+  /** Root workspace layout used to retain repository routing after rewriting. */
+  repositoryMap?: RepositoryMap | undefined;
   /** Git identity for the rebase environment (falls back to process.env). */
   gitAuthorName?: string | undefined;
   gitAuthorEmail?: string | undefined;
@@ -350,7 +352,11 @@ export function injectChangeIds(
     }
   }
 
-  return collectCommits(baseSha, cwd);
+  return collectCommits(baseSha, cwd, options?.repositoryMap).map((commit) =>
+    commit.repoKey === 'superproject' && options?.repositoryMap !== undefined
+      ? { ...commit, repoKey: options.repositoryMap.superproject.repoKey }
+      : commit,
+  );
 }
 
 /**
