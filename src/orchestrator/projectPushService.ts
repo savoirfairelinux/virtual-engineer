@@ -124,7 +124,7 @@ export class ProjectPushService {
       try {
         vcsConnector = await this.dependencies.resolveVcsConnectorForTarget(
           target.integrationId,
-          { repoKey: target.repoKey },
+          { repoKey: target.repoKey, targetBranch: target.targetBranch },
         );
       } catch (err) {
         log.warn(
