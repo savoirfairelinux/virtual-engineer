@@ -85,7 +85,8 @@ Application revalidates complete task, integration, push-target, and change-row 
 - `getChangeStatus(iid)` normalizes MR states (`opened`/`locked` → `OPEN`, `merged` → `MERGED`, `closed` → `ABANDONED`) and propagates API errors or unknown states instead of reporting `UNKNOWN`.
 
 ### `githubVcsConnector.ts`
-- HTTP-based clone and push for GitHub, mirroring the GitLab design: clones via HTTPS with the token in the remote URL, pushes a feature branch, and creates or updates a Pull Request via the GitHub REST API (`apiBaseUrl` supports both `api.github.com` and GHE `/api/v3`).
+- HTTP-based clone and push for GitHub, mirroring the GitLab design: clones via HTTPS with the token in the remote URL, pushes a feature branch, and creates or reuses a pull request via the GitHub REST API (`apiBaseUrl` supports both `api.github.com` and GHE `/api/v3`).
+- Only new PRs derive their title and description from the final commit. The connector removes the final commit-trailer block (for example `Change-Id`, `Co-authored-by`, or `Signed-off-by`) from the description and prepends the remaining summary to `.github/PULL_REQUEST_TEMPLATE.md` without rearranging the template's Markdown. It reads only a regular file from the local `refs/remotes/origin/<targetBranch>` tree, not the worktree or agent branch. A missing, non-regular, or blank template falls back to the cleaned commit body; Git read errors surface. Existing PR bodies are left untouched.
 - `reviewSystemLabel = "github"`, `useChangeIdContinuity = false`.
 - `buildPushSpec(baseBranch, taskId, ticketTitle)` derives the branch ref via `buildFeatureBranchRef` (no Gerrit topic).
 - Does not implement `getUnresolvedComments` / `resolveComments`: PR review comments, CI check runs, and thread resolution come from the repository-bound `GitHubPullRequestReviewConnector`.

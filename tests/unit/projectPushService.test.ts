@@ -85,12 +85,16 @@ describe("ProjectPushService", () => {
       { repoKey: "root", sha: "sha-1", subject: "feat: first", body: "", changeId: "Ione", files: [] },
       { repoKey: "root", sha: "sha-2", subject: "feat: second", body: "", changeId: "Itwo", files: [] },
     ];
-    const service = new ProjectPushService(
-      makeDependencies(stateStore, workspaceRunner, connector),
+    const dependencies = makeDependencies(stateStore, workspaceRunner, connector);
+    const service = new ProjectPushService(dependencies);
+    const target = { ...makeTarget(), targetBranch: "release/next" };
+
+    await service.pushProjectChanges(makeTask(), makeHandle(), [target], "feat: fallback", commits);
+
+    expect(dependencies.resolveVcsConnectorForTarget).toHaveBeenCalledExactlyOnceWith(
+      target.integrationId,
+      { repoKey: target.repoKey, targetBranch: target.targetBranch },
     );
-
-    await service.pushProjectChanges(makeTask(), makeHandle(), [makeTarget()], "feat: fallback", commits);
-
     expect(connector.pushDirect).toHaveBeenCalledWith(
       "/tmp/workspace",
       "refs/for/main",
