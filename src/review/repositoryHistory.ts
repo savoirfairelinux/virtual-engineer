@@ -41,7 +41,7 @@ export async function collectRepositoryHistory(
 ): Promise<string | undefined> {
   const ref = `refs/heads/${input.branch.replace(/^refs\/heads\//, "")}`;
   const recent = records(await git([
-    "log", `-n${RECENT_COMMITS}`, "--date=short", `--format=${RECORD}%h${FIELD}%ad${FIELD}%B`, ref, "--",
+    "--literal-pathspecs", "log", `-n${RECENT_COMMITS}`, "--date=short", `--format=${RECORD}%h${FIELD}%ad${FIELD}%B`, ref, "--",
   ]));
   if (recent.length === 0) return undefined;
 
@@ -53,7 +53,7 @@ export async function collectRepositoryHistory(
   const fileSections: string[] = [];
   for (const path of [...new Set(input.paths)].slice(0, MAX_FILES)) {
     const commits = records(await git([
-      "log", `-n${COMMITS_PER_FILE}`, "--date=short", `--format=${RECORD}%h${FIELD}%ad${FIELD}%s`, ref, "--", path,
+      "--literal-pathspecs", "log", `-n${COMMITS_PER_FILE}`, "--date=short", `--format=${RECORD}%h${FIELD}%ad${FIELD}%s`, ref, "--", path,
     ]));
     if (commits.length === 0) continue;
     fileSections.push(`\`${path}\`:`, ...commits.map(([hash = "", date = "", subject = ""]) => `- ${hash} ${date} ${subject}`), "");

@@ -13,10 +13,11 @@ describe("collectRepositoryHistory", () => {
         return `${R}abc1234${F}2026-11-20${F}net: fix timeout\n\nLonger body.\n\nSigned-off-by: A <a@example.com>\n${R}def5678${F}2026-11-19${F}docs: typo\n`;
       }
       return args.at(-1) === "src/a.c" ? `${R}abc1234${F}2026-11-20${F}net: fix timeout\n` : "";
-    }, { branch: "refs/heads/main", paths: ["src/a.c", "src/new.c", "src/a.c"] });
+    }, { branch: "refs/heads/main", paths: ["src/a.c", "src/[ab].ts", "src/new.c", "src/a.c"] });
 
-    expect(calls[0]).toEqual(expect.arrayContaining(["log", "refs/heads/main", "--"]));
-    expect(calls.map((args) => args.at(-1))).toEqual(["--", "src/a.c", "src/new.c"]);
+    expect(calls[0]).toEqual(expect.arrayContaining(["--literal-pathspecs", "log", "refs/heads/main", "--"]));
+    expect(calls.every((args) => args[0] === "--literal-pathspecs")).toBe(true);
+    expect(calls.map((args) => args.at(-1))).toEqual(["--", "src/a.c", "src/[ab].ts", "src/new.c"]);
     expect(history).toBe([
       "### Recent commits on refs/heads/main",
       "",
