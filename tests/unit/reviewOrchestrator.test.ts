@@ -3623,6 +3623,86 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(computeCycleCost(events).tokens.input).toBe(60);
   });
 
+  it("keeps stage summaries and below-floor findings through consolidation and counts retry usage", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    let logicAttempts = 0;
+    let rankPrompt = "";
+    const { runner, seen } = deepRunner(async (stageId) => {
+      if (stageId === "intent") {
+        return rawReview([], "SPECIALISTS: logic\nIntent summary: this change affects merge behavior.");
+      }
+      if (stageId === "logic") {
+        logicAttempts++;
+        if (logicAttempts === 1) throw new Error("transient stage failure");
+        return rawReview(
+          [{ file: "src/a.ts", line: 2, message: "Warning candidate", severity: "warning" }],
+          "A merge-only path has behavior changes that cannot be anchored inline.",
+        );
+      }
+      if (stageId === "rank") {
+        rankPrompt = seen.prompts.get("rank") ?? "";
+        return rawReview(
+          [{ file: "src/a.ts", line: 2, message: "Warning candidate", severity: "warning" }],
+          "final summary",
+        );
+      }
+      return rawReview([]);
+    });
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      reviewMinSeverity: "error",
+    })).runReview(initial.taskId);
+
+    expect(rankPrompt).toContain("Intent summary: this change affects merge behavior.");
+    expect(rankPrompt).toContain("A merge-only path has behavior changes that cannot be anchored inline.");
+    expect(rankPrompt).toContain("[1] src/a.ts:2 (warning) Warning candidate");
+    expect(rankPrompt).not.toContain("SPECIALISTS:");
+    expect(mocks.provider.postReviewComments).toHaveBeenCalledWith(
+      CHANGE_ID, 2, [], expect.stringContaining("Warning candidate"), undefined, expect.any(AbortSignal),
+    );
+
+    const finalCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    const usage = (finalCycle.agentEvents ?? []).filter((event) => event.type === "assistant.usage");
+    expect(usage.filter((event) => (event.data as { stageId: string }).stageId === "logic")
+      .map((event) => (event.data as { attempt: number }).attempt)).toEqual([1, 2]);
+    expect(computeCycleCost(finalCycle.agentEvents).tokens.input).toBe(40);
+  });
+
+  it("requeues a deep review when shutdown drains a stage slot", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner, seen } = deepRunner(async (stageId) => {
+      if (stageId === "intent") return rawReview([], "SPECIALISTS: logic, state");
+      if (stageId === "logic") {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return rawReview([]);
+    });
+    const lease = {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+    let acquisitions = 0;
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(() => {
+        acquisitions++;
+        return acquisitions <= 2 ? Promise.resolve(lease) : Promise.reject(new ConcurrencyDrainError());
+      }),
+      release: vi.fn(),
+    };
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      concurrencyTracker: concurrencyTracker as never,
+    })).runReview(initial.taskId)).resolves.toBeUndefined();
+
+    expect(acquisitions).toBe(3);
+    expect(seen.prompts.has("rank")).toBe(false);
+    expect(mocks.store.transition).toHaveBeenCalledWith(
+      initial.taskId, "REVIEW_PENDING", { reason: "shutdown-before-agent-start" }, "REVIEW_RUNNING",
+    );
+    expect(mocks.store.transition).not.toHaveBeenCalledWith(initial.taskId, "REVIEW_FAILED");
+  });
+
   it("takes the superseded path without running the final stage when a newer patchset lands", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING" });
     const mocks = makeMocks(initial);

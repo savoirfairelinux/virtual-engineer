@@ -43,6 +43,24 @@ describe("extractMetrics", () => {
     expect(m.outputTokens).toBe(20);
   });
 
+  it("deduplicates id-less usage within a stage attempt but counts a retry separately", () => {
+    const firstAttempt = {
+      stageId: "logic",
+      attempt: 1,
+      input_tokens: 100,
+      output_tokens: 20,
+      model: "gpt-5.4-mini",
+    };
+    const m = extractMetrics([
+      usage(firstAttempt),
+      usage(firstAttempt),
+      usage({ ...firstAttempt, attempt: 2 }),
+    ]);
+
+    expect(m.inputTokens).toBe(200);
+    expect(m.outputTokens).toBe(40);
+  });
+
   it("keeps the most complete snapshot per request (live-then-final)", () => {
     const m = extractMetrics([
       usage({ apiCallId: "r", input_tokens: 100, output_tokens: 0 }),

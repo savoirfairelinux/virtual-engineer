@@ -89,10 +89,14 @@ export function computeCycleCost(events: readonly AgentLogEvent[] | undefined): 
 
     // Deep-review stages run in separate sessions: never merge their id-less usage.
     const stageId = readStr(data, "stageId");
+    const attempt = readNum(data, "attempt");
+    const stageKey = stageId === null
+      ? ""
+      : `stage:${stageId}|${attempt === null ? "" : `attempt:${attempt}|`}`;
     const key =
       readStr(data, "apiCallId") ??
       readStr(data, "providerCallId") ??
-      `${stageId === null ? "" : `stage:${stageId}|`}sig:${model ?? ""}|${input}|${output}|${cached}|${cacheWrite}|${cost ?? ""}|${nanoAiu ?? ""}`;
+      `${stageKey}sig:${model ?? ""}|${input}|${output}|${cached}|${cacheWrite}|${cost ?? ""}|${nanoAiu ?? ""}`;
 
     const existing = requests.get(key);
     if (existing) {

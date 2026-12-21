@@ -122,9 +122,13 @@ export function extractMetrics(events: readonly MetricEntry[]): Metrics {
       const cost = readNullableNum(d, "cost");
       const nanoAiu = readNullableNum(d, "totalNanoAiu");
       const stageId = readStr(d, ["stageId"]);
+      const attempt = readNullableNum(d, "attempt");
+      const stageKey = stageId === null
+        ? ""
+        : `stage:${stageId}|${attempt === null ? "" : `attempt:${attempt}|`}`;
       const key =
         readStr(d, ["apiCallId", "providerCallId"]) ??
-        `${stageId === null ? "" : `stage:${stageId}|`}sig:${model ?? ""}|${input}|${output}|${cacheRead}|${cacheWrite}|${cost ?? ""}|${nanoAiu ?? ""}`;
+        `${stageKey}sig:${model ?? ""}|${input}|${output}|${cacheRead}|${cacheWrite}|${cost ?? ""}|${nanoAiu ?? ""}`;
       const existing = usageByRequest.get(key);
       if (existing) {
         // Keep the most complete snapshot for this request (live-then-final).

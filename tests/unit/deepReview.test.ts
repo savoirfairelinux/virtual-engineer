@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { runDeepReview, type DeepStageOutput, type DeepStageRecord, type DeepStageRequest } from "../../src/review/deepReview.js";
 import { ONION_LAYERS, PANEL_SPECIALISTS, rankerInstructions, renderFindings, withOuterNotes } from "../../src/review/deepReviewPrompts.js";
+import { ConcurrencyDrainError } from "../../src/orchestrator/concurrencyTracker.js";
 import type { InlineReviewComment } from "../../src/interfaces.js";
 
 const comment = (file: string, line: number, message: string, severity = "warning"): InlineReviewComment =>
@@ -113,6 +114,51 @@ describe("runDeepReview", () => {
       ["intent", 1, false], ["logic", 1, false], ["state", 2, false], ["contracts", 0, false],
       ["maintainability", 0, false], ["rank", 1, false],
     ]);
+  });
+
+  it("forwards substantive finding-stage summaries without planning directives", async () => {
+    const { calls, run } = pipeline(async (request) => {
+      if (request.stageId === "intent") {
+        return output([], "SPECIALISTS: logic\nVERIFY: Does target-branch handling preserve history?\nIntent summary: the change affects merge behavior.");
+      }
+      if (request.stageId === "logic") {
+        return output([], "Merge-only path has a behavior change that cannot be anchored inline.");
+      }
+      if (request.stageId === "verify-1") return output([], "Confirmed: target-branch handling preserves history.");
+      return output();
+    });
+
+    await run;
+
+    const finalPrompt = calls.at(-1)?.instructions ?? "";
+    expect(finalPrompt).toContain("## Finding-stage summaries");
+    expect(finalPrompt).toContain("Intent summary: the change affects merge behavior.");
+    expect(finalPrompt).toContain("Merge-only path has a behavior change that cannot be anchored inline.");
+    expect(finalPrompt).toContain("## Verification notes");
+    expect(finalPrompt).toContain("Confirmed: target-branch handling preserves history.");
+    expect(finalPrompt).not.toContain("SPECIALISTS:");
+    expect(finalPrompt).not.toContain("VERIFY:");
+  });
+
+  it("propagates a concurrency drain after every active specialist has settled", async () => {
+    const drain = new ConcurrencyDrainError();
+    let logicSettled = false;
+    const { calls, run } = pipeline(async (request) => {
+      if (request.stageId === "intent") return output([], "SPECIALISTS: logic, state");
+      if (request.stageId === "logic") {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        logicSettled = true;
+        return output();
+      }
+      if (request.stageId === "state") throw drain;
+      return output();
+    });
+
+    await expect(run).rejects.toBe(drain);
+
+    expect(logicSettled).toBe(true);
+    expect(calls.filter((call) => call.stageId === "state")).toHaveLength(1);
+    expect(calls.some((call) => call.stageId === "rank")).toBe(false);
   });
 
   it("runs the final stage with zero candidates", async () => {

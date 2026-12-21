@@ -1137,13 +1137,15 @@ export class ReviewOrchestrator {
                   ? undefined
                   : (paused): void => { if (paused) pauseDeadline(); else startDeadline(); },
                 runAgent: (stageHandle, request) =>
-                  runAgentIn(stageHandle, buildPassPrompt(request.instructions, request.context), { stageId: request.stageId }),
+                  runAgentIn(stageHandle, buildPassPrompt(request.instructions, request.context), {
+                    stageId: request.stageId,
+                    attempt: request.attempt,
+                  }),
                 selectCandidates: (comments) => {
-                  const minRank = severityRank(this.deps.reviewMinSeverity ?? "info");
                   return filterCommentsByAllowedFiles([...comments], allowedCommentFiles(diff), {
                     changeId,
                     phase: "deep-review-candidates",
-                  }).filter((comment) => severityRank(comment.severity) >= minRank);
+                  }).filter((comment) => severityRank(comment.severity) > severityRank("nit"));
                 },
                 priorThreads: priorReviewThreads,
                 beforeRank: async () => {

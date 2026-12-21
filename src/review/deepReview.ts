@@ -5,6 +5,7 @@
  * merge-critical uncertainty before the final stage produces the review.
  */
 import type { InlineReviewComment, ReviewAgentResult, ReviewDiscussionThread } from "../interfaces.js";
+import { ConcurrencyDrainError } from "../orchestrator/concurrencyTracker.js";
 import { ONION_LAYERS, PANEL_SPECIALISTS, rankerInstructions, verifierInstructions, withOuterNotes, type SpecialistId } from "./deepReviewPrompts.js";
 
 const VERIFICATION_STAGES = ["verify-1", "verify-2"] as const;
@@ -41,7 +42,7 @@ export interface DeepReviewInput {
   /** Aborts the whole pass; an aborted stage is never retried. */
   signal: AbortSignal;
   runStage: (request: DeepStageRequest) => Promise<DeepStageOutput>;
-  /** Keep only finding-stage comments that could be posted (in the diff, at or above the severity floor). */
+  /** Keep non-cosmetic, commentable findings; the final review gate decides which are posted inline. */
   selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
   priorThreads?: readonly ReviewDiscussionThread[] | undefined;
   /** Runs before the final stage; throw to stop the pass, for example when the change moved on. */
@@ -83,6 +84,15 @@ function verificationQuestions(runs: readonly { run: StageRun }[]): string[] {
     }
   }
   return [...questions];
+}
+
+function substantiveSummary(summary: string | undefined): string {
+  return (summary ?? "")
+    .split("\n")
+    .filter((line) => !/^\s*(?:SPECIALISTS|VERIFY):/.test(line))
+    .join("\n")
+    .trim()
+    .slice(0, 1_800);
 }
 
 /** Concatenate comments in stage order, dropping exact repeats of (file, line, message). */
@@ -127,7 +137,7 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
         emit("review.stage_completed", { stageId, comments, durationMs });
         return { output, errors, record: { id: stageId, attempts, comments, durationMs, failed: false } };
       } catch (err) {
-        if (input.signal.aborted) throw err;
+        if (input.signal.aborted || err instanceof ConcurrencyDrainError) throw err;
         errors.push(errorMessage(err));
         emit("review.stage_failed", { stageId, attempt, error: errorMessage(err) });
       }
@@ -170,6 +180,10 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
   }
 
   const candidates = mergeCandidates(findingRuns.map(({ id }) => candidatesOf.get(id) ?? []));
+  const summaries = findingRuns.flatMap(({ id, run }) => {
+    const summary = substantiveSummary(run.output?.result.summary);
+    return summary.length > 0 ? [{ stageId: id, summary }] : [];
+  });
 
   const questions = verificationQuestions(findingRuns);
   if (questions.length > 0) await input.beforeRank?.();
@@ -185,7 +199,12 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
   });
 
   await input.beforeRank?.();
-  const rank = await runStage("rank", rankerInstructions(candidates, notes, input.priorThreads), "full", (output) => output.result.comments.length);
+  const rank = await runStage(
+    "rank",
+    rankerInstructions(candidates, notes, input.priorThreads, summaries),
+    "full",
+    (output) => output.result.comments.length,
+  );
   records.push(rank.record);
   if (rank.output === undefined) {
     throw new Error(`Deep review final stage failed: ${rank.errors.at(-1) ?? "unknown error"}`);
