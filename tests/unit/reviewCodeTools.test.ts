@@ -24,7 +24,7 @@ describe("prepareReviewCodeTools", () => {
       ["code_graph", "git_history"],
       "/repo",
       (event, data) => { events.push([event, data]); },
-      { registerServers: false },
+      { registerServers: false, targetBranch: "main" },
     );
     expect(prepared).toEqual({ servers: [], promptSection: "" });
     expect(events).toEqual([
@@ -34,12 +34,20 @@ describe("prepareReviewCodeTools", () => {
   });
 
   it("registers the Git history server with only its read-only tools", async () => {
-    const prepared = await prepareReviewCodeTools(["git_history"], "/repo", () => undefined, { registerServers: true });
+    const prepared = await prepareReviewCodeTools(
+      ["git_history"],
+      "/repo",
+      () => undefined,
+      { registerServers: true, targetBranch: "main" },
+    );
     expect(prepared.servers).toEqual([expect.objectContaining({
       name: "ve-git-history",
       tools: ["git_log", "git_show", "git_blame", "git_search_history"],
     })]);
-    expect(prepared.servers[0]?.env).toEqual(expect.objectContaining({ VE_REPO_PATH: "/repo" }));
+    expect(prepared.servers[0]?.env).toEqual(expect.objectContaining({
+      VE_REPO_PATH: "/repo",
+      VE_REVIEW_TARGET_BRANCH: "main",
+    }));
     expect(prepared.promptSection).toContain("`git_log`");
     expect(prepared.promptSection).not.toContain("codegraph_explore");
   });
@@ -50,7 +58,7 @@ describe("prepareReviewCodeTools", () => {
       ["code_graph"],
       mkdtempSync(join(tmpdir(), "ve-no-codegraph-")),
       (event) => { events.push(event); },
-      { registerServers: true },
+      { registerServers: true, targetBranch: "main" },
     );
     expect(prepared).toEqual({ servers: [], promptSection: "" });
     expect(events).toEqual(["review.code_tool_failed"]);
@@ -81,11 +89,11 @@ describe("git history tools", () => {
     rmSync(outside, { recursive: true, force: true });
   });
 
-  it("lists, shows, blames and searches history", () => {
-    expect(runGitTool(repo, "git_log", { path: "a.txt", max_count: 1 })).toContain("introduce magicConstant");
-    expect(runGitTool(repo, "git_show", { commit: "HEAD~1" })).toContain("add a");
-    expect(runGitTool(repo, "git_blame", { path: "a.txt", start_line: 2, end_line: 2 })).toContain("magicConstant");
-    const search = runGitTool(repo, "git_search_history", { text: "magicConstant" });
+  it("lists, shows, blames and searches history", async () => {
+    expect(await runGitTool(repo, "git_log", { path: "a.txt", max_count: 1 })).toContain("introduce magicConstant");
+    expect(await runGitTool(repo, "git_show", { commit: "HEAD~1" })).toContain("add a");
+    expect(await runGitTool(repo, "git_blame", { path: "a.txt", start_line: 2, end_line: 2 })).toContain("magicConstant");
+    const search = await runGitTool(repo, "git_search_history", { text: "magicConstant" });
     expect(search).toContain("introduce magicConstant");
     expect(search).not.toContain("add a");
   });
@@ -94,8 +102,78 @@ describe("git history tools", () => {
     [{ commit: "--output=/tmp/x" }, /commit must be/],
     [{ commit: "HEAD", path: "../etc/passwd" }, /No such path|outside the repository/],
     [{ commit: "HEAD", path: "escape" }, /outside the repository/],
-  ])("rejects unsafe git_show input %j", (args, message) => {
-    expect(() => runGitTool(repo, "git_show", args)).toThrow(message);
+  ])("rejects unsafe git_show input %j", async (args, message) => {
+    await expect(runGitTool(repo, "git_show", args)).rejects.toThrow(message);
+  });
+
+  it("uses the retained target-branch ref for log, blame, and text search", async () => {
+    const targetRepo = mkdtempSync(join(tmpdir(), "ve-target-history-"));
+    const gitAt = (...args: string[]) => execFileSync("git", args, { cwd: targetRepo, encoding: "utf8" });
+    try {
+      gitAt("init", "-q", "-b", "main");
+      gitAt("config", "user.email", "dev@example.com");
+      gitAt("config", "user.name", "Dev");
+      writeFileSync(join(targetRepo, "a.txt"), "base line\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "base commit");
+      writeFileSync(join(targetRepo, "a.txt"), "base line\ntarget branch line\n");
+      gitAt("commit", "-qam", "target branch commit");
+      gitAt("update-ref", "refs/remotes/origin/main", gitAt("rev-parse", "HEAD").trim());
+      writeFileSync(join(targetRepo, "a.txt"), "base line\ntarget branch line\nreview-only line\n");
+      gitAt("commit", "-qam", "review-only commit");
+
+      const log = await runGitTool(targetRepo, "git_log", {}, "main");
+      expect(log).toContain("target branch commit");
+      expect(log).not.toContain("review-only commit");
+      const blame = await runGitTool(targetRepo, "git_blame", { path: "a.txt", start_line: 2, end_line: 2 }, "main");
+      expect(blame).toContain("target branch line");
+      expect(blame).not.toContain("review-only line");
+      expect(await runGitTool(targetRepo, "git_search_history", { text: "review-only line" }, "main"))
+        .toBe("No commit added or removed this text.");
+    } finally {
+      rmSync(targetRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts historical paths that no longer exist in the checkout", async () => {
+    const historicalRepo = mkdtempSync(join(tmpdir(), "ve-historical-path-"));
+    const gitAt = (...args: string[]) => execFileSync("git", args, { cwd: historicalRepo, encoding: "utf8" });
+    try {
+      gitAt("init", "-q", "-b", "main");
+      gitAt("config", "user.email", "dev@example.com");
+      gitAt("config", "user.name", "Dev");
+      writeFileSync(join(historicalRepo, "deleted.txt"), "historical contents\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "add historical file");
+      const addedCommit = gitAt("rev-parse", "HEAD").trim();
+      gitAt("rm", "deleted.txt");
+      gitAt("commit", "-qm", "delete historical file");
+
+      expect(repositoryPath(historicalRepo, "deleted.txt")).toBe("deleted.txt");
+      expect(await runGitTool(historicalRepo, "git_log", { path: "deleted.txt" })).toContain("add historical file");
+      expect(await runGitTool(historicalRepo, "git_show", { commit: addedCommit, path: "deleted.txt" }))
+        .toContain("historical contents");
+    } finally {
+      rmSync(historicalRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a bounded result for git_show output larger than execFileSync's default limit", async () => {
+    const largeRepo = mkdtempSync(join(tmpdir(), "ve-large-git-show-"));
+    const gitAt = (...args: string[]) => execFileSync("git", args, { cwd: largeRepo, encoding: "utf8" });
+    try {
+      gitAt("init", "-q", "-b", "main");
+      gitAt("config", "user.email", "dev@example.com");
+      gitAt("config", "user.name", "Dev");
+      writeFileSync(join(largeRepo, "generated.txt"), `${"x".repeat(1_500_000)}\n`);
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "add generated output");
+
+      const output = await runGitTool(largeRepo, "git_show", { commit: "HEAD" });
+      expect(output).toContain("[... git output truncated after 262144 bytes ...]");
+    } finally {
+      rmSync(largeRepo, { recursive: true, force: true });
+    }
   });
 
   it("rejects paths outside the repository", () => {

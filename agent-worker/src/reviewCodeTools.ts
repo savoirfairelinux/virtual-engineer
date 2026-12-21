@@ -88,13 +88,13 @@ function codeGraphServer(repoPath: string): LocalMcpServer {
   };
 }
 
-function gitHistoryServer(repoPath: string): LocalMcpServer {
+function gitHistoryServer(repoPath: string, targetBranch: string): LocalMcpServer {
   return {
     name: 've-git-history',
     description: 'Git history of this checkout',
     command: 'node',
     args: [GIT_HISTORY_SERVER_PATH],
-    env: toolEnv({ VE_REPO_PATH: repoPath }),
+    env: toolEnv({ VE_REPO_PATH: repoPath, VE_REVIEW_TARGET_BRANCH: targetBranch }),
     tools: GIT_HISTORY_TOOLS,
   };
 }
@@ -110,7 +110,7 @@ function toolGuidance(tools: ReviewCodeTool[]): string {
   if (tools.includes('git_history')) {
     lines.push(
       '- Git history (`ve-git-history`): `git_log`, `git_show`, `git_blame` and `git_search_history` read the ' +
-      'history of this checkout (the target branch\'s recent commits): why a line exists, how similar ' +
+      'target branch history: why a line exists, how similar ' +
       'changes were made, and when a symbol appeared.',
     );
   }
@@ -135,7 +135,7 @@ export async function prepareReviewCodeTools(
   requested: ReviewCodeTool[],
   repoPath: string,
   report: (event: string, data: Record<string, unknown>) => void,
-  options: { registerServers: boolean },
+  options: { registerServers: boolean; targetBranch: string },
 ): Promise<PreparedReviewCodeTools> {
   if (!options.registerServers) {
     for (const tool of requested) report('review.code_tool_unsupported', { tool });
@@ -160,7 +160,7 @@ export async function prepareReviewCodeTools(
     }
   }
   if (requested.includes('git_history')) {
-    servers.push(gitHistoryServer(repoPath));
+    servers.push(gitHistoryServer(repoPath, options.targetBranch));
     available.push('git_history');
   }
   return { servers, promptSection: toolGuidance(available) };

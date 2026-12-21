@@ -1019,6 +1019,7 @@ export class ReviewOrchestrator {
             changeId,
             revisionNumber: details.changeNumber,
             patchset: details.currentPatchset,
+            targetBranch: details.targetBranch,
             repositoryName: details.project,
             prompt,
             ...(promptAttachments.length > 0 ? { attachments: promptAttachments } : {}),

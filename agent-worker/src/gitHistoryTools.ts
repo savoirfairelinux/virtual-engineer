@@ -3,8 +3,8 @@
  * repository and every Git call goes through the hardened wrapper.
  */
 import { realpathSync } from 'fs';
-import { isAbsolute, relative, resolve, sep } from 'path';
-import { hardenedGit } from './gitHardened.js';
+import { dirname, isAbsolute, relative, resolve, sep } from 'path';
+import { hardenedGitBounded } from './gitHardened.js';
 
 const MAX_OUTPUT_CHARS = 20_000;
 export const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -37,17 +37,32 @@ export function repositoryPath(repoPath: string, path: string | undefined): stri
   if (path === undefined) return '.';
   const root = realpathSync(repoPath);
   const candidate = resolve(root, path);
-  let real: string;
-  try {
-    real = realpathSync(candidate);
-  } catch {
-    throw new ToolInputError(`No such path in the repository: ${path}`);
-  }
-  const rel = relative(root, real);
-  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  const candidateRelative = relative(root, candidate);
+  if (candidateRelative === '..' || candidateRelative.startsWith(`..${sep}`) || isAbsolute(candidateRelative)) {
     throw new ToolInputError(`Path is outside the repository: ${path}`);
   }
-  return rel === '' ? '.' : rel;
+
+  let existing = candidate;
+  let real: string;
+  while (true) {
+    try {
+      real = realpathSync(existing);
+      break;
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
+        throw error;
+      }
+      const parent = dirname(existing);
+      if (parent === existing) throw new ToolInputError(`No such path in the repository: ${path}`);
+      existing = parent;
+    }
+  }
+  const realRelative = relative(root, real);
+  if (realRelative === '..' || realRelative.startsWith(`..${sep}`) || isAbsolute(realRelative)) {
+    throw new ToolInputError(`Path is outside the repository: ${path}`);
+  }
+  const result = existing === candidate ? realRelative : candidateRelative;
+  return result === '' ? '.' : result;
 }
 
 const REVISION = /^(?:[0-9a-fA-F]{4,40}|HEAD(?:[~^]\d{0,3})*)$/;
@@ -60,27 +75,45 @@ export function truncate(text: string): string {
 
 const LOG_FORMAT = '--format=%h %ad %an%n    %s';
 
-export function runGitTool(repoPath: string, name: string, args: Record<string, unknown>): string {
-  const git = (gitArgs: string[]): string => hardenedGit(gitArgs, repoPath);
+async function targetBranchRef(
+  git: (args: string[]) => Promise<string>,
+  targetBranch: string | undefined,
+): Promise<string> {
+  if (targetBranch === undefined) return 'HEAD';
+  const branch = targetBranch.replace(/^refs\/(?:heads|remotes\/origin)\//, '');
+  if (branch === '') throw new ToolInputError('target branch is required');
+  const ref = `refs/remotes/origin/${branch}`;
+  await git(['check-ref-format', ref]);
+  return ref;
+}
+
+export async function runGitTool(
+  repoPath: string,
+  name: string,
+  args: Record<string, unknown>,
+  targetBranch?: string,
+): Promise<string> {
+  const git = (gitArgs: string[]): Promise<string> => hardenedGitBounded(gitArgs, repoPath);
+  const historyRef = await targetBranchRef(git, targetBranch);
   switch (name) {
     case 'git_log': {
       const path = stringArg(args, 'path');
       const count = intArg(args, 'max_count', 20, 100);
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
-      return git(['log', '--date=short', LOG_FORMAT, `-n${count}`, ...pathArgs]) || 'No commits found.';
+      return (await git(['log', '--date=short', LOG_FORMAT, `-n${count}`, historyRef, ...pathArgs])) || 'No commits found.';
     }
     case 'git_show': {
       const revision = stringArg(args, 'commit', true);
       if (!REVISION.test(revision)) throw new ToolInputError('commit must be a commit hash or HEAD~n');
       const path = stringArg(args, 'path');
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
-      return git(['show', '--stat', '--patch', '--format=fuller', revision, ...pathArgs]);
+      return await git(['show', '--stat', '--patch', '--format=fuller', revision, ...pathArgs]);
     }
     case 'git_blame': {
       const path = repositoryPath(repoPath, stringArg(args, 'path', true));
       const start = intArg(args, 'start_line', 1, 1_000_000);
       const end = Math.max(start, intArg(args, 'end_line', start + 40, 1_000_000));
-      return git(['blame', '--date=short', `-L${start},${Math.min(end, start + 200)}`, '--', path]);
+      return await git(['blame', '--date=short', `-L${start},${Math.min(end, start + 200)}`, historyRef, '--', path]);
     }
     case 'git_search_history': {
       const text = stringArg(args, 'text', true);
@@ -88,7 +121,7 @@ export function runGitTool(repoPath: string, name: string, args: Record<string, 
       const path = stringArg(args, 'path');
       const count = intArg(args, 'max_count', 20, 100);
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
-      return git(['log', '--date=short', LOG_FORMAT, `-n${count}`, `-S${text}`, ...pathArgs]) ||
+      return (await git(['log', '--date=short', LOG_FORMAT, `-n${count}`, historyRef, `-S${text}`, ...pathArgs])) ||
         'No commit added or removed this text.';
     }
     default:
@@ -98,7 +131,7 @@ export function runGitTool(repoPath: string, name: string, args: Record<string, 
 
 export const TOOL_DEFINITIONS = {
   git_log: {
-    description: 'Recent commits of the checkout, optionally only those touching a path.',
+    description: 'Recent commits of the target branch, optionally only those touching a path.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -121,7 +154,7 @@ export const TOOL_DEFINITIONS = {
     },
   },
   git_blame: {
-    description: 'Commit, author and date of each line in a range of a file (at most 200 lines).',
+    description: 'Commit, author and date of each target-branch line in a range of a file (at most 200 lines).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -134,7 +167,7 @@ export const TOOL_DEFINITIONS = {
     },
   },
   git_search_history: {
-    description: 'Commits that added or removed a piece of text (git log -S), optionally under a path.',
+    description: 'Target-branch commits that added or removed a piece of text (git log -S), optionally under a path.',
     inputSchema: {
       type: 'object',
       properties: {

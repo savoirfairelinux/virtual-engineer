@@ -685,6 +685,8 @@ export interface ReviewWorkspaceInput {
   revisionNumber: number;
   /** Provider-specific patchset/revision version number (e.g. Gerrit patchset, GitHub review round) */
   patchset: number;
+  /** Trusted target branch from the review provider, required by Git history tools. */
+  targetBranch?: string | undefined;
   /** Repository name as understood by the review provider (e.g. Gerrit project, GitHub repo) */
   repositoryName: string;
   /** The user prompt (diff + instructions) to send to the agent */

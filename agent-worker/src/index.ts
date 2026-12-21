@@ -195,6 +195,14 @@ try {
   process.stderr.write(`FATAL: invalid review code tools: ${message}\n`);
   process.exit(1);
 }
+const REVIEW_TARGET_BRANCH = process.env['REVIEW_TARGET_BRANCH'];
+if (
+  REVIEW_CODE_TOOLS.includes('git_history') &&
+  (REVIEW_TARGET_BRANCH === undefined || REVIEW_TARGET_BRANCH.trim() === '')
+) {
+  process.stderr.write('FATAL: REVIEW_TARGET_BRANCH is required for git history tools.\n');
+  process.exit(1);
+}
 
 // ── Structured event emitter is imported from ./providers/events.js ──────────
 
@@ -279,6 +287,7 @@ async function runReviewMode(): Promise<ReviewWorkerResult> {
   if (REVIEW_CODE_TOOLS.length > 0) {
     const prepared = await prepareReviewCodeTools(REVIEW_CODE_TOOLS, REPO_PATH, emitEvent, {
       registerServers: ACTIVE_PROVIDER.supportsMcpServers === true,
+      targetBranch: REVIEW_TARGET_BRANCH ?? '',
     });
     codeToolServers = prepared.servers;
     if (prepared.promptSection !== '') userPrompt = `${userPrompt}\n\n${prepared.promptSection}`;
