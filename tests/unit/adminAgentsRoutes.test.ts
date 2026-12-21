@@ -512,6 +512,15 @@ describe("Admin API — Agent routes (/api/admin/agents)", () => {
     const detail = await rest(server, `/api/admin/agents/${agent["id"] as string}`);
     expect((detail.body?.["agent"] as Record<string, unknown>)["mcpServers"]).toEqual([{ id: tracker.id, allowWrite: true }]);
 
+    await store.updateMcpServer(tracker.id, { codingAccess: "read" });
+    const unrelatedUpdate = await rest(server, `/api/admin/agents/${agent["id"] as string}`, {
+      method: "PUT",
+      body: { name: "MCP coder renamed" },
+    });
+    expect(unrelatedUpdate.status).toBe(200);
+    expect((unrelatedUpdate.body?.["agent"] as Record<string, unknown>)["mcpServers"])
+      .toEqual([{ id: tracker.id, allowWrite: true }]);
+
     const asReview = await rest(server, `/api/admin/agents/${agent["id"] as string}`, {
       method: "PUT",
       body: { type: "review", systemPromptId: "system_review", instructionsPromptId: "instructions_review" },

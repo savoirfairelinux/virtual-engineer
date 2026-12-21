@@ -28,7 +28,7 @@ function stubApi(): ReturnType<typeof vi.fn> {
 }
 
 function bodyOf(fetchMock: ReturnType<typeof vi.fn>, method: string): Record<string, unknown> {
-  const call = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === method);
+  const call = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === method).at(-1);
   return JSON.parse(String((call?.[1] as RequestInit).body)) as Record<string, unknown>;
 }
 
@@ -74,5 +74,11 @@ describe("McpServersSection", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Edit tracker" }));
     fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://new.example.com/mcp" } });
     expect((screen.getByLabelText("Header 1 value") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(
+      ([path, init]) => String(path) === "/api/admin/mcp-servers/s1" && (init as RequestInit | undefined)?.method === "PUT",
+    )).toHaveLength(2));
+    expect(bodyOf(fetchMock, "PUT")["headers"]).toEqual({});
   });
 });

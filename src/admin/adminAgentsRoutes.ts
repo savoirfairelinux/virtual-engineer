@@ -382,17 +382,19 @@ async function agentMcpSelections(deps: AgentsRouteDeps, agentId: string): Promi
   return (await deps.mcpServerStore.getAgentMcpServers(agentId)).map(({ binding }) => binding);
 }
 
-/** Validate the agent's MCP server selections; `requested` undefined re-checks the stored ones. */
+/** Validate newly requested selections and persisted selections when their execution context changes. */
 async function normalizeAgentMcpServers(
   deps: AgentsRouteDeps,
   input: {
     agentId: string | null;
     requested: Array<{ id: string; allowWrite: boolean }> | undefined;
+    revalidateStoredSelections?: boolean | undefined;
     type: AgentType;
     provider: string | null;
     reviewStrategy: ReviewStrategy;
   },
 ): Promise<AgentMcpServerBinding[] | undefined> {
+  if (input.requested === undefined && input.revalidateStoredSelections !== true) return undefined;
   const store = deps.mcpServerStore;
   const selections = input.requested !== undefined
     ? input.requested.map((item) => ({ mcpServerId: item.id, allowWrite: item.allowWrite }))
@@ -403,7 +405,7 @@ async function normalizeAgentMcpServers(
     { type: input.type, provider: input.provider, nativeReview: input.type === "review" && input.reviewStrategy !== "ve_direct" },
     (id) => store?.getMcpServerById(id) ?? Promise.resolve(null),
   );
-  return input.requested !== undefined ? validated : undefined;
+  return validated;
 }
 
 /** Resolve the provider id for an agent from its linked integration.
@@ -941,6 +943,11 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
       const mcpServers = await normalizeAgentMcpServers(deps, {
         agentId: id,
         requested: parsed.data.mcpServers,
+        revalidateStoredSelections: parsed.data.mcpServers === undefined && (
+          prospectiveType !== existing.type
+          || prospectiveIntegrationId !== existing.integrationId
+          || strategyConfig.reviewStrategy !== resolveReviewStrategy(existingConfig)
+        ),
         type: prospectiveType,
         provider,
         reviewStrategy: strategyConfig.reviewStrategy,

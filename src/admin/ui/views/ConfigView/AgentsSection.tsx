@@ -25,6 +25,10 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
   const editingId = route.section === "agents" && route.mode === "edit" ? route.id : null;
   const currentEditingAgent = editingAgent?.id === editingId ? editingAgent : null;
   const detailItem = detailId ? agents.find((agent) => agent.id === detailId) : undefined;
+  const [mcpServerOptionsState, setMcpServerOptionsState] = useState<{
+    key: string;
+    options: ApiMcpServerOption[] | undefined;
+  } | null>(null);
 
   useEffect(() => {
     if (!editingId) {
@@ -45,15 +49,26 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
   }, [editingId, navigate]);
 
   const formOpen = route.section === "agents" && (route.mode === "create" || route.mode === "edit");
-  const [mcpServerOptions, setMcpServerOptions] = useState<ApiMcpServerOption[] | undefined>(undefined);
+  const mcpServerOptionsKey = formOpen ? `${route.mode}:${editingId ?? ""}` : null;
+  const mcpServerOptions = mcpServerOptionsState?.key === mcpServerOptionsKey
+    ? mcpServerOptionsState.options
+    : undefined;
   useEffect(() => {
-    if (!formOpen) return;
+    if (mcpServerOptionsKey === null) {
+      setMcpServerOptionsState(null);
+      return;
+    }
     let cancelled = false;
+    setMcpServerOptionsState(null);
     void api.get<{ servers: ApiMcpServerOption[] }>("/api/admin/mcp-servers/options")
-      .then((response) => { if (!cancelled) setMcpServerOptions(response.servers); })
-      .catch(() => { if (!cancelled) setMcpServerOptions(undefined); });
+      .then((response) => {
+        if (!cancelled) setMcpServerOptionsState({ key: mcpServerOptionsKey, options: response.servers });
+      })
+      .catch(() => {
+        if (!cancelled) setMcpServerOptionsState({ key: mcpServerOptionsKey, options: undefined });
+      });
     return () => { cancelled = true; };
-  }, [formOpen]);
+  }, [mcpServerOptionsKey]);
 
   async function toggleEnabled(id: string, enabled: boolean) {
     setBusy(id);

@@ -159,7 +159,7 @@ function McpServerEditor({ server, onClose, onSaved, onDirtyChange }: {
       name: name.trim(),
       description,
       url: url.trim(),
-      headers: Object.fromEntries(headers.filter((row) => row.name.trim() !== "").map((row) => [row.name.trim(), row.value])),
+      headers: Object.fromEntries(headers.filter((row) => row.name.trim() !== "" && row.value !== "").map((row) => [row.name.trim(), row.value])),
       tools: tools.filter((tool) => tool.name.trim() !== "").map((tool) => ({ ...tool, name: tool.name.trim() })),
       codingAccess,
       reviewAccess,
