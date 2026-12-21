@@ -42,11 +42,11 @@ export interface DeepReviewInput {
   /** Aborts the whole pass; an aborted stage is never retried. */
   signal: AbortSignal;
   runStage: (request: DeepStageRequest) => Promise<DeepStageOutput>;
+  /** Return false for errors that must escape the retry loop unchanged. */
+  isRetryableError?: ((error: unknown) => boolean) | undefined;
   /** Keep non-cosmetic, commentable findings; the final review gate decides which are posted inline. */
   selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
   priorThreads?: readonly ReviewDiscussionThread[] | undefined;
-  /** Runs before the final stage; throw to stop the pass, for example when the change moved on. */
-  beforeRank?: (() => Promise<void>) | undefined;
   emit?: ((type: string, data: Record<string, unknown>) => void) | undefined;
   /** Receives one record per stage as stages finish. */
   records?: DeepStageRecord[] | undefined;
@@ -57,7 +57,14 @@ const MAX_ATTEMPTS = 2;
 
 interface StageRun {
   output: DeepStageOutput | undefined;
-  errors: string[];
+  errors: unknown[];
+}
+
+export class DeepReviewFailureError extends Error {
+  constructor(message: string, readonly stageErrors: readonly unknown[]) {
+    super(message);
+    this.name = "DeepReviewFailureError";
+  }
 }
 
 function errorMessage(err: unknown): string {
@@ -124,22 +131,30 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
     maxAttempts = MAX_ATTEMPTS,
   ): Promise<StageRun & { record: DeepStageRecord }> => {
     const startedAt = now();
-    const errors: string[] = [];
+    const errors: unknown[] = [];
     let attempts = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      input.signal.throwIfAborted();
       attempts = attempt;
       emit("review.stage_started", { stageId, attempt });
       try {
+        input.signal.throwIfAborted();
         const output = await input.runStage({ stageId, attempt, instructions, context });
         const comments = countComments(output);
         const durationMs = now() - startedAt;
         emit("review.stage_completed", { stageId, comments, durationMs });
         return { output, errors, record: { id: stageId, attempts, comments, durationMs, failed: false } };
       } catch (err) {
-        if (input.signal.aborted || err instanceof ConcurrencyDrainError) throw err;
-        errors.push(errorMessage(err));
         emit("review.stage_failed", { stageId, attempt, error: errorMessage(err) });
+        errors.push(err);
+        if (
+          input.signal.aborted ||
+          err instanceof ConcurrencyDrainError ||
+          input.isRetryableError?.(err) === false
+        ) {
+          const record = { id: stageId, attempts, comments: 0, durationMs: now() - startedAt, failed: true };
+          records.push(record);
+          throw err;
+        }
       }
     }
     return {
@@ -167,16 +182,24 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
   const specialists = await Promise.allSettled(planSpecialists(intent.output?.result.summary).map((specialist) =>
     runFindingStage(specialist.id, withOuterNotes(specialist.instructions, intentComments))));
   const findingRuns: Array<{ id: DeepStageId; run: StageRun }> = [{ id: "intent", run: intent }];
+  let specialistFailure: unknown;
+  let specialistRejected = false;
   for (const settled of specialists) {
-    if (settled.status === "rejected") throw settled.reason;
+    if (settled.status === "rejected") {
+      if (!specialistRejected) specialistFailure = settled.reason;
+      specialistRejected = true;
+      continue;
+    }
     records.push(settled.value.record);
     findingRuns.push({ id: settled.value.record.id, run: settled.value });
   }
+  if (specialistRejected) throw specialistFailure;
   input.signal.throwIfAborted();
 
   if (findingRuns.every(({ run }) => run.output === undefined)) {
-    const details = findingRuns.map(({ id, run }) => `${id}: ${run.errors.at(-1) ?? "failed"}`).join("; ");
-    throw new Error(`Deep review failed: every finding stage failed (${details})`);
+    const stageErrors = findingRuns.flatMap(({ run }) => run.errors);
+    const details = findingRuns.map(({ id, run }) => `${id}: ${errorMessage(run.errors.at(-1) ?? "failed")}`).join("; ");
+    throw new DeepReviewFailureError(`Deep review failed: every finding stage failed (${details})`, stageErrors);
   }
 
   const candidates = mergeCandidates(findingRuns.map(({ id }) => candidatesOf.get(id) ?? []));
@@ -186,19 +209,25 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
   });
 
   const questions = verificationQuestions(findingRuns);
-  if (questions.length > 0) await input.beforeRank?.();
   const verified = await Promise.allSettled(VERIFICATION_STAGES.flatMap((id, index) => {
     const question = questions[index];
     return question === undefined ? [] : [runStage(id, verifierInstructions(question), "finding", () => 0, 1)];
   }));
-  const notes = verified.map((stage, index) => {
-    if (stage.status === "rejected") throw stage.reason;
+  const notes: string[] = [];
+  let verificationFailure: unknown;
+  let verificationRejected = false;
+  for (const [index, stage] of verified.entries()) {
+    if (stage.status === "rejected") {
+      if (!verificationRejected) verificationFailure = stage.reason;
+      verificationRejected = true;
+      continue;
+    }
     records.push(stage.value.record);
     const verdict = stage.value.output?.result.summary.trim().slice(0, 1800) || "No verification result; reassess independently.";
-    return `${questions[index]}\n${verdict}`;
-  });
+    notes.push(`${questions[index]}\n${verdict}`);
+  }
+  if (verificationRejected) throw verificationFailure;
 
-  await input.beforeRank?.();
   const rank = await runStage(
     "rank",
     rankerInstructions(candidates, notes, input.priorThreads, summaries),
@@ -207,7 +236,11 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
   );
   records.push(rank.record);
   if (rank.output === undefined) {
-    throw new Error(`Deep review final stage failed: ${rank.errors.at(-1) ?? "unknown error"}`);
+    const stageErrors = [...findingRuns.flatMap(({ run }) => run.errors), ...rank.errors];
+    throw new DeepReviewFailureError(
+      `Deep review final stage failed: ${errorMessage(rank.errors.at(-1) ?? "unknown error")}`,
+      stageErrors,
+    );
   }
   return rank.output;
 }

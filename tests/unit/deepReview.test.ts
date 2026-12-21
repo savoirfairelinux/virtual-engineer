@@ -143,6 +143,7 @@ describe("runDeepReview", () => {
   it("propagates a concurrency drain after every active specialist has settled", async () => {
     const drain = new ConcurrencyDrainError();
     let logicSettled = false;
+    const records: DeepStageRecord[] = [];
     const { calls, run } = pipeline(async (request) => {
       if (request.stageId === "intent") return output([], "SPECIALISTS: logic, state");
       if (request.stageId === "logic") {
@@ -152,13 +153,15 @@ describe("runDeepReview", () => {
       }
       if (request.stageId === "state") throw drain;
       return output();
-    });
+    }, { records });
 
     await expect(run).rejects.toBe(drain);
 
     expect(logicSettled).toBe(true);
     expect(calls.filter((call) => call.stageId === "state")).toHaveLength(1);
     expect(calls.some((call) => call.stageId === "rank")).toBe(false);
+    expect(records.map((record) => record.id)).toEqual(expect.arrayContaining(["logic", "state"]));
+    expect(records.find((record) => record.id === "state")).toMatchObject({ attempts: 1, failed: true });
   });
 
   it("runs the final stage with zero candidates", async () => {

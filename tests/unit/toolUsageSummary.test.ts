@@ -53,6 +53,19 @@ describe("summarizeToolUsage", () => {
     expect(summary.tools[0]?.callCount).toBe(2);
   });
 
+  it("deduplicates tool starts within a stage attempt but counts retries and other stages", () => {
+    const call = { name: "Read", callNumber: 1, stageId: "logic", attempt: 1 };
+    const summary = summarizeToolUsage([
+      ev("tool.execution_start", call),
+      ev("tool.execution_start", call),
+      ev("tool.execution_start", { ...call, attempt: 2 }),
+      ev("tool.execution_start", { ...call, stageId: "state" }),
+    ]);
+
+    expect(summary.totalCalls).toBe(3);
+    expect(summary.tools).toEqual([{ name: "Read", callCount: 3, denialCount: 0, lastDenialReason: null }]);
+  });
+
   it("sorts tools by total activity then name", () => {
     const summary = summarizeToolUsage([
       ev("tool.execution_start", { name: "Read", callId: "r1" }),

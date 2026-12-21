@@ -96,6 +96,18 @@ describe("extractMetrics", () => {
     expect(m.toolCalls).toBe(2);
   });
 
+  it("deduplicates tool starts within a stage attempt but counts retries and other stages", () => {
+    const call = { name: "read_file", callNumber: 1, stageId: "logic", attempt: 1 };
+    const m = extractMetrics([
+      toolStart(call),
+      toolStart(call),
+      toolStart({ ...call, attempt: 2 }),
+      toolStart({ ...call, stageId: "state" }),
+    ]);
+
+    expect(m.toolCalls).toBe(3);
+  });
+
   it("counts every tool start when no identity is available", () => {
     const m = extractMetrics([toolStart(), toolStart()]);
     expect(m.toolCalls).toBe(2);

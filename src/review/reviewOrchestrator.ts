@@ -39,8 +39,8 @@ import { applyVolumeAndSeverityGate, buildFoldedSummary, severityRank } from "./
 import { agentLogBus, pushToTaskBuffer, clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { evaluateExistingReviewTask } from "./reviewRetriggerGuard.js";
 import { processReviewStderrLine } from "./reviewStderrEvents.js";
-import { runDeepReview, type DeepStageOutput, type DeepStageRecord, type DeepStageRequest } from "./deepReview.js";
-import { AgentWorkerProtocolError } from "../workspace/agentWorkerProtocol.js";
+import { DeepReviewFailureError, runDeepReview, type DeepStageOutput, type DeepStageRecord, type DeepStageRequest } from "./deepReview.js";
+import { AgentWorkerProtocolError, type WorkerOutputDiagnostics } from "../workspace/agentWorkerProtocol.js";
 import { shouldSkipReviewPosting, selectRepliesToPost } from "./reviewPostingGate.js";
 import { ConcurrencyDrainError, type ConcurrencyLease, type ConcurrencyTracker } from "../orchestrator/concurrencyTracker.js";
 import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoordinator.js";
@@ -66,6 +66,15 @@ class DeepReviewStaleError extends Error {
   constructor(readonly latestDetails: ReviewChangeDetails) {
     super(`Deep review stopped before its final stage: change is ${latestDetails.status} at patchset ${latestDetails.currentPatchset}`);
   }
+}
+
+function workerOutputDiagnostics(error: unknown): WorkerOutputDiagnostics | undefined {
+  const errors = error instanceof DeepReviewFailureError ? error.stageErrors : [error];
+  for (let index = errors.length - 1; index >= 0; index--) {
+    const stageError = errors[index];
+    if (stageError instanceof AgentWorkerProtocolError) return stageError.diagnostics;
+  }
+  return undefined;
 }
 
 /**
@@ -1558,7 +1567,7 @@ export class ReviewOrchestrator {
       emitReviewEvent("review.failed", { message });
 
       // Save a failure cycle for visibility.
-      const workerOutput = err instanceof AgentWorkerProtocolError ? err.diagnostics : undefined;
+      const workerOutput = workerOutputDiagnostics(err);
       const failCycleResult: AgentResult = {
         status: "failed",
         modifiedFiles: [],
@@ -1637,6 +1646,7 @@ export class ReviewOrchestrator {
       syncDeadline();
       let handle: WorkspaceHandle | undefined;
       try {
+        if (request.stageId === "rank") await input.beforeRank();
         handle = await forkReviewWorkspace(input.seed, input.signal);
         const rawOutput = await input.runAgent(handle, request);
         return { rawOutput, result: parseReviewResult(rawOutput, this.deps.reviewProvider.kind) };
@@ -1657,7 +1667,7 @@ export class ReviewOrchestrator {
       runStage,
       selectCandidates: input.selectCandidates,
       priorThreads: input.priorThreads,
-      beforeRank: input.beforeRank,
+      isRetryableError: (error) => !(error instanceof DeepReviewStaleError),
       emit: input.emit,
       records: input.records,
     });

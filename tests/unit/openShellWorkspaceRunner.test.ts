@@ -1244,4 +1244,37 @@ describe("OpenShellWorkspaceRunner", () => {
       await rm(base, { recursive: true, force: true });
     }
   });
+
+  it("checks cancellation while copying a review workspace", async () => {
+    const base = await mkdtemp(join(tmpdir(), "ve-fork-abort-"));
+    const controller = new AbortController();
+    let checks = 0;
+    const throwIfAborted = vi.spyOn(controller.signal, "throwIfAborted").mockImplementation(() => {
+      checks++;
+      if (checks === 2) controller.abort(new Error("cancelled during copy"));
+      if (controller.signal.aborted) throw controller.signal.reason;
+    });
+    try {
+      let next = 0;
+      const git = fakeGit({
+        createWorkspace: vi.fn(async () => {
+          const dir = join(base, `ws-${next++}`);
+          await mkdir(dir);
+          return { dir };
+        }),
+      });
+      const runner = new OpenShellWorkspaceRunner({ git, client: fakeClient() });
+      const seed = await runner.createWorkspace("t1" as TaskId);
+      await mkdir(join(seed.hostWorkspacePath, "src"), { recursive: true });
+      await writeFile(join(seed.hostWorkspacePath, "src", "a.txt"), "code");
+
+      await expect(runner.forkReviewWorkspace(seed, controller.signal)).rejects.toThrow("cancelled during copy");
+
+      expect(checks).toBe(2);
+      expect(git.destroyWorkspace).toHaveBeenCalledOnce();
+    } finally {
+      throwIfAborted.mockRestore();
+      await rm(base, { recursive: true, force: true });
+    }
+  });
 });

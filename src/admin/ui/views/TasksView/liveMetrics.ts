@@ -101,7 +101,13 @@ export function extractMetrics(events: readonly MetricEntry[]): Metrics {
       // same callNumber are not collapsed (mirrors agentEventTypes.ts keying).
       const name = readStr(d, ["name", "tool", "toolName"]) ?? "unknown";
       const numericCall = typeof d["callNumber"] === "number" ? `${name}#${d["callNumber"]}` : null;
-      const id = readStr(d, ["callId", "toolCallId", "id"]) ?? numericCall;
+      const stageId = readStr(d, ["stageId"]);
+      const attempt = readNullableNum(d, "attempt");
+      const stageKey = stageId === null
+        ? ""
+        : `stage:${stageId}|${attempt === null ? "" : `attempt:${attempt}|`}`;
+      const callId = readStr(d, ["callId", "toolCallId", "id"]) ?? numericCall;
+      const id = callId === null ? null : `${stageKey}${callId}`;
       if (id !== null) {
         if (seenToolIds.has(id)) continue;
         seenToolIds.add(id);

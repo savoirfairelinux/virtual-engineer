@@ -250,6 +250,7 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
         force: true,
         verbatimSymlinks: true,
         filter: (source) => {
+          signal?.throwIfAborted();
           const path = relative(seedDir, source);
           return path !== attachmentDir && !path.endsWith(`${sep}${attachmentDir}`);
         },

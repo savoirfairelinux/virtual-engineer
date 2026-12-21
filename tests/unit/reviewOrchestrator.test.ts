@@ -3537,6 +3537,43 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     };
   }
 
+  it("persists worker diagnostics when every deep-review finding stage fails", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const error = new AgentWorkerProtocolError("Agent worker returned invalid JSON", "partial deep result", {
+      code: 1, stderr: "invalid worker envelope",
+    });
+    const { runner } = deepRunner(async () => { throw error; });
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId))
+      .rejects.toThrow(/every finding stage failed/);
+
+    const failedCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(failedCycle.agentLogs).toBe("partial deep result");
+    expect(failedCycle.metadata["workerOutput"]).toEqual(error.diagnostics);
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(10);
+  });
+
+  it("persists worker diagnostics when the final deep-review stage exhausts retries", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const error = new AgentWorkerProtocolError("Agent worker returned invalid JSON", "partial rank result", {
+      code: 1, stderr: "invalid final envelope",
+    });
+    const { runner } = deepRunner(async (stageId) => {
+      if (stageId === "rank") throw error;
+      return rawReview([]);
+    });
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId))
+      .rejects.toThrow(/final stage failed/);
+
+    const failedCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(failedCycle.agentLogs).toBe("partial rank result");
+    expect(failedCycle.metadata["workerOutput"]).toEqual(error.diagnostics);
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(7);
+  });
+
   it("runs six stages from one checkout, one slot at a time, and posts the final stage", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING" });
     const mocks = makeMocks(initial);
@@ -3706,21 +3743,47 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
   it("takes the superseded path without running the final stage when a newer patchset lands", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING" });
     const mocks = makeMocks(initial);
-    const { runner, seen } = deepRunner(async () => rawReview([], "done"));
-    let detailCalls = 0;
+    const { runner, forkReviewWorkspace, seen } = deepRunner(async () => rawReview([], "done"));
+    let latestPatchset = 2;
     mocks.provider.getChangeDetails = vi.fn(async () =>
-      makeDetails({ currentPatchset: ++detailCalls >= 2 ? 3 : 2 })) as ReviewProvider["getChangeDetails"];
+      makeDetails({ currentPatchset: latestPatchset })) as ReviewProvider["getChangeDetails"];
+    const lease = {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+    let acquisitions = 0;
+    let releaseRank: ((value: typeof lease) => void) | undefined;
+    let notifyRankQueued: (() => void) | undefined;
+    const rankQueued = new Promise<void>((resolve) => { notifyRankQueued = resolve; });
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(() => {
+        acquisitions++;
+        if (acquisitions === 6) {
+          notifyRankQueued?.();
+          return new Promise<typeof lease>((resolve) => { releaseRank = resolve; });
+        }
+        return Promise.resolve(lease);
+      }),
+      release: vi.fn(),
+    };
 
-    await new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId);
+    const review = new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      concurrencyTracker: concurrencyTracker as never,
+    })).runReview(initial.taskId);
+    await rankQueued;
+    latestPatchset = 3;
+    releaseRank?.(lease);
+    await review;
 
     const superseded = mocks.store.saveAgentCycle.mock.calls
       .map((call: unknown[]) => call[2] as AgentResult)
       .find((cycle: AgentResult) => cycle.metadata["superseded"] === true);
     expect(superseded?.metadata).toMatchObject({ latestPatchset: 3, reviewDepth: "deep" });
-    expect((superseded?.metadata["stages"] as unknown[]).length).toBe(5);
+    expect(superseded?.metadata["stages"]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "rank", attempts: 1, durationMs: expect.any(Number), failed: true }),
+    ]));
     expect(mocks.store.updateExternalChangeId).toHaveBeenCalledWith(initial.taskId, CHANGE_ID, 3, expect.anything());
     // Five finding stages of the stale pass, then all six stages of the rerun.
     expect(runner.runReviewInDocker).toHaveBeenCalledTimes(11);
+    expect(forkReviewWorkspace).toHaveBeenCalledTimes(11);
     expect(seen.prompts.has("rank")).toBe(true);
   });
 
@@ -3741,6 +3804,15 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(runner.runReviewInDocker).toHaveBeenCalledTimes(5);
     expect(runner.destroyWorkspace).toHaveBeenCalledTimes(6);
     expect(mocks.store.transition).toHaveBeenCalledWith(initial.taskId, "REVIEW_FAILED");
+    const failedCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(failedCycle.metadata["stages"]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "intent", failed: false }),
+      expect.objectContaining({ id: "logic", attempts: 1, durationMs: expect.any(Number), failed: true }),
+      expect.objectContaining({ id: "state", attempts: 1, durationMs: expect.any(Number), failed: true }),
+      expect.objectContaining({ id: "contracts", attempts: 1, durationMs: expect.any(Number), failed: true }),
+      expect.objectContaining({ id: "maintainability", attempts: 1, durationMs: expect.any(Number), failed: true }),
+    ]));
+    expect(failedCycle.agentEvents?.filter((event) => event.type === "review.stage_failed")).toHaveLength(4);
   });
 });
 
