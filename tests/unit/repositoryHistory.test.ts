@@ -9,15 +9,17 @@ describe("collectRepositoryHistory", () => {
     const calls: string[][] = [];
     const history = await collectRepositoryHistory(async (args) => {
       calls.push(args);
+      if (args[0] === "rev-parse") return "false\n";
       if (args.at(-1) === "--") {
         return `${R}abc1234${F}2026-11-20${F}net: fix timeout\n\nLonger body.\n\nSigned-off-by: A <a@example.com>\n${R}def5678${F}2026-11-19${F}docs: typo\n`;
       }
       return args.at(-1) === "src/a.c" ? `${R}abc1234${F}2026-11-20${F}net: fix timeout\n` : "";
     }, { branch: "refs/heads/main", paths: ["src/a.c", "src/[ab].ts", "src/new.c", "src/a.c"] });
 
-    expect(calls[0]).toEqual(expect.arrayContaining(["--literal-pathspecs", "log", "refs/heads/main", "--"]));
-    expect(calls.every((args) => args[0] === "--literal-pathspecs")).toBe(true);
-    expect(calls.map((args) => args.at(-1))).toEqual(["--", "src/a.c", "src/[ab].ts", "src/new.c"]);
+    const historyCalls = calls.filter((args) => args[0] === "--literal-pathspecs");
+    expect(historyCalls[0]).toEqual(expect.arrayContaining(["--literal-pathspecs", "log", "refs/heads/main", "--"]));
+    expect(historyCalls.every((args) => args[0] === "--literal-pathspecs")).toBe(true);
+    expect(historyCalls.map((args) => args.at(-1))).toEqual(["--", "src/a.c", "src/[ab].ts", "src/new.c"]);
     expect(history).toBe([
       "### Recent commits on refs/heads/main",
       "",
@@ -44,5 +46,27 @@ describe("collectRepositoryHistory", () => {
     );
     expect(long?.length).toBeLessThan(16_100);
     expect(long).toMatch(/\[\.\.\. history truncated \.\.\.\]$/);
+  });
+
+  it("omits shallow-boundary commits from per-file history", async () => {
+    const boundary = "b".repeat(40);
+    const actualChange = "a".repeat(40);
+    const calls: string[][] = [];
+    const history = await collectRepositoryHistory(async (args) => {
+      calls.push(args);
+      if (args[0] === "rev-parse") return "true\n";
+      if (args[0] === "rev-list") return `${boundary}\n`;
+      if (args[0] === "cat-file") return `tree ${"c".repeat(40)}\nparent ${"d".repeat(40)}\n`;
+      if (args.at(-1) === "--") return `${R}c123456${F}2026-11-20${F}review branch commit\n`;
+      return [
+        `${R}${boundary.slice(0, 7)}${F}2026-11-19${F}unrelated boundary commit`,
+        `${R}${actualChange.slice(0, 7)}${F}2026-11-18${F}actual file change`,
+      ].join("\n");
+    }, { branch: "main", paths: ["src/a.ts"] });
+
+    expect(history).toContain(`- ${actualChange.slice(0, 7)} 2026-11-18 actual file change`);
+    expect(history).not.toContain("unrelated boundary commit");
+    expect(calls.find((args) => args[0] === "--literal-pathspecs" && args.at(-1) === "src/a.ts"))
+      .toContain("-n6");
   });
 });
