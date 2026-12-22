@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { runDeepReview, type DeepStageOutput, type DeepStageRecord, type DeepStageRequest } from "../../src/review/deepReview.js";
-import { ONION_LAYERS, PANEL_SPECIALISTS, rankerInstructions, renderFindings, withOuterNotes } from "../../src/review/deepReviewPrompts.js";
+import { ONION_LAYERS, PANEL_SPECIALISTS, rankerInstructions, renderFindings, verifierInstructions, withOuterNotes } from "../../src/review/deepReviewPrompts.js";
 import { ConcurrencyDrainError } from "../../src/orchestrator/concurrencyTracker.js";
 import type { InlineReviewComment } from "../../src/interfaces.js";
 
@@ -29,6 +29,14 @@ function pipeline(
 }
 
 describe("deep review stage prompts", () => {
+  it("requests a contract-compliant neutral verifier result", () => {
+    const instructions = verifierInstructions("Is this reachable?");
+    expect(instructions).toContain("normal structured result");
+    expect(instructions).toContain("neutral");
+    expect(instructions).toContain("empty comments and replies");
+    expect(instructions).not.toContain("Do not submit comments, replies or a vote");
+  });
+
   it("keep the measured stage texts", () => {
     expect(ONION_LAYERS.map((layer) => layer.id)).toEqual(["intent"]);
     expect(PANEL_SPECIALISTS.map((specialist) => specialist.id)).toEqual(["logic", "state", "contracts", "maintainability"]);
