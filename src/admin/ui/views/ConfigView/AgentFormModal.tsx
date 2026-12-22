@@ -262,6 +262,15 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         delete providerOptions["toolAuthorization"];
       }
       const normalizedForm = normalizeAgentReviewForm(form, selectedPlugin);
+      const originalSelections = agent?.mcpServers ?? [];
+      const selectionsChanged = mcpSelections.length !== originalSelections.length
+        || mcpSelections.some((selection) => !originalSelections.some((original) =>
+          original.id === selection.id && original.allowWrite === selection.allowWrite));
+      const contextChanged = agent !== undefined && (
+        normalizedForm.type !== agent.type
+        || normalizedForm.integrationId !== (agent.integrationId ?? "")
+        || normalizedForm.reviewStrategy !== (agent.reviewStrategy ?? "ve_direct")
+      );
       const payload = {
         name: normalizedForm.name,
         type: normalizedForm.type,
@@ -274,7 +283,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
           isEdit,
         }),
         maxConcurrent: isNaN(maxConcurrent) ? 1 : maxConcurrent,
-        ...(mcpServerOptions !== undefined
+        ...(mcpServerOptions !== undefined && (!isEdit || selectionsChanged || contextChanged)
           ? { mcpServers: mcpSelectionsForSave(mcpSelections, offeredMcpServers, normalizedForm.type) }
           : {}),
         systemPromptId: normalizedForm.systemPromptId,
