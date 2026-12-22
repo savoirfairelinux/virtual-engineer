@@ -1771,6 +1771,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const mcpServers = [{ name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search"] }];
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       mcpServers,
       model: undefined,
