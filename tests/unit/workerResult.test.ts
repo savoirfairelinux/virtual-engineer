@@ -23,7 +23,7 @@ describe("worker result transport", () => {
 
   it("gives review sessions a fifteen-minute budget", () => {
     const source = readFileSync(new URL("../../agent-worker/src/index.ts", import.meta.url), "utf8");
-    expect(source).toContain("runAgent(withMcpServerSection(PROMPTS.userPrompt), 15 * 60 * 1000, 'review')");
+    expect(source).toContain("runAgent(userPrompt, 15 * 60 * 1000, 'review', codeToolServers)");
   });
 
   it.each(["success", "failure"])("flushes a large %s envelope through a real process pipe", async (mode) => {

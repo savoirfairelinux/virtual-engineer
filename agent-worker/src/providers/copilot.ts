@@ -27,6 +27,7 @@ import {
   restrictMcpTools,
   restrictNetworkPermissionHandler,
 } from '../networkGuard.js';
+import { mcpServerConnection } from '../mcpServers.js';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
 import {
@@ -247,9 +248,7 @@ export function buildCopilotSessionConfig(
       ? {
           mcpServers: {
             ...Object.fromEntries(mcpServers.map((server) => [server.name, {
-              type: 'http' as const,
-              url: server.url,
-              headers: server.headers,
+              ...mcpServerConnection(server),
               tools: [...server.tools],
             }])),
             ...(submission !== null

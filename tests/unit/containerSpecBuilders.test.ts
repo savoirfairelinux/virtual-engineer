@@ -161,6 +161,17 @@ describe("containerSpecBuilders", () => {
     expect(spec.egress).toEqual({ hosts: ["api.example.com", "tracker.example.com:8443"], binaries: ["/usr/local/bin/node"] });
   });
 
+  it("passes the review code tools to the worker", () => {
+    const spec = buildReviewContainerSpec({
+      ...makeReviewInput(),
+      reviewCodeTools: ["code_graph", "git_history"],
+      targetBranch: "main",
+    }, { providerEnv: {} });
+
+    expect(spec.env["REVIEW_CODE_TOOLS"]).toBe("code_graph,git_history");
+    expect(spec.env["REVIEW_TARGET_BRANCH"]).toBe("main");
+  });
+
   it("selects the engine image from AGENT_PROVIDER", () => {
     const codegen = buildCodegenContainerSpec(makeContext(), {
       providerEnv: { AGENT_PROVIDER: "aider" },

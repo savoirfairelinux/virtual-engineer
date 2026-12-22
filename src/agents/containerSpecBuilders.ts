@@ -116,12 +116,19 @@ export function buildReviewContainerSpec(
   input: ReviewWorkspaceInput,
   options: ReviewContainerSpecOptions
 ): AdapterContainerSpec {
+  if (input.reviewCodeTools?.includes("git_history") === true && !input.targetBranch?.trim()) {
+    throw new Error("targetBranch is required when git_history is enabled");
+  }
   const env: Record<string, string> = {
     ...options.providerEnv,
     REVIEW_MODE: "1",
     REVIEW_STRATEGY: input.reviewStrategy,
+    ...(input.targetBranch !== undefined ? { REVIEW_TARGET_BRANCH: input.targetBranch } : {}),
     ...systemPromptEnv(input.systemPrompt),
     ...mcpServerEnv(input.mcpServers),
+    ...(input.reviewCodeTools !== undefined && input.reviewCodeTools.length > 0
+      ? { REVIEW_CODE_TOOLS: input.reviewCodeTools.join(",") }
+      : {}),
   };
 
   return buildBaseContainerSpec(input.containerImage ?? DEFAULT_AGENT_IMAGE, env, withMcpEgress(options.egress, input.mcpServers));

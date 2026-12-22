@@ -7,13 +7,35 @@
  * replaces with the real values on requests to the server.
  */
 
-export interface AgentMcpServer {
+interface McpServerBase {
   name: string;
   description: string;
+  /** The only tools the agent may call on this server. */
+  tools: readonly string[];
+}
+
+/** Admin-registered server reached over streamable HTTP. */
+export interface RemoteMcpServer extends McpServerBase {
   url: string;
   headers: Record<string, string>;
-  /** The only tools the agent may call on this server. */
-  tools: string[];
+}
+
+/** Server VE starts inside the sandbox, such as the review code tools. */
+export interface LocalMcpServer extends McpServerBase {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+export type AgentMcpServer = RemoteMcpServer | LocalMcpServer;
+
+/** Connection settings in the shape both the Copilot and the Claude SDK accept. */
+export function mcpServerConnection(server: AgentMcpServer):
+  | { type: 'http'; url: string; headers: Record<string, string> }
+  | { type: 'stdio'; command: string; args: string[]; env: Record<string, string> } {
+  return 'url' in server
+    ? { type: 'http', url: server.url, headers: server.headers }
+    : { type: 'stdio', command: server.command, args: server.args, env: server.env };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -23,11 +45,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function parseAgentMcpServers(
   raw: string | undefined,
   env: Readonly<Record<string, string | undefined>> = process.env,
-): AgentMcpServer[] {
+): RemoteMcpServer[] {
   if (raw === undefined || raw.trim() === '') return [];
   const parsed: unknown = JSON.parse(raw);
   if (!Array.isArray(parsed)) throw new Error('VE_MCP_SERVERS must be a JSON array');
-  return parsed.map((entry, index): AgentMcpServer => {
+  return parsed.map((entry, index): RemoteMcpServer => {
     if (!isRecord(entry)) throw new Error(`VE_MCP_SERVERS[${index}] must be an object`);
     const { name, description, url, tools, headers } = entry;
     if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name) || name.startsWith('ve-')) {

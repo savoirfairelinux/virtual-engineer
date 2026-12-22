@@ -3547,12 +3547,13 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     return { runner, handle, forkReviewWorkspace, seen };
   }
 
-  function deepAgent(): ReviewOrchestratorDepsOverride {
+  function deepAgent(reviewCodeTools?: Array<"code_graph" | "git_history">): ReviewOrchestratorDepsOverride {
     return {
       resolveAgentForProject: vi.fn(async () => ({
         adapter: { name: "copilot" } as AgentAdapter,
         reviewStrategy: "ve_direct" as const,
         reviewDepth: "deep" as const,
+        ...(reviewCodeTools !== undefined ? { reviewCodeTools } : {}),
         model: "test-model",
         token: "gh_test_token",
         systemPrompt: "You are a code reviewer.",
@@ -3596,6 +3597,19 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(failedCycle.agentLogs).toBe("partial rank result");
     expect(failedCycle.metadata["workerOutput"]).toEqual(error.diagnostics);
     expect(runner.runReviewInDocker).toHaveBeenCalledTimes(7);
+  });
+
+  it("prepares the agent's code tools in every stage sandbox", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner } = deepRunner(async () => rawReview([]));
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent(["git_history"]))).runReview(initial.taskId);
+
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(6);
+    for (const [, input] of runner.runReviewInDocker.mock.calls) {
+      expect(input).toEqual(expect.objectContaining({ reviewCodeTools: ["git_history"] }));
+    }
   });
 
   it("runs six stages from one checkout, one slot at a time, and posts the final stage", async () => {

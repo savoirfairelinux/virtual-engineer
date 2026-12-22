@@ -105,6 +105,36 @@ describe("native review agent form", () => {
     })).toEqual({});
   });
 
+  it("keeps review code tools only for VE direct review agents and stores them as a list", () => {
+    const form = {
+      type: "review" as const,
+      reviewStrategy: "ve_direct" as const,
+      reviewCodeTools: ["git_history" as const],
+      model: "",
+      systemPromptId: "system_review",
+      feedbackInstructionsPromptId: "",
+      providerOptions: {},
+    };
+    expect(normalizeAgentReviewForm(form, copilotPlugin).reviewCodeTools).toEqual(["git_history"]);
+    expect(normalizeAgentReviewForm({ ...form, type: "coding" }, copilotPlugin).reviewCodeTools).toEqual([]);
+    expect(normalizeAgentReviewForm({ ...form, reviewStrategy: "copilot_native" }, copilotPlugin).reviewCodeTools).toEqual([]);
+
+    expect(buildAgentModelConfig({
+      reviewStrategy: "ve_direct",
+      reviewCodeTools: ["code_graph", "git_history"],
+      model: "",
+      providerOptions: { reviewCodeTools: "code_graph" },
+      isEdit: false,
+    })).toEqual({ providerOptions: { reviewCodeTools: ["code_graph", "git_history"] } });
+    expect(buildAgentModelConfig({
+      reviewStrategy: "ve_direct",
+      reviewCodeTools: [],
+      model: "",
+      providerOptions: { reviewCodeTools: ["git_history"] },
+      isEdit: false,
+    })).toEqual({});
+  });
+
   it("builds a canonical native model config and preserves unrelated options", () => {
     expect(buildAgentModelConfig({
       reviewStrategy: "copilot_native",
