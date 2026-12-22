@@ -81,6 +81,9 @@ describe("git history tools", () => {
     git("commit", "-qm", "add a");
     writeFileSync(join(repo, "a.txt"), "first line\nmagicConstant\n");
     git("commit", "-qam", "introduce magicConstant");
+    symlinkSync("a.txt", join(repo, "link.txt"));
+    git("add", "link.txt");
+    git("commit", "-qm", "add tracked symlink");
     symlinkSync(outside, join(repo, "escape"));
   });
 
@@ -91,7 +94,7 @@ describe("git history tools", () => {
 
   it("lists, shows, blames and searches history", async () => {
     expect(await runGitTool(repo, "git_log", { path: "a.txt", max_count: 1 })).toContain("introduce magicConstant");
-    expect(await runGitTool(repo, "git_show", { commit: "HEAD~1" })).toContain("add a");
+    expect(await runGitTool(repo, "git_show", { commit: "HEAD~1" })).toContain("introduce magicConstant");
     expect(await runGitTool(repo, "git_blame", { path: "a.txt", start_line: 2, end_line: 2 })).toContain("magicConstant");
     const search = await runGitTool(repo, "git_search_history", { text: "magicConstant" });
     expect(search).toContain("introduce magicConstant");
@@ -155,6 +158,43 @@ describe("git history tools", () => {
         .toContain("historical contents");
     } finally {
       rmSync(historicalRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the requested symlink path for Git history while checking its resolved target for containment", async () => {
+    expect(repositoryPath(repo, "link.txt")).toBe("link.txt");
+    expect(await runGitTool(repo, "git_log", { path: "link.txt" })).toContain("add tracked symlink");
+    const show = await runGitTool(repo, "git_show", { commit: "HEAD", path: "link.txt" });
+    expect(show).toContain("link.txt");
+    expect(show).toContain("a.txt");
+  });
+
+  it("resolves HEAD-relative git_show revisions against target history but preserves explicit hashes", async () => {
+    const targetRepo = mkdtempSync(join(tmpdir(), "ve-target-show-history-"));
+    const gitAt = (...args: string[]) => execFileSync("git", args, { cwd: targetRepo, encoding: "utf8" });
+    try {
+      gitAt("init", "-q", "-b", "main");
+      gitAt("config", "user.email", "dev@example.com");
+      gitAt("config", "user.name", "Dev");
+      writeFileSync(join(targetRepo, "a.txt"), "base\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "base commit");
+      writeFileSync(join(targetRepo, "a.txt"), "base\ntarget\n");
+      gitAt("commit", "-qam", "target branch commit");
+      gitAt("update-ref", "refs/remotes/origin/main", gitAt("rev-parse", "HEAD").trim());
+      writeFileSync(join(targetRepo, "a.txt"), "base\ntarget\nreview-only\n");
+      gitAt("commit", "-qam", "review-only commit");
+      const reviewCommit = gitAt("rev-parse", "HEAD").trim();
+
+      const targetParent = await runGitTool(targetRepo, "git_show", { commit: "HEAD~1" }, "main");
+      expect(targetParent).toContain("base commit");
+      expect(targetParent).not.toContain("review-only commit");
+      expect(targetParent).not.toContain("target branch commit");
+
+      const explicit = await runGitTool(targetRepo, "git_show", { commit: reviewCommit }, "main");
+      expect(explicit).toContain("review-only commit");
+    } finally {
+      rmSync(targetRepo, { recursive: true, force: true });
     }
   });
 

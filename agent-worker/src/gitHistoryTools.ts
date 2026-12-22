@@ -61,8 +61,7 @@ export function repositoryPath(repoPath: string, path: string | undefined): stri
   if (realRelative === '..' || realRelative.startsWith(`..${sep}`) || isAbsolute(realRelative)) {
     throw new ToolInputError(`Path is outside the repository: ${path}`);
   }
-  const result = existing === candidate ? realRelative : candidateRelative;
-  return result === '' ? '.' : result;
+  return candidateRelative === '' ? '.' : candidateRelative;
 }
 
 const REVISION = /^(?:[0-9a-fA-F]{4,40}|HEAD(?:[~^]\d{0,3})*)$/;
@@ -107,7 +106,8 @@ export async function runGitTool(
       if (!REVISION.test(revision)) throw new ToolInputError('commit must be a commit hash or HEAD~n');
       const path = stringArg(args, 'path');
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
-      return await git(['show', '--stat', '--patch', '--format=fuller', revision, ...pathArgs]);
+      const showRevision = revision.startsWith('HEAD') ? `${historyRef}${revision.slice('HEAD'.length)}` : revision;
+      return await git(['show', '--stat', '--patch', '--format=fuller', showRevision, ...pathArgs]);
     }
     case 'git_blame': {
       const path = repositoryPath(repoPath, stringArg(args, 'path', true));
