@@ -117,11 +117,16 @@ describe("worker MCP servers", () => {
     expect(review.mcpServers?.["tracker"]).toEqual({ type: "http", url: "https://tracker.example.com/mcp", headers: { Authorization: "openshell:placeholder:1" } });
     expect(review.allowedTools).toContain("mcp__tracker__search");
     expect(review.allowedTools).not.toContain("mcp__tracker__create_issue");
+    expect(review.hooks?.PreToolUse).toHaveLength(1);
 
     const codegen = buildClaudeQueryOptions({ ...base, mode: "codegen" });
     expect(codegen.hooks?.PreToolUse).toHaveLength(1);
     const hook = denyUnlistedMcpTools(["tracker"], ["mcp__tracker__search"]);
     const call = (toolName: string) => hook({ hook_event_name: "PreToolUse", tool_name: toolName } as never, undefined, { signal: new AbortController().signal });
+    const reviewHook = review.hooks?.PreToolUse?.[0]?.hooks?.[0];
+    expect(reviewHook).toBeDefined();
+    expect(await reviewHook?.({ hook_event_name: "PreToolUse", tool_name: "mcp__tracker__create_issue" } as never, undefined, { signal: new AbortController().signal }))
+      .toEqual(expect.objectContaining({ hookSpecificOutput: expect.objectContaining({ permissionDecision: "deny" }) }));
     expect(await call("mcp__tracker__search")).toEqual({});
     expect(await call("Bash")).toEqual({});
     expect(await call("mcp__tracker__create_issue")).toEqual({

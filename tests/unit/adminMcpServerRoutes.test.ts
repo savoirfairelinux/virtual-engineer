@@ -1,5 +1,5 @@
 import type { Server } from "node:http";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAdminServer } from "../../src/admin/adminServer.js";
 import { SECRET_MASK } from "../../src/admin/adminRouteUtils.js";
 import { SqliteStateStore } from "../../src/state/stateStore.js";
@@ -102,6 +102,31 @@ describe("Admin API — MCP servers", () => {
     const moved = await rest(server, `/api/admin/mcp-servers/${id}`, { method: "PUT", body: { url: "https://other.example.com/mcp" } });
     expect(moved.status).toBe(200);
     expect((await store.getMcpServerById(id ?? ""))?.headers).toEqual({});
+  });
+
+  it("rejects a masked-header update when the URL and credentials changed concurrently", async () => {
+    const created = await create({ headers: { Authorization: "Bearer secret-1" } });
+    const id = (created.body?.["server"] as Record<string, string>)["id"] ?? "";
+    const applyConditionalUpdate = store.updateMcpServerIfUnchanged.bind(store);
+    const conditionalUpdate = vi.spyOn(store, "updateMcpServerIfUnchanged").mockImplementation(
+      async (serverId, expected, partial) => {
+        await store.updateMcpServer(serverId, { url: "https://other.example.com/mcp", headers: {} });
+        return applyConditionalUpdate(serverId, expected, partial);
+      },
+    );
+
+    const response = await rest(server, `/api/admin/mcp-servers/${id}`, {
+      method: "PUT",
+      body: { headers: { Authorization: SECRET_MASK } },
+    });
+
+    expect(response.status).toBe(409);
+    expect(response.body?.["error"]).toMatch(/changed during update/i);
+    expect(conditionalUpdate).toHaveBeenCalledOnce();
+    expect(await store.getMcpServerById(id)).toMatchObject({
+      url: "https://other.example.com/mcp",
+      headers: {},
+    });
   });
 
   it.each([

@@ -206,7 +206,11 @@ export function registerMcpServerRoutes(router: Router, deps: McpServerRouteDeps
         && Object.keys(existing.headers).length > 0) {
         partial.headers = {};
       }
-      const updated = await store.updateMcpServer(id, partial);
+      const updated = await store.updateMcpServerIfUnchanged(id, existing, partial);
+      if (!updated) {
+        writeJson(res, 409, { error: "MCP server URL or credentials changed during update; reload and try again" });
+        return;
+      }
       recordAudit(deps.auditStore, req, {
         action: "mcp_server.update",
         targetType: "mcp_server",

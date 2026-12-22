@@ -194,9 +194,10 @@ export function buildClaudeQueryOptions(
       : {
           permissionMode: 'bypassPermissions' as const,
           allowDangerouslySkipPermissions: true,
-          // bypassPermissions allows every tool, so the unlisted tools of a configured server are denied here.
-          ...(mcpServers.length > 0 ? { hooks: { PreToolUse: [{ hooks: [denyUnlistedMcpTools(mcpServers.map(({ name }) => name), allowedMcpTools)] }] } } : {}),
         }),
+    ...(mcpServers.length > 0
+      ? { hooks: { PreToolUse: [{ hooks: [denyUnlistedMcpTools(mcpServers.map(({ name }) => name), allowedMcpTools)] }] } }
+      : {}),
     disallowedTools,
     settingSources: ['user', 'project'],
     skills: 'all',

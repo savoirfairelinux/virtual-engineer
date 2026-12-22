@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type { AgentMcpServerBinding, McpServerAccess, McpServerRecord, McpToolRule } from "../../domain/mcpServers.js";
 import { agentMcpServers, mcpServers } from "../schema.js";
@@ -22,6 +22,12 @@ export interface McpServerStoreApi {
   getMcpServerById(id: string): Promise<McpServerRecord | null>;
   createMcpServer(input: McpServerInput): Promise<McpServerRecord>;
   updateMcpServer(id: string, partial: Partial<McpServerInput>): Promise<McpServerRecord>;
+  /** Update only when the URL and credential snapshot still match the caller's read. */
+  updateMcpServerIfUnchanged(
+    id: string,
+    expected: Pick<McpServerRecord, "url" | "headers">,
+    partial: Partial<McpServerInput>,
+  ): Promise<McpServerRecord | null>;
   /** Deletes the server and every agent selection of it. */
   deleteMcpServer(id: string): Promise<void>;
   /** The agent's selections, in server-name order, with their servers. */
@@ -99,7 +105,7 @@ export function createMcpServerStore(context: McpServerStoreContext): McpServerS
     return created;
   }
 
-  async function updateMcpServer(id: string, partial: Partial<McpServerInput>): Promise<McpServerRecord> {
+  function updateSet(partial: Partial<McpServerInput>): Partial<typeof mcpServers.$inferInsert> {
     const set: Partial<typeof mcpServers.$inferInsert> = { updatedAt: new Date() };
     if (partial.name !== undefined) set.name = partial.name;
     if (partial.description !== undefined) set.description = partial.description;
@@ -109,9 +115,30 @@ export function createMcpServerStore(context: McpServerStoreContext): McpServerS
     if (partial.codingAccess !== undefined) set.codingAccess = partial.codingAccess;
     if (partial.reviewAccess !== undefined) set.reviewAccess = partial.reviewAccess;
     if (partial.enabled !== undefined) set.enabled = partial.enabled ? 1 : 0;
+    return set;
+  }
+
+  async function updateMcpServer(id: string, partial: Partial<McpServerInput>): Promise<McpServerRecord> {
+    const set = updateSet(partial);
     await db.update(mcpServers).set(set).where(eq(mcpServers.id, id));
     const updated = await getMcpServerById(id);
     if (!updated) throw new Error(`MCP server '${id}' not found`);
+    return updated;
+  }
+
+  async function updateMcpServerIfUnchanged(
+    id: string,
+    expected: Pick<McpServerRecord, "url" | "headers">,
+    partial: Partial<McpServerInput>,
+  ): Promise<McpServerRecord | null> {
+    const result = await db.update(mcpServers).set(updateSet(partial)).where(and(
+      eq(mcpServers.id, id),
+      eq(mcpServers.url, expected.url),
+      eq(mcpServers.headersJson, JSON.stringify(expected.headers)),
+    ));
+    if (result.changes === 0) return null;
+    const updated = await getMcpServerById(id);
+    if (!updated) throw new Error(`MCP server '${id}' not found after conditional update`);
     return updated;
   }
 
@@ -164,6 +191,7 @@ export function createMcpServerStore(context: McpServerStoreContext): McpServerS
     getMcpServerById,
     createMcpServer,
     updateMcpServer,
+    updateMcpServerIfUnchanged,
     deleteMcpServer,
     getAgentMcpServers,
     setAgentMcpServers,
