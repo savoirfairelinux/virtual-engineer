@@ -328,6 +328,7 @@ async function resolveReviewAgentForProject(
   bundleLog: ReturnType<typeof getLogger>,
 ): Promise<{
   adapter: AgentAdapter;
+  concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
   reviewStrategy: ReviewStrategy;
   reviewDepth: ReviewDepth;
   mcpServers: ResolvedMcpServer[];
@@ -452,6 +453,7 @@ async function resolveReviewAgentForProject(
 
     return {
       adapter,
+      concurrency: { integrationKey: agent.integrationId, perIntegration: Math.max(1, Math.floor(agent.maxConcurrent)) },
       reviewStrategy: strategyConfig.reviewStrategy,
       reviewDepth: strategyConfig.reviewDepth,
       mcpServers,

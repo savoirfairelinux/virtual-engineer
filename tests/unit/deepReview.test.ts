@@ -96,6 +96,15 @@ describe("runDeepReview", () => {
     expect(prompt).not.toContain("https://example.com/own");
   });
 
+  it("asks hosted consolidation to return structured identifiers for existing findings", () => {
+    const prompt = rankerInstructions([], [], [{
+      threadId: "external-open", file: "start.sh", line: 8, resolved: false,
+      comments: [{ author: "alice", message: "Existing issue", isOwn: false }],
+    }], [], true);
+    expect(prompt).toContain('"threadId":"external-open"');
+    expect(prompt).toContain("existingThreadFindings");
+  });
+
   it("runs intent, then the specialists with the intent notes, then the final stage", async () => {
     const intentNote = comment("a.c", 3, "does more than the message says");
     const records: DeepStageRecord[] = [];
