@@ -1,11 +1,12 @@
 /**
  * Admin-registered MCP servers for the agent session.
  *
- * The host passes `VE_MCP_SERVERS` (names, URLs, allowed tools, and the
+ * The host uploads `VE_MCP_SERVERS_FILE` (names, URLs, allowed tools, and the
  * variable holding each header value). Header variables are OpenShell provider
  * credentials: the sandbox only holds placeholders, which the OpenShell proxy
  * replaces with the real values on requests to the server.
  */
+import { readFileSync } from 'node:fs';
 
 interface McpServerBase {
   name: string;
@@ -40,6 +41,13 @@ export function mcpServerConnection(server: AgentMcpServer):
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function loadAgentMcpServers(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): RemoteMcpServer[] {
+  const file = env['VE_MCP_SERVERS_FILE'];
+  return parseAgentMcpServers(file === undefined ? env['VE_MCP_SERVERS'] : readFileSync(file, 'utf8'), env);
 }
 
 export function parseAgentMcpServers(

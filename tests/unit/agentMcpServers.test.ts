@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { resolveAgentMcpServers } from "../../src/agents/agentMcpServers.js";
 import type { McpServerRecord } from "../../src/domain/mcpServers.js";
 import { encryptToken } from "../../src/utils/encryption.js";
-import { mcpServersPromptSection, parseAgentMcpServers } from "../../agent-worker/src/mcpServers.js";
+import { loadAgentMcpServers, mcpServersPromptSection, parseAgentMcpServers } from "../../agent-worker/src/mcpServers.js";
 import { createReviewPermissionHandler, restrictMcpTools, restrictNetworkPermissionHandler } from "../../agent-worker/src/networkGuard.js";
 import { buildCopilotSessionConfig } from "../../agent-worker/src/providers/copilot.js";
 import { buildClaudeQueryOptions, denyUnlistedMcpTools } from "../../agent-worker/src/providers/claude.js";
@@ -71,6 +74,18 @@ describe("worker MCP servers", () => {
     expect(mcpServersPromptSection(servers)).toContain("- `tracker`: Issue tracker (tools: `search`)");
     // The coding prompt forbids ticket-driven contact with external systems; approved MCP tools must stay usable.
     expect(mcpServersPromptSection(servers)).toContain("does not count as contacting an external system");
+  });
+
+  it("loads the uploaded configuration and fails explicitly if the file is missing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ve-mcp-config-"));
+    const file = join(dir, "servers.json");
+    try {
+      writeFileSync(file, raw);
+      expect(loadAgentMcpServers({ ...env, VE_MCP_SERVERS_FILE: file })).toEqual(parseAgentMcpServers(raw, env));
+      expect(() => loadAgentMcpServers({ ...env, VE_MCP_SERVERS_FILE: join(dir, "missing") })).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it.each([

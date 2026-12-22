@@ -760,6 +760,51 @@ describe("OpenShellWorkspaceRunner", () => {
     expect(client.removeProvider).toHaveBeenCalledWith("ve-t1-mcp");
   });
 
+  it.each(["coding", "review"] as const)("uploads large MCP configuration for %s instead of passing it in argv", async (mode) => {
+    const raw = JSON.stringify([{ name: "tracker", tools: Array.from({ length: 4000 }, (_, i) => `tool-${i}-${"x".repeat(128)}`) }]);
+    let uploaded = "";
+    const client = fakeClient({
+      uploadToSandbox: vi.fn(async ({ localPath, dest }: { localPath: string; dest: string }) => {
+        if (dest === "/tmp/ve-mcp-servers.json") uploaded = await readFile(localPath, "utf8");
+      }),
+      execInSandbox: vi.fn().mockResolvedValue({
+        code: 0, stdout: mode === "review" ? JSON.stringify({ status: "success", summary: "ok", modifiedFiles: [], agentLogs: "", metadata: {}, rawOutput: "ok" }) : "ok", stderr: "",
+      }),
+    } as unknown as Partial<OpenShellClient>);
+    const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });
+    const env = { AGENT_PROVIDER: "copilot", VE_MCP_SERVERS: raw };
+    if (mode === "coding") {
+      await runner.cloneRepo(handle, "https://trusted.example/repo.git", "main");
+      await runner.runAgentInDocker(fakeCodingAdapter({ env }), { taskId: "t1", workspacePath: "/tmp/ws-1" } as unknown as TaskContext);
+    } else {
+      await runner.runReviewInDocker(handle, reviewInput(fakeReviewAdapter({ env })));
+    }
+    expect(uploaded.length).toBe(raw.length);
+    expect(uploaded === raw).toBe(true);
+    expect(client.createSandbox).toHaveBeenCalledWith(expect.objectContaining({ env: { AGENT_PROVIDER: "copilot" } }));
+    expect(client.execInSandbox).toHaveBeenCalledWith(expect.objectContaining({
+      env: expect.objectContaining({ VE_MCP_SERVERS_FILE: "/tmp/ve-mcp-servers.json" }),
+    }));
+  });
+
+  it("attempts every provider cleanup when one removal fails", async () => {
+    const removeProvider = vi.fn().mockRejectedValueOnce(new Error("agent cleanup failed")).mockResolvedValueOnce(undefined);
+    const deleteManagedOpenShellProvider = vi.fn().mockResolvedValue(undefined);
+    const client = fakeClient({ removeProvider } as unknown as Partial<OpenShellClient>);
+    const runner = new OpenShellWorkspaceRunner({
+      git: fakeGit(), client,
+      managedProviderStore: { recordManagedOpenShellProvider: vi.fn().mockResolvedValue(undefined), deleteManagedOpenShellProvider },
+    });
+    const adapter = fakeCodingAdapter({ env: { GITHUB_TOKEN: "tok", VE_MCP_0_HEADER_0_TOKEN: "header" } });
+    await runner.cloneRepo(handle, "https://trusted.example/repo.git", "main");
+    await runner.runAgentInDocker(adapter, { taskId: "t1", workspacePath: "/tmp/ws-1", runtimeHandleId: handle.containerId } as unknown as TaskContext);
+    await expect(runner.destroyWorkspace(handle)).rejects.toThrow("agent cleanup failed");
+    expect(removeProvider).toHaveBeenCalledWith("ve-t1-agent");
+    expect(removeProvider).toHaveBeenCalledWith("ve-t1-mcp");
+    expect(deleteManagedOpenShellProvider).toHaveBeenCalledWith("ve-t1-mcp");
+    expect(deleteManagedOpenShellProvider).not.toHaveBeenCalledWith("ve-t1-agent");
+  });
+
   it("fails the coding run when the spec carries an unmapped secret-looking variable", async () => {
     const client = fakeClient();
     const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });
@@ -913,7 +958,7 @@ describe("OpenShellWorkspaceRunner", () => {
     const sandboxRaw = created.containerId.replace("openshell:", "");
     r.denialFingerprints.set(sandboxRaw, new Set(["fp2"]));
 
-    await expect(runner.destroyWorkspace(created)).rejects.toThrow("provider delete failed");
+    await expect(runner.destroyWorkspace(created)).rejects.toThrow("Failed to clean up managed providers");
 
     expect(r.sandboxNames.has(created.containerId)).toBe(false);
     expect(r.providerNames.has(created.containerId)).toBe(false);

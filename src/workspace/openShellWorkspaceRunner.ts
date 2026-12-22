@@ -60,6 +60,7 @@ function providerFromAdapterName(name: string): AgentProvider | undefined {
 // repo upload/exec/download all target `/sandbox`.
 const SANDBOX_WORKSPACE = "/sandbox";
 const SANDBOX_PROMPT_FILE = "/tmp/user-prompt.txt";
+const SANDBOX_MCP_SERVERS_FILE = "/tmp/ve-mcp-servers.json";
 const MAX_DENIAL_FINGERPRINTS_PER_SANDBOX = 1_000;
 const AGENT_CREDENTIAL_PROVIDER_TYPES: Readonly<Record<string, string>> = {
   GITHUB_TOKEN: "copilot",
@@ -463,21 +464,21 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     return `${SANDBOX_WORKSPACE}/${basename(localPath)}`;
   }
 
-  /** Write the prompt to a host temp file, upload it into the sandbox, return the sandbox path. */
-  private async uploadPrompt(name: string, content: string, signal?: AbortSignal): Promise<string> {
+  /** Write content to a host temp file and upload it into the sandbox. */
+  private async uploadContent(name: string, content: string, dest: string, signal?: AbortSignal): Promise<string> {
     const tmp = join(tmpdir(), `ve-prompt-${randomUUID()}.txt`);
     await writeFile(tmp, content, "utf8");
     try {
       await this.deps.client.uploadToSandbox({
         name,
         localPath: tmp,
-        dest: SANDBOX_PROMPT_FILE,
+        dest,
         ...(signal !== undefined ? { signal } : {}),
       });
     } finally {
       await unlink(tmp).catch(() => undefined);
     }
-    return SANDBOX_PROMPT_FILE;
+    return dest;
   }
 
   private execTimeout(): { timeout: number } | Record<string, never> {
@@ -569,6 +570,8 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     }
     const spec = adapter.buildReviewContainerSpec(input);
     const providerEnv = splitManagedProviderEnv(name, spec.env);
+    const mcpServers = providerEnv.env["VE_MCP_SERVERS"];
+    delete providerEnv.env["VE_MCP_SERVERS"];
 
     const policyYaml = (await this.resolvePolicy(taskId, "review")) ?? buildDefaultPolicyYaml();
     try {
@@ -597,7 +600,10 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       const repoDir = this.sandboxRepoPath(dir);
       await this.runPostCloneScript(name, handle.containerId, repoDir, input.abortSignal);
       const env = {
-        USER_PROMPT_FILE: await this.uploadPrompt(name, input.prompt, input.abortSignal),
+        USER_PROMPT_FILE: await this.uploadContent(name, input.prompt, SANDBOX_PROMPT_FILE, input.abortSignal),
+        ...(mcpServers !== undefined
+          ? { VE_MCP_SERVERS_FILE: await this.uploadContent(name, mcpServers, SANDBOX_MCP_SERVERS_FILE, input.abortSignal) }
+          : {}),
       };
       const result = await this.deps.client.execInSandbox({
         name,
@@ -645,6 +651,8 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       ? await adapter.buildContainerSpecWithPrompts(context, authEnv)
       : adapter.buildContainerSpec(context, authEnv);
     const providerEnv = splitManagedProviderEnv(name, spec.env);
+    const mcpServers = providerEnv.env["VE_MCP_SERVERS"];
+    delete providerEnv.env["VE_MCP_SERVERS"];
 
     const policyYaml = (await this.resolvePolicy(taskId, "coding")) ?? buildDefaultPolicyYaml();
     try {
@@ -673,7 +681,10 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       await this.runPostCloneScript(name, attemptKey, repoDir, context.abortSignal);
       const env: Record<string, string> = {};
       if (spec.userPromptContent !== undefined) {
-        env["USER_PROMPT_FILE"] = await this.uploadPrompt(name, spec.userPromptContent, context.abortSignal);
+        env["USER_PROMPT_FILE"] = await this.uploadContent(name, spec.userPromptContent, SANDBOX_PROMPT_FILE, context.abortSignal);
+      }
+      if (mcpServers !== undefined) {
+        env["VE_MCP_SERVERS_FILE"] = await this.uploadContent(name, mcpServers, SANDBOX_MCP_SERVERS_FILE, context.abortSignal);
       }
       const result = await this.deps.client.execInSandbox({
         name,
@@ -723,10 +734,17 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
         await this.deps.client.removeSandbox(managedSandboxName);
         this.removedSandboxes.add(handle.containerId);
       }
+      const failures: unknown[] = [];
       for (const providerName of providerNames) {
-        await this.deps.client.removeProvider(providerName);
-        await this.deps.managedProviderStore.deleteManagedOpenShellProvider(providerName);
+        try {
+          await this.deps.client.removeProvider(providerName);
+          await this.deps.managedProviderStore.deleteManagedOpenShellProvider(providerName);
+        } catch (error) {
+          failures.push(error);
+        }
       }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, "Failed to clean up managed providers");
     } finally {
       await this.deps.git.destroyWorkspace(handle.hostWorkspacePath);
       this.dirs.delete(handle.containerId);

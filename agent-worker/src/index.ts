@@ -43,7 +43,7 @@ import {
   assertSuccessfulSubmissionToolCall,
   readSubmission,
 } from './mcpSubmission.js';
-import { mcpServersPromptSection, parseAgentMcpServers, type AgentMcpServer } from './mcpServers.js';
+import { loadAgentMcpServers, mcpServersPromptSection, type AgentMcpServer } from './mcpServers.js';
 import { parseReviewCodeTools, prepareReviewCodeTools } from './reviewCodeTools.js';
 
 // ── Environment ────────────────────────────────────────────────────────────────
@@ -169,7 +169,7 @@ const PROMPTS = loadPromptsOrExit();
 
 let MCP_SERVERS: AgentMcpServer[] = [];
 try {
-  MCP_SERVERS = parseAgentMcpServers(process.env['VE_MCP_SERVERS']);
+  MCP_SERVERS = loadAgentMcpServers();
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   process.stderr.write(`FATAL: invalid VE_MCP_SERVERS: ${message}\n`);
