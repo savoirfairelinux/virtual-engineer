@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -132,7 +132,7 @@ describe("git history tools", () => {
       expect(blame).toContain("target branch line");
       expect(blame).not.toContain("review-only line");
       expect(await runGitTool(targetRepo, "git_search_history", { text: "review-only line" }, "main"))
-        .toBe("No commit added or removed this text.");
+        .toBe("No commit in the retained history added or removed this text.");
     } finally {
       rmSync(targetRepo, { recursive: true, force: true });
     }
@@ -158,6 +158,88 @@ describe("git history tools", () => {
         .toContain("historical contents");
     } finally {
       rmSync(historicalRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("uses literal Git pathspecs for log, show, and history search", async () => {
+    const pathRepo = mkdtempSync(join(tmpdir(), "ve-literal-history-"));
+    const gitAt = (...args: string[]) => execFileSync("git", args, { cwd: pathRepo, encoding: "utf8" });
+    try {
+      gitAt("init", "-q", "-b", "main");
+      gitAt("config", "user.email", "dev@example.com");
+      gitAt("config", "user.name", "Dev");
+      mkdirSync(join(pathRepo, "src"));
+      writeFileSync(join(pathRepo, "src", "[ab].ts"), "unique text\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "literal commit");
+      writeFileSync(join(pathRepo, "src", "a.ts"), "unique text\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "unrelated commit");
+
+      expect(await runGitTool(pathRepo, "git_log", { path: "src/[ab].ts" })).toContain("literal commit");
+      expect(await runGitTool(pathRepo, "git_log", { path: "src/[ab].ts" })).not.toContain("unrelated commit");
+      expect(await runGitTool(pathRepo, "git_show", { commit: "HEAD", path: "src/[ab].ts" })).not.toContain("src/a.ts");
+      expect(await runGitTool(pathRepo, "git_show", { commit: "HEAD~1", path: "src/[ab].ts" })).toContain("src/[ab].ts");
+      const search = await runGitTool(pathRepo, "git_search_history", { text: "unique text", path: "src/[ab].ts" });
+      expect(search).toContain("literal commit");
+      expect(search).not.toContain("unrelated commit");
+    } finally {
+      rmSync(pathRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes synthetic shallow boundaries while retaining real roots and result limits", async () => {
+    const source = mkdtempSync(join(tmpdir(), "ve-history-source-"));
+    const parent = mkdtempSync(join(tmpdir(), "ve-shallow-history-"));
+    const shallow = join(parent, "checkout");
+    const gitAt = (...args: string[]) => execFileSync("git", args, { cwd: source, encoding: "utf8" });
+    try {
+      gitAt("init", "-q", "-b", "main");
+      gitAt("config", "user.email", "dev@example.com");
+      gitAt("config", "user.name", "Dev");
+      writeFileSync(join(source, "old.txt"), "old marker\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "real root");
+      writeFileSync(join(source, "other.txt"), "unrelated\n");
+      gitAt("add", ".");
+      gitAt("commit", "-qm", "shallow boundary");
+      for (let index = 0; index < 6; index++) {
+        writeFileSync(join(source, "new.txt"), `change ${index}\n`);
+        writeFileSync(join(source, "old.txt"), `old marker\n${index % 2 === 0 ? "alternate marker\n" : ""}`);
+        gitAt("add", ".");
+        gitAt("commit", "-qm", `new file change ${index}`);
+      }
+      const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: source, encoding: "utf8", input: "independent marker\n",
+      }).trim();
+      const tree = execFileSync("git", ["mktree"], {
+        cwd: source, encoding: "utf8", input: `100644 blob ${blob}\tindependent.txt\n`,
+      }).trim();
+      const root = gitAt("commit-tree", tree, "-m", `independent real root\n\nparent ${"a".repeat(40)}`).trim();
+      gitAt("merge", "--allow-unrelated-histories", "-qm", "merge independent root", root);
+      execFileSync("git", ["clone", "-q", "--depth=8", `file://${source}`, shallow]);
+
+      expect(await runGitTool(source, "git_log", { path: "old.txt" })).toContain("real root");
+      expect(await runGitTool(source, "git_search_history", { text: "old marker", path: "old.txt" })).toContain("real root");
+      expect(await runGitTool(shallow, "git_log", { path: "independent.txt" })).toContain("independent real root");
+      expect(await runGitTool(shallow, "git_search_history", { text: "independent marker", path: "independent.txt" }))
+        .toContain("independent real root");
+      expect(await runGitTool(shallow, "git_log", { path: "old.txt" })).not.toContain("shallow boundary");
+      expect(await runGitTool(shallow, "git_search_history", { text: "old marker", path: "old.txt" }))
+        .toMatch(/No commit.*retained history/i);
+      expect(await runGitTool(shallow, "git_log", {})).toContain("shallow boundary");
+      const recent = await runGitTool(shallow, "git_log", { path: "old.txt", max_count: 5 });
+      expect(recent).toContain("new file change 1");
+      expect(recent).not.toContain("new file change 0");
+      const search = await runGitTool(shallow, "git_search_history", {
+        text: "alternate marker", path: "old.txt", max_count: 5,
+      });
+      expect(search).toContain("new file change 1");
+      expect(search).not.toContain("new file change 0");
+      expect(search).not.toContain("shallow boundary");
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+      rmSync(parent, { recursive: true, force: true });
     }
   });
 

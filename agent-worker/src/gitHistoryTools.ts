@@ -86,20 +86,41 @@ async function targetBranchRef(
   return ref;
 }
 
+async function shallowBoundaryExclusions(
+  git: (args: string[]) => Promise<string>,
+  ref: string,
+): Promise<string[]> {
+  if ((await git(['rev-parse', '--is-shallow-repository'])).trim() !== 'true') return [];
+  const roots = await git(['rev-list', '--max-parents=0', ref]);
+  if (roots.includes('[... git output truncated after ')) {
+    throw new Error('Cannot inspect all shallow history boundaries: Git output was truncated');
+  }
+  const exclusions: string[] = [];
+  for (const hash of roots.trim().split(/\s+/).filter(Boolean)) {
+    const commit = await git(['cat-file', '-p', hash]);
+    const headerEnd = commit.indexOf('\n\n');
+    if (headerEnd < 0) throw new Error(`Cannot inspect commit headers for ${hash}`);
+    if (/^parent [a-f0-9]+$/m.test(commit.slice(0, headerEnd))) exclusions.push(`^${hash}`);
+  }
+  return exclusions;
+}
+
 export async function runGitTool(
   repoPath: string,
   name: string,
   args: Record<string, unknown>,
   targetBranch?: string,
 ): Promise<string> {
-  const git = (gitArgs: string[]): Promise<string> => hardenedGitBounded(gitArgs, repoPath);
+  const git = (gitArgs: string[]): Promise<string> =>
+    hardenedGitBounded(gitArgs, repoPath, undefined, { GIT_LITERAL_PATHSPECS: '1' });
   const historyRef = await targetBranchRef(git, targetBranch);
   switch (name) {
     case 'git_log': {
       const path = stringArg(args, 'path');
       const count = intArg(args, 'max_count', 20, 100);
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
-      return (await git(['log', '--date=short', LOG_FORMAT, `-n${count}`, historyRef, ...pathArgs])) || 'No commits found.';
+      const exclusions = path === undefined ? [] : await shallowBoundaryExclusions(git, historyRef);
+      return (await git(['log', '--date=short', LOG_FORMAT, `-n${count}`, historyRef, ...exclusions, ...pathArgs])) || 'No commits found.';
     }
     case 'git_show': {
       const revision = stringArg(args, 'commit', true);
@@ -113,7 +134,7 @@ export async function runGitTool(
       const path = repositoryPath(repoPath, stringArg(args, 'path', true));
       const start = intArg(args, 'start_line', 1, 1_000_000);
       const end = Math.max(start, intArg(args, 'end_line', start + 40, 1_000_000));
-      return await git(['blame', '--date=short', `-L${start},${Math.min(end, start + 200)}`, historyRef, '--', path]);
+      return await git(['blame', '--no-textconv', '--date=short', `-L${start},${Math.min(end, start + 200)}`, historyRef, '--', path]);
     }
     case 'git_search_history': {
       const text = stringArg(args, 'text', true);
@@ -121,8 +142,9 @@ export async function runGitTool(
       const path = stringArg(args, 'path');
       const count = intArg(args, 'max_count', 20, 100);
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
-      return (await git(['log', '--date=short', LOG_FORMAT, `-n${count}`, historyRef, `-S${text}`, ...pathArgs])) ||
-        'No commit added or removed this text.';
+      const exclusions = await shallowBoundaryExclusions(git, historyRef);
+      return (await git(['log', '--date=short', LOG_FORMAT, `-n${count}`, historyRef, ...exclusions, `-S${text}`, ...pathArgs])) ||
+        'No commit in the retained history added or removed this text.';
     }
     default:
       throw new ToolInputError(`Unknown tool: ${name}`);
