@@ -38,7 +38,13 @@ export function summarizeToolUsage(events: AgentLogEvent[] | undefined): ToolUsa
         : typeof data["toolCallId"] === "string" ? data["toolCallId"]
         : null;
       const callNumber = typeof data["callNumber"] === "number" ? data["callNumber"] : null;
-      const key = callId ?? (callNumber !== null ? `${name}#${callNumber}` : null);
+      const stageId = typeof data["stageId"] === "string" ? data["stageId"] : null;
+      const attempt = typeof data["attempt"] === "number" ? data["attempt"] : null;
+      const stageKey = stageId === null
+        ? ""
+        : `stage:${stageId}|${attempt === null ? "" : `attempt:${attempt}|`}`;
+      const callKey = callId ?? (callNumber !== null ? `${name}#${callNumber}` : null);
+      const key = callKey === null ? null : `${stageKey}${callKey}`;
       if (key !== null) {
         if (seenCallIds.has(key)) continue;
         seenCallIds.add(key);

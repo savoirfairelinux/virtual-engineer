@@ -16,3 +16,13 @@ Raise the floor before raising the comment cap: a quieter review is usually a mo
 The built-in review instructions tell the agent to read the repository's own contribution and style guidance and to report where a change departs from it or from the surrounding code. These convention findings carry severity `info`, or `nit` when cosmetic. Setting `REVIEW_MIN_SEVERITY` to `warning` folds them into the summary, along with any defect the agent rated below `warning`.
 
 Review agents cannot run Git, so VE clones the last 50 commits of the target branch and adds their messages, and the recent commits touching each changed file, to the review prompt. The agent uses them to follow the repository's commit-message conventions and the way earlier changes were made.
+
+## Deep review
+
+Deep review is an opt-in mode for review agents that use the VE direct strategy. The intent stage selects the relevant specialists: control flow and data; state, lifetime, and recovery; contracts and integration; or regression coverage and operational guidance. If no valid plan is returned, all specialists run. Up to two separate verifier runs investigate unresolved questions that could change the merge decision. The final stage checks the evidence for blockers, links to existing open findings rather than repeating them where the provider supplies links, and consolidates the review. The usual comment cap, severity floor, and dedupe still apply.
+
+It suits repositories where a missed problem costs more than a longer review, especially for upgrades, persistence, and deployment changes. Cost and duration depend on which specialists and verifiers run.
+
+Deep review uses its own stage instructions and ignores the agent's Workflow Instructions prompt; the system prompt, model, and skills still apply.
+
+To enable it, edit a review agent, keep the **VE direct** strategy, and set **Review depth** to **Deep**. Projects cannot override the depth: bind the projects that need it to a separate deep review agent. Each stage holds one of the agent integration's concurrency slots, so with `maxConcurrent` of 1 the specialists run one after another; raise that agent's `maxConcurrent` to 4 or more to run them in parallel. Set the depth back to **Standard** to turn it off.
