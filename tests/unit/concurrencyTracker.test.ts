@@ -42,6 +42,38 @@ function makeStubs(opts: {
 }
 
 describe("ConcurrencyTracker", () => {
+  it("keeps a review stage on its resolved integration after the agent is rebound", async () => {
+    const stubs = makeStubs({ cacheTtlMs: 0 });
+    stubs.agents.set("a1", { id: aid("a1"), integrationId: "copilot-b", maxConcurrent: 1 });
+    stubs.agents.set("a2", { id: aid("a2"), integrationId: "copilot-a", maxConcurrent: 1 });
+    const tracker = createConcurrencyTracker(stubs.deps);
+    const lease = await tracker.acquireWhenAvailable(
+      pid("p1"), aid("a1"), undefined, undefined, undefined,
+      { integrationKey: "copilot-a", perIntegration: 1 },
+    );
+    expect(tracker.snapshot().perAgent).toEqual({ "copilot-a": 1 });
+    expect(await tracker.canStart(pid("p2"), aid("a2"))).toBe(false);
+    tracker.release(lease);
+  });
+
+  it("keeps rebound stages queued behind the original integration's active run", async () => {
+    const stubs = makeStubs({ cacheTtlMs: 0 });
+    stubs.agents.set("a1", { id: aid("a1"), integrationId: "copilot-b", maxConcurrent: 1 });
+    stubs.agents.set("a2", { id: aid("a2"), integrationId: "copilot-a", maxConcurrent: 1 });
+    const tracker = createConcurrencyTracker(stubs.deps);
+    const active = await tracker.acquire(pid("p2"), aid("a2"));
+    const task = makeTaskId("review");
+    const queued = tracker.acquireWhenAvailable(pid("p1"), aid("a1"), undefined, task, 1, {
+      integrationKey: "copilot-a", perIntegration: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(tracker.isWaiting(task)).toBe(true);
+    tracker.release(active!);
+    const lease = await queued;
+    expect(tracker.snapshot().perAgent).toEqual({ "copilot-a": 1 });
+    tracker.release(lease);
+  });
+
   it("queues an acquisition until the integration slot is released", async () => {
     const stubs = makeStubs({ perAgent: 1 });
     const tracker = createConcurrencyTracker(stubs.deps);

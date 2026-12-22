@@ -86,6 +86,44 @@ function allowedCommentFiles(diff: ReviewChangeDiff): ReadonlySet<string> | unde
   return diff.files.length > 0 ? new Set(diff.files.map((f) => f.path)) : undefined;
 }
 
+function referencedExternalFindings(
+  references: NonNullable<ReviewAgentResult["existingThreadFindings"]>,
+  threads: readonly ReviewDiscussionThread[],
+  details: ReviewChangeDetails,
+  kind: "github" | "gitlab",
+): Array<{ comment: InlineReviewComment; url: string | null }> {
+  const eligible = threads.filter((thread) => !thread.resolved && thread.comments[0] !== undefined && !thread.comments[0].isOwn).slice(0, 100);
+  const byId = new Map(eligible.map((thread) => [thread.threadId, thread]));
+  const seen = new Set<string>();
+  return references.map(({ threadId, severity }) => {
+    const thread = byId.get(threadId);
+    if (thread === undefined || seen.has(threadId)) throw new Error(`Invalid existing review thread reference: ${threadId}`);
+    seen.add(threadId);
+    const first = thread.comments[0]!;
+    let url: string | null = null;
+    if (first.url !== undefined) {
+      try {
+        const base = new URL(details.url);
+        const candidate = new URL(first.url, base);
+        const anchor = kind === "github" ? /^#discussion_r\d+$/ : /^#note_\d+$/;
+        if (["https:", "http:"].includes(candidate.protocol) && candidate.origin === base.origin &&
+            candidate.pathname === base.pathname && !candidate.search && !candidate.username && !candidate.password &&
+            anchor.test(candidate.hash)) {
+          url = candidate.href;
+        } else {
+          log.warn({ threadId }, "discarding invalid existing review thread URL");
+        }
+      } catch {
+        log.warn({ threadId }, "discarding invalid existing review thread URL");
+      }
+    }
+    return {
+      comment: { file: thread.file ?? "Review discussion", line: thread.line ?? 0, message: `${first.author}: ${first.message}`, severity },
+      url,
+    };
+  });
+}
+
 export function buildReviewSystemPrompt(
   systemPrompt: string,
   reviewProviderKind: string,
@@ -142,6 +180,7 @@ export interface ReviewOrchestratorDeps {
    */
   resolveAgentForProject: (project: ProjectRecord) => Promise<{
     adapter: AgentAdapter;
+    concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
     reviewStrategy: import("../interfaces.js").ReviewStrategy;
     /** `deep` runs the staged pipeline; absent means a standard single run. */
     reviewDepth?: import("../interfaces.js").ReviewDepth | undefined;
@@ -737,6 +776,11 @@ export class ReviewOrchestrator {
         );
       }
 
+      const projectAgentRuntime = await withinDeadline(this.deps.resolveAgentForProject(project));
+      if (!projectAgentRuntime) {
+        throw new Error(`No runnable review agent configured for project ${project.id}`);
+      }
+
       if (this.deps.concurrencyTracker !== undefined) {
         const lifecycleCanCancelQueue = lifecycleSignal !== undefined;
         if (lifecycleCanCancelQueue) pauseDeadline();
@@ -747,6 +791,7 @@ export class ReviewOrchestrator {
             deadlineController.signal,
             taskId,
             task.createdAt.getTime(),
+            projectAgentRuntime.concurrency,
           ),
           deadlineController.signal,
           timeoutError,
@@ -782,10 +827,6 @@ export class ReviewOrchestrator {
       // may be shared across several projects (one per review integration), so the
       // per-project agent must be resolved here — per task — rather than once when
       // the orchestrator was built. A missing runtime is fatal for this task.
-      const projectAgentRuntime = await this.deps.resolveAgentForProject(project);
-      if (!projectAgentRuntime) {
-        throw new Error(`No runnable review agent configured for project ${project.id}`);
-      }
       const reviewInstructions = projectAgentRuntime.instructionsPrompt;
       const reviewSystemPrompt = buildReviewSystemPrompt(
         projectAgentRuntime.systemPrompt,
@@ -1018,7 +1059,7 @@ export class ReviewOrchestrator {
             prompt,
             ...(promptAttachments.length > 0 ? { attachments: promptAttachments } : {}),
             systemPrompt: reviewSystemPrompt,
-            reviewOutputSchema: getReviewOutputJsonSchema(this.deps.reviewProvider.kind),
+            reviewOutputSchema: getReviewOutputJsonSchema(this.deps.reviewProvider.kind, eventTags?.["stageId"] === "rank"),
             agentToken: projectAgentRuntime.token,
             model: projectAgentRuntime.model,
             abortSignal: deadlineController.signal,
@@ -1135,6 +1176,7 @@ export class ReviewOrchestrator {
                 taskId,
                 projectId: project.id,
                 agentId: project.agentId,
+                concurrency: projectAgentRuntime.concurrency,
                 priority: task.createdAt.getTime(),
                 signal: deadlineController.signal,
                 takePassLease: () => {
@@ -1157,6 +1199,7 @@ export class ReviewOrchestrator {
                   }).filter((comment) => severityRank(comment.severity) > severityRank("nit"));
                 },
                 priorThreads: priorReviewThreads,
+                hosted: hostedReview,
                 beforeRank: async () => {
                   const latest = await withinDeadline(
                     this.deps.reviewProvider.getChangeDetails(changeId, deadlineController.signal)
@@ -1284,6 +1327,9 @@ export class ReviewOrchestrator {
       // cap the volume. Replies are posted independently of the summary gate.
       const maxReplies = this.deps.maxReviewReplies ?? 20;
       const repliesToPost = selectRepliesToPost(result.replies, threadById, maxReplies);
+      const externalFindings = hostedReview && deepMetadata !== undefined
+        ? referencedExternalFindings(result.existingThreadFindings ?? [], priorReviewThreads, details, this.deps.reviewProvider.kind === "github" ? "github" : "gitlab")
+        : [];
 
       // Avoid re-posting an identical Gerrit verdict on re-reviews. When a pass
       // finds nothing new to say (no inline comments, no folded notes) and the
@@ -1334,12 +1380,14 @@ export class ReviewOrchestrator {
             score: decision,
             comments: commentsToPost,
             folded,
-            previous: activePrior
-              .filter((comment) => assessmentById.get(comment.id)?.status === "still_present")
+            previous: [
+              ...activePrior.filter((comment) => assessmentById.get(comment.id)?.status === "still_present")
               .map((comment) => ({
                 comment: { file: comment.file, line: comment.line, message: comment.message, severity: comment.severity },
                 url: comment.providerCommentUrl,
               })),
+              ...externalFindings,
+            ],
             reReview: task.reviewedPatchset !== null,
             fixedCount: fixedFindings.length,
             onPublicationCreated: async (remoteId: string): Promise<void> => {
@@ -1609,6 +1657,7 @@ export class ReviewOrchestrator {
     taskId: TaskId;
     projectId: ProjectRecord["id"];
     agentId: Parameters<ConcurrencyTracker["acquireWhenAvailable"]>[1];
+    concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
     priority: number;
     signal: AbortSignal;
     takePassLease: () => ConcurrencyLease | undefined;
@@ -1617,6 +1666,7 @@ export class ReviewOrchestrator {
     runAgent: (handle: WorkspaceHandle, request: DeepStageRequest) => Promise<string>;
     selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
     priorThreads: ReviewDiscussionThread[];
+    hosted: boolean;
     beforeRank: () => Promise<void>;
     emit: (type: string, data: Record<string, unknown>) => void;
     records: DeepStageRecord[];
@@ -1637,7 +1687,7 @@ export class ReviewOrchestrator {
         waiting++;
         syncDeadline();
         try {
-          lease = await tracker.acquireWhenAvailable(input.projectId, input.agentId, input.signal, input.taskId, input.priority);
+          lease = await tracker.acquireWhenAvailable(input.projectId, input.agentId, input.signal, input.taskId, input.priority, input.concurrency);
         } finally {
           waiting--;
         }
@@ -1649,7 +1699,11 @@ export class ReviewOrchestrator {
         if (request.stageId === "rank") await input.beforeRank();
         handle = await forkReviewWorkspace(input.seed, input.signal);
         const rawOutput = await input.runAgent(handle, request);
-        return { rawOutput, result: parseReviewResult(rawOutput, this.deps.reviewProvider.kind) };
+        const result = parseReviewResult(rawOutput, this.deps.reviewProvider.kind);
+        if (input.hosted && request.stageId === "rank" && result.existingThreadFindings === undefined) {
+          throw new Error("Deep review consolidation omitted existingThreadFindings");
+        }
+        return { rawOutput, result };
       } finally {
         running--;
         if (handle !== undefined) {
@@ -1667,6 +1721,7 @@ export class ReviewOrchestrator {
       runStage,
       selectCandidates: input.selectCandidates,
       priorThreads: input.priorThreads,
+      hosted: input.hosted,
       isRetryableError: (error) => !(error instanceof DeepReviewStaleError),
       emit: input.emit,
       records: input.records,

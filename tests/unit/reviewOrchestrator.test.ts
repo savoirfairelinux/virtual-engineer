@@ -8,6 +8,7 @@ import { ConcurrencyDrainError } from "../../src/orchestrator/concurrencyTracker
 import { AgentWorkerProtocolError } from "../../src/workspace/agentWorkerProtocol.js";
 import { computeCommentHash, computeThreadReplyHash } from "../../src/review/commentHash.js";
 import { computeCycleCost } from "../../src/agents/cycleCost.js";
+import { renderReviewOverview } from "../../src/review/reviewOverview.js";
 import {
   makeExternalChangeId,
   makeProjectId,
@@ -19,6 +20,7 @@ import {
   type ReviewChangeDetails,
   type ReviewChangeDiff,
   type ReviewDiscussionThread,
+  type ReviewOverviewPublication,
   type ReviewProvider,
   type Task,
   type TaskState,
@@ -262,6 +264,7 @@ function makeDeps(
     workspaceRunner: runner,
     resolveAgentForProject: vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       model: "test-model",
       token: "gh_test_token",
@@ -1767,6 +1770,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const { runner } = makeWorkspaceRunner();
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "copilot_native" as const,
       model: undefined,
       token: "gh_test_token",
@@ -1812,6 +1816,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const projectAdapter = { name: "copilot" } as AgentAdapter;
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: projectAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       model: "gpt-5",
       token: "project-specific-token",
@@ -1840,6 +1845,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const { runner } = makeWorkspaceRunner();
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       model: "gpt-5",
       token: "project-specific-token",
@@ -1968,6 +1974,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
       project.id === makeProjectId("proj-1")
         ? {
             adapter: adapterA,
+            concurrency: { integrationKey: "copilot-a", perIntegration: 1 },
           reviewStrategy: "ve_direct" as const,
             model: "model-a",
             token: "token-a",
@@ -1976,6 +1983,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
           }
         : {
             adapter: adapterB,
+            concurrency: { integrationKey: "copilot-b", perIntegration: 1 },
           reviewStrategy: "ve_direct" as const,
             model: "model-b",
             token: "token-b",
@@ -2459,6 +2467,7 @@ describe("ReviewOrchestrator.runReview â failure paths", () => {
       expect.any(AbortSignal),
       initial.taskId,
       expect.any(Number),
+      { integrationKey: "copilot-1", perIntegration: 1 },
     );
     expect(concurrencyTracker.release).toHaveBeenCalledOnce();
     expect(concurrencyTracker.release).toHaveBeenCalledWith(lease);
@@ -3527,6 +3536,7 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     return {
       resolveAgentForProject: vi.fn(async () => ({
         adapter: { name: "copilot" } as AgentAdapter,
+        concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
         reviewStrategy: "ve_direct" as const,
         reviewDepth: "deep" as const,
         model: "test-model",
@@ -3536,6 +3546,75 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
       })),
     };
   }
+
+  it.each(["github", "gitlab"] as const)("links verified external %s threads in the hosted overview", async (kind) => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const changeUrl = kind === "github" ? "https://github.example/org/repo/pull/42" : "https://gitlab.example/org/repo/-/merge_requests/42";
+    const threadUrl = kind === "github" ? `${changeUrl}#discussion_r123` : "#note_123";
+    mocks.provider.getChangeDetails = vi.fn(async () => makeDetails({ url: changeUrl }));
+    let body = "";
+    mocks.provider = {
+      ...mocks.provider, kind,
+      getDiscussionThreads: vi.fn(async () => [
+        {
+          threadId: "external-1", file: "src/a.ts", line: 1, resolved: false,
+          comments: [{ author: "alice", message: "Guard is missing", isOwn: false, url: threadUrl }],
+        },
+        {
+          threadId: "external-2", file: "src/a.ts", line: 2, resolved: false,
+          comments: [{ author: "bob", message: "Unsafe URL", isOwn: false, url: "https://evil.example/phishing#note_123" }],
+        },
+      ]),
+      postThreadReply: vi.fn(async () => undefined),
+      postReviewOverview: vi.fn(async (_id: unknown, _revision: unknown, publication: ReviewOverviewPublication) => {
+        body = renderReviewOverview({
+          score: publication.score, summary: publication.summary, changeOverview: publication.changeOverview,
+          findings: publication.previous.map(({ comment, url }) => ({ comment, status: "previous", url: url ?? undefined })),
+        });
+        return { findings: [], remoteId: null, advisoryOnly: false };
+      }),
+    };
+    const { runner } = deepRunner(async (stageId) => JSON.stringify({
+      comments: [], summary: stageId === "intent" ? "SPECIALISTS: none" : "Still blocked",
+      changeOverview: "Adds a guard.", requiredAction: "Fix the guard.", priorFindingAssessments: [],
+      [kind === "github" ? "reviewAction" : "approvalAction"]: kind === "github" ? "REQUEST_CHANGES" : "UNAPPROVE",
+      replies: [], ...(stageId === "rank" ? { existingThreadFindings: [
+        { threadId: "external-1", severity: "error" }, { threadId: "external-2", severity: "warning" },
+      ] } : {}),
+    }));
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId);
+    expect(body).toContain(`](${new URL(threadUrl, changeUrl).href})`);
+    expect(body).toContain("alice: Guard is missing");
+    expect(body).toContain("bob: Unsafe URL");
+    expect(body).not.toContain("evil.example");
+    expect(body).toContain("Previously reported");
+  });
+
+  it.each([
+    [undefined, /omitted existingThreadFindings/],
+    [[{ threadId: "invented", severity: "error" }], /Invalid existing review thread reference/],
+  ])("rejects missing or invented external references before publishing", async (references, error) => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const postReviewOverview = vi.fn();
+    mocks.provider = {
+      ...mocks.provider, kind: "github", postReviewOverview,
+      getDiscussionThreads: vi.fn(async () => []),
+      postThreadReply: vi.fn(async () => undefined),
+    };
+    const { runner } = deepRunner(async (stageId) => JSON.stringify({
+      comments: [], summary: stageId === "intent" ? "SPECIALISTS: none" : "summary",
+      changeOverview: "Adds a guard.", requiredAction: "", priorFindingAssessments: [],
+      reviewAction: "COMMENT", replies: [],
+      ...(stageId === "rank" && references !== undefined ? { existingThreadFindings: references } : {}),
+    }));
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId)).rejects.toThrow(error);
+    expect(postReviewOverview).not.toHaveBeenCalled();
+    expect(mocks.store.transition).not.toHaveBeenCalledWith(initial.taskId, "REVIEW_COMMENTING");
+  });
 
   it("persists worker diagnostics when every deep-review finding stage fails", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING" });
@@ -3625,6 +3704,9 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(runner.destroyWorkspace).toHaveBeenCalledTimes(7);
     expect(seen.maxActive).toBe(1);
     expect(concurrencyTracker.acquireWhenAvailable).toHaveBeenCalledTimes(6);
+    for (const call of concurrencyTracker.acquireWhenAvailable.mock.calls as unknown[][]) {
+      expect(call[5]).toEqual({ integrationKey: "copilot-1", perIntegration: 1 });
+    }
     expect(concurrencyTracker.release).toHaveBeenCalledTimes(6);
 
     for (const stageId of [...STAGES.map(([, id]) => id), "rank"]) {

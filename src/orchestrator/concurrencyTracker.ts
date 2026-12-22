@@ -79,6 +79,7 @@ export interface ConcurrencyTracker {
     signal?: AbortSignal,
     taskId?: TaskId,
     priority?: number,
+    pinnedLimits?: ConcurrencyLimits,
   ): Promise<ConcurrencyLease>;
 
   isWaiting(taskId: TaskId): boolean;
@@ -122,6 +123,7 @@ interface ActiveLease {
 interface PendingAcquisition {
   projectId: ProjectId;
   agentId: AgentId;
+  pinnedLimits: ConcurrencyLimits | undefined;
   taskId: TaskId | undefined;
   /**
    * Creation-order priority for the wait queue. Lower values are served first,
@@ -184,10 +186,11 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
   let shutdownDraining = false;
 
   /** Fetch the current concurrency limits for an agent, using the TTL cache. */
-  async function loadLimits(projectId: ProjectId, agentId: AgentId): Promise<ConcurrencyLimits> {
+  async function loadLimits(projectId: ProjectId, agentId: AgentId, pinned?: ConcurrencyLimits): Promise<ConcurrencyLimits> {
     const agent = await agentLookup(agentId);
     void projectId;
     const integrationKey = agent?.integrationId ?? `agent:${agentId}`;
+    if (pinned !== undefined && integrationKey !== pinned.integrationKey) return pinned;
     return {
       integrationKey,
       perIntegration: normalizePerEntityLimit(agent?.maxConcurrent),
@@ -206,7 +209,7 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
     for (const pending of pendingAcquisitions) {
       if (pending === current) break;
       if (pending.settled) continue;
-      const pendingLimits = await loadLimits(pending.projectId, pending.agentId);
+      const pendingLimits = await loadLimits(pending.projectId, pending.agentId, pending.pinnedLimits);
       if (!pending.settled && pendingLimits.integrationKey === limits.integrationKey) return true;
     }
     return false;
@@ -214,7 +217,7 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
 
   async function acquireSlot(projectId: ProjectId, agentId: AgentId, current?: PendingAcquisition): Promise<ConcurrencyLease | null> {
     if (shutdownDraining) return null;
-    const limits = await loadLimits(projectId, agentId);
+    const limits = await loadLimits(projectId, agentId, current?.pinnedLimits);
     const blocked = await hasEarlierWaiter(limits, current);
     // Draining may have begun during either await above.
     if (shutdownDraining || blocked || !check(limits, projectId, agentId)) return null;
@@ -309,7 +312,7 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
       return acquireSlot(projectId, agentId);
     },
 
-    async acquireWhenAvailable(projectId, agentId, signal, taskId, priority): Promise<ConcurrencyLease> {
+    async acquireWhenAvailable(projectId, agentId, signal, taskId, priority, pinnedLimits): Promise<ConcurrencyLease> {
       return new Promise<ConcurrencyLease>((resolve, reject) => {
         if (signal?.aborted === true) {
           reject(toRejectionError(signal.reason));
@@ -322,6 +325,7 @@ export function createConcurrencyTracker(deps: ConcurrencyTrackerDeps): Concurre
         const pending: PendingAcquisition = {
           projectId,
           agentId,
+          pinnedLimits,
           taskId,
           priority: priority ?? Number.POSITIVE_INFINITY,
           signal,

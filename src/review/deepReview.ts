@@ -47,6 +47,7 @@ export interface DeepReviewInput {
   /** Keep non-cosmetic, commentable findings; the final review gate decides which are posted inline. */
   selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
   priorThreads?: readonly ReviewDiscussionThread[] | undefined;
+  hosted?: boolean | undefined;
   emit?: ((type: string, data: Record<string, unknown>) => void) | undefined;
   /** Receives one record per stage as stages finish. */
   records?: DeepStageRecord[] | undefined;
@@ -230,7 +231,7 @@ export async function runDeepReview(input: DeepReviewInput): Promise<DeepStageOu
 
   const rank = await runStage(
     "rank",
-    rankerInstructions(candidates, notes, input.priorThreads, summaries),
+    rankerInstructions(candidates, notes, input.priorThreads, summaries, input.hosted),
     "full",
     (output) => output.result.comments.length,
   );

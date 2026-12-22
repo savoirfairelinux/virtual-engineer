@@ -952,6 +952,8 @@ export interface ReviewAgentResult {
   requiredAction?: string | undefined;
   /** Explicit reassessment of previous findings on the current revision. */
   priorFindingAssessments?: PriorFindingAssessment[] | undefined;
+  /** Existing external threads independently confirmed by deep-review consolidation. */
+  existingThreadFindings?: Array<{ threadId: string; severity: "error" | "warning" | "info" }> | undefined;
   /** Provider-neutral review decision: negative, neutral, or positive. */
   score: -1 | 0 | 1;
   /** Replies to existing human discussion threads (empty when none). */

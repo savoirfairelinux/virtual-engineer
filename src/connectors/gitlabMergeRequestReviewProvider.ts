@@ -854,6 +854,7 @@ export class GitLabMergeRequestReviewProvider implements ReviewProvider {
       const comments: ReviewDiscussionComment[] = notes.map((n) => ({
         author: n.author?.username ?? "unknown",
         message: n.body,
+        url: `#note_${n.id}`,
         isOwn: me !== null && n.author?.username === me,
       }));
 
