@@ -67,7 +67,8 @@ export async function collectRepositoryHistory(
   for (const path of [...new Set(input.paths)].slice(0, MAX_FILES)) {
     const commits = records(await git([
       "--literal-pathspecs", "log", `-n${COMMITS_PER_FILE + boundaryCommits.size}`, "--date=short", `--format=${RECORD}%h${FIELD}%ad${FIELD}%s`, ref, "--", path,
-    ])).filter(([hash = ""]) => ![...boundaryCommits].some((boundary) => boundary.startsWith(hash)));
+    ])).filter(([hash = ""]) => ![...boundaryCommits].some((boundary) => boundary.startsWith(hash)))
+      .slice(0, COMMITS_PER_FILE);
     if (commits.length === 0) continue;
     fileSections.push(`\`${path}\`:`, ...commits.map(([hash = "", date = "", subject = ""]) => `- ${hash} ${date} ${subject}`), "");
   }

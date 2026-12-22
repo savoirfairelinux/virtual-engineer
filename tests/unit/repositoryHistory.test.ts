@@ -69,4 +69,19 @@ describe("collectRepositoryHistory", () => {
     expect(calls.find((args) => args[0] === "--literal-pathspecs" && args.at(-1) === "src/a.ts"))
       .toContain("-n6");
   });
+
+  it("limits per-file results after excluding a shallow boundary", async () => {
+    const boundary = "b".repeat(40);
+    const history = await collectRepositoryHistory(async (args) => {
+      if (args[0] === "rev-parse") return "true\n";
+      if (args[0] === "rev-list") return `${boundary}\n`;
+      if (args[0] === "cat-file") return `tree ${"c".repeat(40)}\nparent ${"d".repeat(40)}\n`;
+      if (args.at(-1) === "--") return `${R}c123456${F}2026-11-20${F}latest\n`;
+      return Array.from({ length: 6 }, (_, index) =>
+        `${R}a00000${index}${F}2026-11-19${F}file change ${index}`).join("\n");
+    }, { branch: "main", paths: ["src/a.ts"] });
+
+    expect(history).toContain("file change 4");
+    expect(history).not.toContain("file change 5");
+  });
 });
