@@ -14,9 +14,9 @@
  * each sandbox as an ephemeral Pod on the cluster (k3s).
  */
 
-import { mkdir, writeFile, unlink } from "fs/promises";
+import { cp, mkdir, writeFile, unlink } from "fs/promises";
 import { tmpdir } from "os";
-import { join, basename } from "path";
+import { join, basename, relative, sep } from "path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REVIEW_ATTACHMENT_DIR,
@@ -240,6 +240,35 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     return handle;
   }
 
+  async forkReviewWorkspace(seed: WorkspaceHandle, signal?: AbortSignal): Promise<WorkspaceHandle> {
+    const seedDir = this.dirs.get(seed.containerId) ?? seed.hostWorkspacePath;
+    const fork = await this.createWorkspace(seed.taskId, signal);
+    try {
+      const attachmentDir = REVIEW_ATTACHMENT_DIR.split("/").join(sep);
+      await cp(seedDir, fork.hostWorkspacePath, {
+        recursive: true,
+        force: true,
+        verbatimSymlinks: true,
+        filter: (source) => {
+          signal?.throwIfAborted();
+          const path = relative(seedDir, source);
+          return path !== attachmentDir && !path.endsWith(`${sep}${attachmentDir}`);
+        },
+      });
+      signal?.throwIfAborted();
+      const remotes = this.trustedRemotes.get(seed.containerId);
+      if (remotes !== undefined) this.trustedRemotes.set(fork.containerId, new Map(remotes));
+      const postCloneScript = this.postCloneScripts.get(seed.containerId);
+      if (postCloneScript !== undefined) this.postCloneScripts.set(fork.containerId, postCloneScript);
+      return fork;
+    } catch (err) {
+      await this.destroyWorkspace(fork).catch((destroyErr: unknown) =>
+        log.warn({ err: destroyErr, taskId: String(seed.taskId) }, "failed to destroy partial review workspace fork")
+      );
+      throw err;
+    }
+  }
+
   private attemptKey(taskId: string, runtimeHandleId?: string): string {
     return runtimeHandleId ?? `openshell:${taskId}`;
   }
@@ -265,6 +294,7 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     postCloneScript?: string,
     sshKnownHostsPath?: string,
     signal?: AbortSignal,
+    options?: { historyDepth?: number | undefined },
   ): Promise<CloneResult> {
     const ordered = [...pushTargets].sort((a, b) => a.commitOrder - b.commitOrder);
     const root = ordered.find((t) => t.localPath === ".") ?? ordered[0];
@@ -280,6 +310,7 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
         root.sshKeyPath,
         isSshRemoteUrl(root.cloneUrl) ? root.sshKnownHostsPath ?? sshKnownHostsPath : undefined,
         signal,
+        options?.historyDepth,
       );
       this.rememberTrustedRemote(handle.containerId, root.localPath, root.cloneUrl);
       for (const target of ordered) {

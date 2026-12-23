@@ -84,6 +84,7 @@ const SUBMITTED_REVIEW_STATES = new Set([
 
 const GraphQLThreadCommentSchema = z.object({
   body: z.string().default(""),
+  url: z.string().optional(),
   author: z.object({ login: z.string() }).nullable().optional(),
 });
 const GraphQLThreadSchema = z.object({
@@ -755,7 +756,7 @@ export class GitHubReviewProvider implements ReviewProvider {
                 isResolved
                 path
                 line
-                comments(first:50){ nodes{ body author{ login } } }
+                comments(first:50){ nodes{ body url author{ login } } }
               }
             }
           }
@@ -777,6 +778,7 @@ export class GitHubReviewProvider implements ReviewProvider {
           .map((c) => ({
             author: c.author!.login,
             message: c.body,
+            ...(c.url !== undefined ? { url: c.url } : {}),
             isOwn: me !== null && c.author?.login === me,
           }));
         if (comments.length === 0) continue;
