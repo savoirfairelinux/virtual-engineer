@@ -33,6 +33,13 @@ import {
   type IndexedContract,
   renderContracts,
 } from "./contracts.js";
+import {
+  applySubmodulePins,
+  chooseSystemBranches,
+  describePin,
+  type ListRepositoryBranches,
+  readRevisionPins,
+} from "./revisions.js";
 
 type CloneTargetBuilder = (details: ReviewChangeDetails) => {
   cloneUrl: string;
@@ -47,6 +54,8 @@ export interface SystemContextPlan {
   targets: ProjectPushTargetRecord[];
   /** The change's files, from which the contracts it touches are read. */
   changedFiles: ChangedFile[];
+  /** Why each target is cloned at its branch; set by {@link resolveSystemBranches}. */
+  revisionSources: Record<string, string>;
 }
 
 export function planSystemContext(input: {
@@ -87,7 +96,22 @@ export function planSystemContext(input: {
       updatedAt: now,
     };
   });
-  return { selection, targets, changedFiles: [...(input.changedFiles ?? [])] };
+  return { selection, targets, changedFiles: [...(input.changedFiles ?? [])], revisionSources: {} };
+}
+
+/** Clone each target on the change's target branch when the repository has one. */
+export async function resolveSystemBranches(
+  plan: SystemContextPlan,
+  targetBranch: string,
+  listBranches: ListRepositoryBranches | undefined,
+  signal?: AbortSignal,
+): Promise<SystemContextPlan> {
+  const choices = await chooseSystemBranches({ repos: plan.targets.map((target) => target.repoKey), targetBranch, listBranches, signal });
+  return {
+    ...plan,
+    targets: plan.targets.map((target) => ({ ...target, targetBranch: choices.get(target.repoKey)?.branch ?? target.targetBranch })),
+    revisionSources: Object.fromEntries(plan.targets.map((target) => [target.repoKey, choices.get(target.repoKey)?.source ?? "default branch"])),
+  };
 }
 
 export type ExecGitInWorkspace = (handle: WorkspaceHandle, args: string[], subPath?: string, signal?: AbortSignal) => Promise<string>;
@@ -144,13 +168,41 @@ export async function prepareSystemContext(input: {
       localPath: target.localPath,
       ...(commit !== undefined ? { commit } : {}),
       branch: target.targetBranch,
-      revisionSource: "default branch",
+      revisionSource: input.plan.revisionSources[target.repoKey] ?? "default branch",
     });
   }
 
   const root = input.handle.hostWorkspacePath;
   const repos = [{ key: input.details.project, dir: root }, ...members.map((member) => ({ key: member.key, dir: join(root, member.localPath) }))];
   const readText = (path: string): Promise<string> => readFile(path, "utf8");
+  const localPathOf = (repo: string): string => members.find((member) => member.key === repo)?.localPath ?? repo;
+  // Pins move clones, so they are applied before anything is read from the checkouts.
+  const pins = members.length > 0
+    ? await readRevisionPins({
+      handle: input.handle,
+      reviewed: input.details.project,
+      targetBranch: input.details.targetBranch,
+      repos,
+      changedFiles: input.plan.changedFiles,
+      execGit: input.execGit,
+      signal: input.signal,
+    })
+    : [];
+  await applySubmodulePins({
+    handle: input.handle,
+    pins,
+    localPathOf: (repo) => members.find((member) => member.key === repo)?.localPath,
+    execGit: input.execGit,
+    signal: input.signal,
+  });
+  for (const pin of pins) {
+    const member = members.find((candidate) => candidate.key === pin.repo);
+    if (pin.checkedOut === true && member !== undefined) {
+      member.commit = pin.revision;
+      member.branch = "";
+      member.revisionSource = `submodule pin in \`${input.details.project}\``;
+    }
+  }
   const edges = await scanSystemEdges(repos, readText);
   const contracts = members.length > 0
     ? await indexContracts({
@@ -161,13 +213,16 @@ export async function prepareSystemContext(input: {
       readText,
     })
     : [];
-  const localPathOf = (repo: string): string => members.find((member) => member.key === repo)?.localPath ?? repo;
   const map: SystemMap = {
     reviewed: { key: input.details.project, targetBranch: input.details.targetBranch },
     members,
     missing,
     truncated: input.plan.selection.truncated,
     edges,
+    pins: pins.map((pin) => describePin(pin, input.details.project, localPathOf)),
+    pinAlerts: pins
+      .filter((pin) => pin.previous !== undefined || pin.onBranch === false)
+      .map((pin) => describePin(pin, input.details.project, localPathOf)),
   };
   if (members.length > 0) {
     try {
@@ -192,6 +247,8 @@ export async function prepareSystemContext(input: {
       missing,
       truncated: input.plan.selection.truncated,
       links: edges.length,
+      pins: pins.length,
+      sameBranch: members.filter((member) => member.revisionSource === "same branch as the change").length,
       contracts: contracts.length,
       crossRepoContracts: contracts.filter((contract) => contract.repos.some((repo) => repo !== input.details.project)).length,
     },

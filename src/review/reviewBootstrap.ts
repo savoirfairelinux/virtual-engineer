@@ -556,6 +556,9 @@ export async function buildReviewBundle(
     listSystemRepositories: (): Promise<string[]> => Promise.resolve(
       parseDiscoveredRepositories(pluginManager.getActiveIntegrationById(integration.id) ?? integration).map((repo) => repo.key),
     ),
+    ...(descriptor?.discoverBranches !== undefined
+      ? { listSystemBranches: (repoKey: string): Promise<string[]> => descriptor.discoverBranches!(rawConfig, repoKey) }
+      : {}),
     ...(reviewer.applyPatchset !== undefined ? { applyPatchset: reviewer.applyPatchset } : {}),
     sourceLabel: buildIntegrationSourceLabel(integration),
     // Resolved per-task in runReview() — this orchestrator instance is shared

@@ -46,7 +46,7 @@ import { ConcurrencyDrainError, type ConcurrencyLease, type ConcurrencyTracker }
 import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoordinator.js";
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { isReviewBranchSelected } from "../domain/reviewRepository.js";
-import { planSystemContext, prepareSystemContext, type SystemContextPlan } from "./systemContext/prepare.js";
+import { planSystemContext, prepareSystemContext, resolveSystemBranches, type SystemContextPlan } from "./systemContext/prepare.js";
 
 const log = getLogger("review-orchestrator");
 const MAX_SUPERSEDED_REVIEW_RETRIES = 3;
@@ -172,6 +172,8 @@ export interface ReviewOrchestratorDeps {
    * enabled clone the ones sharing the reviewed repository's namespace as read-only context.
    */
   listSystemRepositories?: (() => Promise<string[]>) | undefined;
+  /** Branches of a repository; system context repositories are cloned on the change's target branch when they have it. */
+  listSystemBranches?: ((repoKey: string) => Promise<readonly string[]>) | undefined;
   /** Apply a provider-specific patchset onto the cloned workspace (e.g. Gerrit `refs/changes/…`). Omit for GitLab MR branches. */
   applyPatchset?: (handle: WorkspaceHandle, details: ReviewChangeDetails, signal?: AbortSignal) => Promise<void>;
   /** Source label persisted on review tasks, typically `<provider>:<integrationId>`. */
@@ -1790,7 +1792,8 @@ export class ReviewOrchestrator {
       integrationId: this.deps.integrationId,
       buildCloneTarget: this.deps.buildCloneTarget,
     });
-    return plan.targets.length > 0 ? plan : undefined;
+    if (plan.targets.length === 0) return undefined;
+    return resolveSystemBranches(plan, details.targetBranch, this.deps.listSystemBranches);
   }
 
   private withAbortSignal<T>(operation: Promise<T>, signal: AbortSignal, timeoutError: Error): Promise<T> {

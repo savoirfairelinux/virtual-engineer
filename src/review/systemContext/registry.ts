@@ -254,6 +254,10 @@ export interface SystemMap {
   missing: string[];
   truncated: string[];
   edges: SystemEdge[];
+  /** Revision pins between members, already described. */
+  pins?: string[] | undefined;
+  /** Pins that need the reviewer's attention (moved by the change, or off their branch). */
+  pinAlerts?: string[] | undefined;
 }
 
 interface LinkSummary {
@@ -308,6 +312,12 @@ export function renderSystemMap(map: SystemMap): string {
   ];
   if (map.missing.length > 0) lines.push("", `Unavailable (clone failed): ${map.missing.map((repo) => `\`${repo}\``).join(", ")}.`);
   if (map.truncated.length > 0) lines.push("", `Not cloned (limit of ${MAX_SYSTEM_REPOS}): ${map.truncated.map((repo) => `\`${repo}\``).join(", ")}.`);
+  if ((map.pins ?? []).length > 0) {
+    lines.push("", "## Revision pins", "", "Revisions of members that the system itself declares (submodules, manifests, recipes):", "");
+    const pins = map.pins ?? [];
+    for (const pin of pins.slice(0, 40)) lines.push(`- ${pin}`);
+    if (pins.length > 40) lines.push(`- ... and ${pins.length - 40} more.`);
+  }
   const section = (title: string, links: LinkSummary[]): void => {
     lines.push("", `## ${title}`, "");
     if (links.length === 0) {
@@ -343,6 +353,14 @@ export function buildSystemPromptSection(map: SystemMap, maxLinks = 8): string {
     `members are under \`${SYSTEM_CONTEXT_DIR}/<repository>/\` in the workspace root, and`,
     `\`${SYSTEM_CONTEXT_DIR}/${SYSTEM_MAP_FILE}\` maps them: revisions and the references found between them.`,
   ];
+  const sameBranch = map.members.filter((member) => member.revisionSource === "same branch as the change").length;
+  if (sameBranch > 0) {
+    lines.push(`${sameBranch === 1 ? "1 of them is" : `${sameBranch} of them are`} checked out on the change's target branch \`${map.reviewed.targetBranch}\`; the others on their default branch.`);
+  }
+  if ((map.pinAlerts ?? []).length > 0) {
+    lines.push("", "Revision pins to check:");
+    for (const alert of map.pinAlerts ?? []) lines.push(`- ${alert}`);
+  }
   if (outgoing.length > 0 || incoming.length > 0) {
     lines.push("", "Most-linked repositories:");
     for (const link of incoming) lines.push(`- \`${link.repo}\` references this repository (${link.kinds}); e.g. ${link.examples.join(", ")}`);
