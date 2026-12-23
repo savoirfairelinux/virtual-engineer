@@ -1,6 +1,7 @@
 import pRetry from "p-retry";
 import { randomUUID } from "crypto";
 import type {
+  AgentResult,
   FeedbackItem,
   Integration,
   IntegrationBindingContext,
@@ -38,7 +39,8 @@ import {
 import { clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { normalizeAgentResult, getModifiedFileCount } from "../agents/agentEventTypes.js";
 import { resolveProviderOptions } from "../agents/providerOptions.js";
-import type { GitCommitIdentity, VcsConnector } from "../vcs/vcsConnector.js";
+import { getProviderDescriptor } from "../plugins/registry.js";
+import { normalizeGitIdentityValue, type GitCommitIdentity, type VcsConnector } from "../vcs/vcsConnector.js";
 import { VcsConnectorFactory } from "../vcs/vcsFactory.js";
 import { redactUrls } from "../utils/redactUrl.js";
 import { toRejectionError } from "../utils/rejection.js";
@@ -56,12 +58,14 @@ export type { ProjectModeDeps } from "./projectMode.js";
 
 const log = getLogger("orchestrator");
 
-/** Config keys that only affect webhook intake, never cloning, identity, or pushing. */
-const WEBHOOK_ONLY_CONFIG_KEYS = new Set(["webhookSecret", "webhookAllowedIps"]);
+/** Config keys that only affect webhook intake or reviewing, never cloning, identity, or pushing. */
+const NON_PUSH_CONFIG_KEYS = new Set(["webhookSecret", "webhookAllowedIps", "reviewerAccountId"]);
+const GIT_AUTHOR_CONFIG_KEYS = new Set(["gitAuthorName", "gitAuthorEmail"]);
 
 /**
- * Snapshot of the integration settings that can affect a push. Unknown keys are
- * kept so a new push-relevant field is never silently ignored.
+ * Snapshot of the integration settings that can affect a push. Author fields are
+ * compared by their effective value. Unknown keys are kept so a new push-relevant
+ * field is never silently ignored.
  */
 function pushIntegrationFingerprint(integration: Integration | null): string | null {
   if (integration === null) return null;
@@ -69,14 +73,33 @@ function pushIntegrationFingerprint(integration: Integration | null): string | n
   try {
     const parsed = JSON.parse(integration.configJson) as unknown;
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      config = Object.fromEntries(Object.entries(parsed)
-        .filter(([key]) => !WEBHOOK_ONLY_CONFIG_KEYS.has(key))
+      const stored = parsed as Record<string, unknown>;
+      const normalized = getProviderDescriptor(integration.provider)?.normalizeStoredConfig?.(stored) ?? stored;
+      config = Object.fromEntries(Object.entries(normalized)
+        .filter(([key]) => !NON_PUSH_CONFIG_KEYS.has(key))
+        .map(([key, value]) => [key, GIT_AUTHOR_CONFIG_KEYS.has(key) ? normalizeGitIdentityValue(value) : value] as const)
+        .filter(([, value]) => value !== undefined)
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
     }
   } catch {
     // Compare the raw JSON when it cannot be parsed.
   }
   return JSON.stringify([integration.provider, integration.enabled, config]);
+}
+
+/**
+ * Fail a completed cycle whose commits can no longer be pushed, keeping the logs
+ * and events that record what the worker did and what it cost.
+ */
+function discardStaleResult(result: AgentResult, summary: string): AgentResult {
+  return {
+    status: "failed",
+    modifiedFiles: [],
+    summary,
+    agentLogs: result.agentLogs,
+    agentEvents: result.agentEvents,
+    metadata: { stalePushIntegration: true },
+  };
 }
 
 function getCloneUrlProjectPath(cloneUrl: string): string | null {
@@ -955,11 +978,11 @@ export class Orchestrator {
       }
 
       if (normalizedResult.status === "success") {
-        const unchanged = await Promise.all(integrationIds.map(isIntegrationCurrent));
+        const unchanged = await Promise.all(integrationIds.map((id) => isIntegrationCurrent(id).catch(() => false)));
         if (unchanged.includes(false)) {
-          const summary = "Push integration configuration changed during the agent cycle; discarding the result";
+          const summary = "Push integration configuration changed or became unreadable during the agent cycle; discarding the result";
           log.warn({ taskId: task.taskId, cycleNumber }, summary);
-          normalizedResult = { status: "failed", modifiedFiles: [], summary, agentLogs: "", metadata: {} };
+          normalizedResult = discardStaleResult(normalizedResult, summary);
         }
       }
 
@@ -1018,9 +1041,7 @@ export class Orchestrator {
         if (stalePush !== undefined) {
           const summary = `${stalePush.message}; discarding the result`;
           log.warn({ taskId: task.taskId, cycleNumber }, summary);
-          await this.stateStore.saveAgentCycle(task.taskId, cycleNumber, {
-            status: "failed", modifiedFiles: [], summary, agentLogs: "", metadata: {},
-          });
+          await this.stateStore.saveAgentCycle(task.taskId, cycleNumber, discardStaleResult(normalizedResult, summary));
           if (cycleNumber >= this.config.maxAgentCycles) {
             await this.handleAbandoned(task, `Agent failed after ${cycleNumber} cycles`);
             return;
@@ -1403,12 +1424,18 @@ export class Orchestrator {
 
   /**
    * Collect prior agent-cycle failure logs as feedback items for the next cycle.
+   * Logs of a cycle discarded for stale push settings describe a successful run,
+   * so they are not reported to the agent as a failure.
    */
   private async buildPriorFeedback(task: Task, reviewFeedback: FeedbackItem[] = []): Promise<FeedbackItem[]> {
     const cycles = await this.stateStore.getAgentCycles(task.taskId);
     const feedback: FeedbackItem[] = [];
     const lastCycle = cycles.at(-1);
-    if (lastCycle?.result.status === "failed" && lastCycle.result.agentLogs) {
+    if (
+      lastCycle?.result.status === "failed"
+      && lastCycle.result.agentLogs
+      && lastCycle.result.metadata["stalePushIntegration"] !== true
+    ) {
       feedback.push({
         source: "lint_failure",
         content: lastCycle.result.agentLogs.slice(0, 3000),

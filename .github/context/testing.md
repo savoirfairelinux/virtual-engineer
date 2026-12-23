@@ -30,7 +30,8 @@ tests/
 mocks for save-time origin checks. `orchestrator.projectMode` verifies that a
 refused stored target never reaches credential resolution or workspace cloning.
 It also verifies checkout-specific identity, a shared lookup per integration, and
-cleanup and retry when active push configuration changes. `workerCommitProtocol`
+cleanup and retry when active push configuration changes or becomes unreadable,
+including retained worker logs and edits that do not affect pushes. `workerCommitProtocol`
 checks checkout ownership across rewrites and failures in confirmed checkouts.
 
 `tests/unit/` currently holds 150+ test files. This table lists the families; run `ls tests/unit/` for the authoritative, always-current list.
