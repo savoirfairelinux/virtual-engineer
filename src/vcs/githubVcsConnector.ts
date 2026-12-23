@@ -240,7 +240,12 @@ export class GitHubVcsConnector implements VcsConnector {
     // A symlink is also a blob in Git; only regular files can supply a template.
     if (match[2] !== "blob" || (match[1] !== "100644" && match[1] !== "100755")) return "";
 
-    return (await this.gitRunner.run(["--no-replace-objects", "cat-file", "blob", match[3]], options)).stdout;
+    // Blob contents are repository data: redaction would rewrite template text
+    // such as "Authorization: n/a" and swallow the lines after it.
+    return (await this.gitRunner.run(
+      ["--no-replace-objects", "cat-file", "blob", match[3]],
+      { ...options, rawStdout: true }
+    )).stdout;
   }
 
   private authHeaders(): Record<string, string> {

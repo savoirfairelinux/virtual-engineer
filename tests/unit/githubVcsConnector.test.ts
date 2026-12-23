@@ -1,8 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { GitHubVcsConnector } from "../../src/vcs/githubVcsConnector.js";
 import type { VcsConnector } from "../../src/vcs/vcsConnector.js";
 import { jsonResponse, errorResponse } from "./helpers/fixtures.js";
 import { RecordingGitRunner } from "./helpers/recordingGitRunner.js";
+import { NodeGitRunner } from "../../src/vcs/nodeGitRunner.js";
 
 const { logger } = vi.hoisted(() => ({
   logger: {
@@ -386,6 +391,39 @@ describe("GitHubVcsConnector", () => {
         expect.arrayContaining(["cat-file", "blob", templateOid]),
         expect.objectContaining({ cwd: "/tmp/repo" })
       );
+    });
+
+    it("keeps a real template blob intact when it contains credential-like text", async () => {
+      const repoDir = mkdtempSync(join(tmpdir(), "ve-pr-template-"));
+      try {
+        const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+        const template = "## Checklist\n\n- [ ] Authorization: not applicable\n- [ ] password: unchanged\n"
+          + "- [ ] See https://user:pass@example.test/docs\n- [ ] Tests pass\n";
+        git("init", "-q");
+        mkdirSync(join(repoDir, ".github"));
+        writeFileSync(join(repoDir, templatePath), template);
+        git("add", templatePath);
+        git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "template");
+        git("update-ref", "refs/remotes/origin/main", "HEAD");
+
+        const realGit = new NodeGitRunner();
+        const fakeGit = gitRunnerWithHead("Subject", "Details.");
+        const gitRunner = new RecordingGitRunner();
+        gitRunner.run.mockImplementation((args, options) =>
+          args.includes("ls-tree") || args.includes("cat-file")
+            ? realGit.run(args, options)
+            : fakeGit.run(args, options)
+        );
+        fetchMock.mockResolvedValueOnce(jsonResponse([]));
+        fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+
+        await makeConnector(undefined, gitRunner).pushDirect(repoDir, "feature-x");
+
+        const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+        expect(JSON.parse(createInit.body as string)).toMatchObject({ body: `Details.\n\n${template}` });
+      } finally {
+        rmSync(repoDir, { recursive: true, force: true });
+      }
     });
 
     it.each([
