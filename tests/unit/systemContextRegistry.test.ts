@@ -157,5 +157,14 @@ describe("prepareSystemContext", () => {
     const written = await readFile(join(root, "ve-review-context", "SYSTEM.md"), "utf8");
     expect(written).toContain("- `s/meta-seapath`: 1 (bitbake-fetch ×1); e.g. ve-review-context/s/meta-seapath/recipes/x.bb:1");
     expect(prepared.event).toMatchObject({ selected: 2, links: 1 });
+    const index = JSON.parse(await readFile(join(root, "ve-review-context", "system.json"), "utf8"));
+    expect(index).toMatchObject({
+      reviewed: "s/ansible",
+      repos: [
+        { key: "s/ansible", dir: "." },
+        { key: "s/meta-seapath", dir: "ve-review-context/s/meta-seapath" },
+        { key: "s/vm_manager", dir: "ve-review-context/s/vm_manager" },
+      ],
+    });
   });
 });

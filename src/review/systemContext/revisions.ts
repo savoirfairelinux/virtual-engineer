@@ -24,6 +24,8 @@ export interface BranchChoice {
   /** Branch to clone, empty for the remote default branch. */
   branch: string;
   source: string;
+  /** Branches the forge listed, when it was asked. */
+  branches?: readonly string[] | undefined;
 }
 
 /** Check out the change's target branch wherever a repository has it. */
@@ -46,8 +48,8 @@ export async function chooseSystemBranches(input: {
       try {
         const branches = await input.listBranches(repo);
         choices.set(repo, branches.includes(target)
-          ? { branch: target, source: "same branch as the change" }
-          : { branch: "", source: `default branch (no \`${target}\` branch)` });
+          ? { branch: target, source: "same branch as the change", branches }
+          : { branch: "", source: `default branch (no \`${target}\` branch)`, branches });
       } catch {
         choices.set(repo, { branch: "", source: "default branch (branches unavailable)" });
       }
@@ -75,6 +77,8 @@ export interface RevisionPin {
   previous?: string | undefined;
   /** Whether the pinned commit is among the last {@link PIN_HISTORY_DEPTH} commits of the checked-out branch. */
   onBranch?: boolean | undefined;
+  /** Branch {@link onBranch} was checked against. */
+  checkedBranch?: string | undefined;
   /** The clone was moved to the pinned commit. */
   checkedOut?: boolean | undefined;
 }
@@ -285,6 +289,7 @@ export async function applySubmodulePins(input: {
     if (branch !== "" && branch !== "HEAD"
       && await gitSucceeds(() => git(["fetch", "-q", `--depth=${PIN_HISTORY_DEPTH}`, "origin", branch]), input.signal)) {
       pin.onBranch = await gitSucceeds(() => git(["merge-base", "--is-ancestor", pin.revision, "FETCH_HEAD"]), input.signal);
+      pin.checkedBranch = branch;
     }
     const present = await gitSucceeds(() => git(["cat-file", "-e", `${pin.revision}^{commit}`]), input.signal)
       || await gitSucceeds(() => git(["fetch", "-q", "--depth=1", "origin", pin.revision]), input.signal);
@@ -301,8 +306,11 @@ export function describePin(pin: RevisionPin, reviewed: string, localPathOf: (re
   const branch = pin.branch !== undefined ? ` from branch \`${pin.branch}\`` : "";
   const parts = [`\`${pin.repo}\` at \`${short(pin.revision)}\`${branch} (${pin.kind} in ${where})`];
   if (pin.previous !== undefined) parts.push(`moved by this change from \`${short(pin.previous)}\``);
-  if (pin.onBranch === false) parts.push(`NOT among the last ${PIN_HISTORY_DEPTH} commits of the checked-out branch`);
-  if (pin.onBranch === true) parts.push("on the checked-out branch");
+  const checked = pin.checkedBranch !== undefined ? `\`${pin.checkedBranch}\` of \`${pin.repo}\`` : "the checked-out branch";
+  if (pin.onBranch === false) {
+    parts.push(`NOT among the last ${PIN_HISTORY_DEPTH} commits of ${checked}: check that the pinned commit is merged there and not a work-in-progress or force-pushed revision`);
+  }
+  if (pin.onBranch === true) parts.push(`on ${checked}`);
   if (pin.checkedOut === true) parts.push("checked out at the pin");
   else if (pin.kind === "submodule") parts.push("could not be fetched; the clone stays on its branch");
   return parts.join("; ");

@@ -18,6 +18,8 @@ import { MAX_SYSTEM_REPOS, normalizeSystemRepoKeys } from "../../domain/systemCo
 export const SYSTEM_CONTEXT_DIR = "ve-review-context";
 /** Generated map of the system, inside {@link SYSTEM_CONTEXT_DIR}. */
 export const SYSTEM_MAP_FILE = "SYSTEM.md";
+/** Machine-readable index of the clones, read by the agent's system evidence tools. */
+export const SYSTEM_INDEX_FILE = "system.json";
 const MAX_SCANNED_FILE_BYTES = 256 * 1024;
 const MAX_SCANNED_FILES_PER_REPO = 20_000;
 const SKIPPED_DIRS = new Set([".git", "node_modules", "vendor", "third_party", "3rdparty", ".venv", "__pycache__"]);
@@ -339,6 +341,27 @@ export function renderSystemMap(map: SystemMap): string {
   return lines.join("\n");
 }
 
+/** JSON index of the system for the read-only evidence tools; directories are workspace-relative. */
+export function renderSystemIndex(map: SystemMap, branchLists: Readonly<Record<string, readonly string[]>> = {}): string {
+  const reviewedBranches = branchLists[map.reviewed.key];
+  return `${JSON.stringify({
+    reviewed: map.reviewed.key,
+    targetBranch: map.reviewed.targetBranch,
+    repos: [
+      { key: map.reviewed.key, dir: ".", ...(reviewedBranches !== undefined ? { branches: [...reviewedBranches] } : {}) },
+      ...map.members.map((member) => ({
+        key: member.key,
+        dir: member.localPath,
+        ...(member.commit !== undefined ? { commit: member.commit } : {}),
+        branch: member.branch ?? "",
+        revisionSource: member.revisionSource ?? "default branch",
+        ...(branchLists[member.key] !== undefined ? { branches: [...(branchLists[member.key] ?? [])] } : {}),
+      })),
+    ],
+    pins: map.pins ?? [],
+  }, null, 2)}\n`;
+}
+
 /** Prompt section introducing the system context; empty when no context repository is present. */
 export function buildSystemPromptSection(map: SystemMap, maxLinks = 8): string {
   if (map.members.length === 0) return "";
@@ -374,6 +397,10 @@ export function buildSystemPromptSection(map: SystemMap, maxLinks = 8): string {
     "  defaults, CI, build and deployment integration.",
     "- Report a cross-repository problem on the changed line that causes it, and cite the affected",
     "  repository file as `<repository>/<path>:<line>`.",
+    "- When the `ve_system_*` tools are available, use them for system-wide evidence instead of guessing:",
+    "  `ve_system_who_uses` for every user of a changed name, value, user, file or path (it also reports",
+    "  when nothing else uses it), `ve_system_peers` for where the siblings of a new option are listed,",
+    "  `ve_system_repo` for a referenced repository's branches and pins.",
   );
   return lines.join("\n");
 }

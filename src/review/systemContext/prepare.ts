@@ -16,7 +16,9 @@ import {
   renderSystemMap,
   scanSystemEdges,
   selectSystemRepos,
+  renderSystemIndex,
   SYSTEM_CONTEXT_DIR,
+  SYSTEM_INDEX_FILE,
   SYSTEM_MAP_FILE,
   systemRepoLocalPath,
   type SystemMap,
@@ -56,6 +58,8 @@ export interface SystemContextPlan {
   changedFiles: ChangedFile[];
   /** Why each target is cloned at its branch; set by {@link resolveSystemBranches}. */
   revisionSources: Record<string, string>;
+  /** Branches of each target, when the forge listed them; set by {@link resolveSystemBranches}. */
+  branchLists?: Record<string, readonly string[]> | undefined;
 }
 
 export function planSystemContext(input: {
@@ -111,6 +115,10 @@ export async function resolveSystemBranches(
     ...plan,
     targets: plan.targets.map((target) => ({ ...target, targetBranch: choices.get(target.repoKey)?.branch ?? target.targetBranch })),
     revisionSources: Object.fromEntries(plan.targets.map((target) => [target.repoKey, choices.get(target.repoKey)?.source ?? "default branch"])),
+    branchLists: Object.fromEntries(plan.targets.flatMap((target) => {
+      const branches = choices.get(target.repoKey)?.branches;
+      return branches !== undefined ? [[target.repoKey, branches]] : [];
+    })),
   };
 }
 
@@ -239,6 +247,7 @@ export async function prepareSystemContext(input: {
   if (members.length > 0) {
     try {
       await writeFile(join(root, SYSTEM_CONTEXT_DIR, SYSTEM_MAP_FILE), renderSystemMap(map), "utf8");
+      await writeFile(join(root, SYSTEM_CONTEXT_DIR, SYSTEM_INDEX_FILE), renderSystemIndex(map, input.plan.branchLists), "utf8");
       await writeFile(
         join(root, SYSTEM_CONTEXT_DIR, CONTRACTS_FILE),
         renderContracts({ reviewedRepo: input.details.project, contracts, localPathOf }),

@@ -37,6 +37,7 @@ vi.mock("net", () => ({
 
 vi.mock("fs", () => ({
   statSync: (...args: unknown[]) => mocks.statSync(...args),
+  existsSync: () => false,
 }));
 
 vi.mock("../../agent-worker/src/providers/events.js", () => ({

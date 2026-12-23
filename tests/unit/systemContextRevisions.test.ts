@@ -63,8 +63,8 @@ describe("chooseSystemBranches", () => {
       },
     });
     expect(Object.fromEntries(choices)).toEqual({
-      "s/a": { branch: "kirkstone", source: "same branch as the change" },
-      "s/b": { branch: "", source: "default branch (no `kirkstone` branch)" },
+      "s/a": { branch: "kirkstone", source: "same branch as the change", branches: ["main", "kirkstone"] },
+      "s/b": { branch: "", source: "default branch (no `kirkstone` branch)", branches: ["main"] },
       "s/c": { branch: "", source: "default branch (branches unavailable)" },
     });
   });
@@ -83,6 +83,7 @@ describe("chooseSystemBranches", () => {
     const resolved = await resolveSystemBranches(plan, "kirkstone", async (repo) => (repo === "s/meta-seapath" ? ["kirkstone"] : []));
     expect(resolved.targets.map((target) => [target.repoKey, target.targetBranch])).toEqual([["s/meta-seapath", "kirkstone"], ["s/vm_manager", ""]]);
     expect(resolved.revisionSources["s/meta-seapath"]).toBe("same branch as the change");
+    expect(resolved.branchLists).toEqual({ "s/meta-seapath": ["kirkstone"], "s/vm_manager": [] });
   });
 });
 
@@ -168,7 +169,8 @@ describe("applySubmodulePins", () => {
     expect(calls.some((call) => call.includes("checkout"))).toBe(false);
     expect(describePin({ ...pins[0]!, previous: OLD }, "s/ansible", () => "ve-review-context/s/vm_manager")).toBe(
       "`s/vm_manager` at `963dbff04c35` (submodule in files/vm_manager); moved by this change from `80ab2ac02241`; "
-        + "NOT among the last 200 commits of the checked-out branch; could not be fetched; the clone stays on its branch",
+        + "NOT among the last 200 commits of `main` of `s/vm_manager`: check that the pinned commit is merged there and not a "
+        + "work-in-progress or force-pushed revision; could not be fetched; the clone stays on its branch",
     );
   });
 });
