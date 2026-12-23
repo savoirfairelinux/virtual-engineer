@@ -252,6 +252,13 @@ case "$url" in
 esac
 `;
 
+// Shortens the whole-second poll interval of update.sh's health check so that an
+// unhealthy release costs the fixture's 1s health timeout, not a real 3s sleep.
+const FAKE_SLEEP = `#!/usr/bin/env bash
+[[ "$1" == *.* ]] || set -- 0.1
+command -p sleep "$1"
+`;
+
 // Stands in for scripts/start.sh: "runs" the version selected by VE_IMAGE_TAG
 // (the environment first, then .env), records whether it used published images,
 // and lets a new version migrate the database.
@@ -340,10 +347,12 @@ function createFixture(): Fixture {
   writeFileSync(join(state, "log"), "");
   writeFileSync(join(bin, "docker"), FAKE_DOCKER);
   writeFileSync(join(bin, "curl"), FAKE_CURL);
+  writeFileSync(join(bin, "sleep"), FAKE_SLEEP);
   writeFileSync(join(bin, "systemctl"), "#!/usr/bin/env bash\nexit 0\n");
   writeFileSync(join(bin, "sudo"), "#!/usr/bin/env bash\nexit 0\n");
   chmodSync(join(bin, "docker"), 0o755);
   chmodSync(join(bin, "curl"), 0o755);
+  chmodSync(join(bin, "sleep"), 0o755);
   chmodSync(join(bin, "systemctl"), 0o755);
   chmodSync(join(bin, "sudo"), 0o755);
   return { deploy, home, state, bin, releaseCommit };
