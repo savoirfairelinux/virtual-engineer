@@ -38,8 +38,16 @@ function makeContext(): TaskContext {
       aiderBackend: "openai",
       aiderApiKey: "aider-token",
       repositoryMap: {
-        superproject: { repoKey: "root", localPath: "." },
-        submodules: [],
+        superproject: {
+          repoKey: "root",
+          localPath: ".",
+          commitIdentity: { name: "Root Bot", email: "root@example.test" },
+        },
+        submodules: [{
+          repoKey: "nested",
+          localPath: "nested",
+          commitIdentity: { name: "Nested Bot", email: "nested@example.test" },
+        }],
       },
     },
   };

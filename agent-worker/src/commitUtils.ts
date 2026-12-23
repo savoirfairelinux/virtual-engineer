@@ -30,12 +30,12 @@ function git(args: string[], cwd: string): string {
  *
  * @param baseSha - Base commit SHA (exclusive lower bound).
  * @param cwd - Working directory for git operations.
- * @param repositoryMap - Optional multi-repo layout; used to assign repoKey.
+ * @param repoKey - The repository key of the checkout being read.
  */
 export function collectCommits(
   baseSha: string,
   cwd: string,
-  repositoryMap?: RepositoryMap,
+  repoKey = 'superproject',
 ): CommitDescriptor[] {
   // NUL-delimited format: SHA%x00Subject%x00Body%x00, records separated by %x01.
   const logOutput = git(
@@ -72,33 +72,6 @@ export function collectCommits(
         const fallback = git(['diff', '--name-only', baseSha, sha], cwd);
         files = fallback.split('\n').map((f) => f.trim()).filter(Boolean);
       } catch { /* ignore */ }
-    }
-
-    // Assign repoKey from repositoryMap if available.
-    let repoKey = 'superproject';
-    if (repositoryMap != null) {
-      const submodules = repositoryMap.submodules;
-      const repoKeys = new Set<string>();
-      for (const file of files) {
-        let found = false;
-        for (const repo of submodules) {
-          if (repo.localPath && repo.localPath !== '.' && file.startsWith(repo.localPath + '/')) {
-            repoKeys.add(repo.repoKey);
-            found = true;
-            break;
-          }
-        }
-        if (!found) repoKeys.add(repositoryMap.superproject.repoKey);
-      }
-      if (repoKeys.size === 1) {
-        repoKey = repoKeys.values().next().value ?? 'superproject';
-      } else if (repoKeys.size > 1) {
-        process.stderr.write(
-          `Warning: commit ${sha.slice(0, 8)} touches files in multiple repos ` +
-          `(${[...repoKeys].join(', ')}); assigning to superproject.\n`,
-        );
-        repoKey = repositoryMap.superproject.repoKey;
-      }
     }
 
     commits.push({ repoKey, sha, subject, body, changeId, files });
@@ -350,7 +323,7 @@ export function injectChangeIds(
     }
   }
 
-  return collectCommits(baseSha, cwd);
+  return collectCommits(baseSha, cwd, commits[0]?.repoKey);
 }
 
 /**
@@ -361,12 +334,14 @@ export function injectChangeIds(
  * @param baseSha - HEAD recorded before the agent ran.
  * @param cwd - Working directory for git operations.
  * @param isContinuation - Whether the root repository continues a prior VE patchset.
+ * @param repoKey - The repository key of the checkout being rewritten.
  * @returns Squash result with flag and updated commits.
  */
 export function squashIntoBaseIfNeeded(
   baseSha: string,
   cwd: string,
   isContinuation: boolean,
+  repoKey?: string,
 ): { squashed: boolean; commits?: CommitDescriptor[] | undefined } {
   // Squashing amends the base commit (reset --soft + commit --amend), which is
   // only valid when the base IS VE's own prior patchset — i.e. a continuation
@@ -408,7 +383,7 @@ export function squashIntoBaseIfNeeded(
   process.stderr.write(
     `squashed feedback commits into base patchset (Change-Id: ${baseChangeIdMatch[1] ?? ''})\n`,
   );
-  return { squashed: true, commits: collectCommits(baseSha, cwd) };
+  return { squashed: true, commits: collectCommits(baseSha, cwd, repoKey) };
 }
 
 /**

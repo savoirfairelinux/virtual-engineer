@@ -7,6 +7,10 @@
 - `taskType = "code-gen"` for the ticket-driven coding workflow.
 - `taskType = "code-review"` for VE-as-reviewer tasks.
 
+During `AGENT_RUNNING` for coding tasks, `AgentSession` carries the root Git
+identity, and each `RepositoryMapEntry` can carry its own `commitIdentity`
+resolved from that repository's push target.
+
 ## States
 
 | State | Kind | Meaning |

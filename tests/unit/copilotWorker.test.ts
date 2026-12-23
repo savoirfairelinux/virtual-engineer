@@ -195,6 +195,10 @@ describe("runCopilotAgent", () => {
     const spawnOptions = mocks.spawn.mock.calls[0]?.[2] as { env: Record<string, string> };
     expect(spawnOptions.env["GITHUB_TOKEN"]).toBe("secret-copilot-token");
     expect(spawnOptions.env["UNRELATED_SECRET"]).toBeUndefined();
+    expect(spawnOptions.env).not.toHaveProperty("GIT_AUTHOR_NAME");
+    expect(spawnOptions.env).not.toHaveProperty("GIT_AUTHOR_EMAIL");
+    expect(spawnOptions.env).not.toHaveProperty("GIT_COMMITTER_NAME");
+    expect(spawnOptions.env).not.toHaveProperty("GIT_COMMITTER_EMAIL");
     expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({
       model: "gpt-4.1",
       reasoningEffort: "high",
@@ -484,12 +488,28 @@ describe("runCopilotAgent", () => {
   });
 
   it("leaves native review model selection to Copilot", async () => {
+    vi.stubEnv("GIT_AUTHOR_NAME", "Review Author");
+    vi.stubEnv("GIT_AUTHOR_EMAIL", "review@example.test");
+    vi.stubEnv("GIT_COMMITTER_NAME", undefined);
+    vi.stubEnv("GIT_COMMITTER_EMAIL", undefined);
     const run = await runCopilotAgent("Review", makeOptions({
       model: "auto", mode: "review", reviewStrategy: "copilot_native",
     }));
-    expect(mocks.listModels).not.toHaveBeenCalled();
-    expect(mocks.emitEvent).not.toHaveBeenCalledWith("session.model_fallback", expect.anything());
-    await run.cleanup();
+    try {
+      expect(mocks.listModels).not.toHaveBeenCalled();
+      expect(mocks.emitEvent).not.toHaveBeenCalledWith("session.model_fallback", expect.anything());
+      const spawnOptions = mocks.spawn.mock.calls[0]?.[2] as { env: Record<string, string> };
+      expect(spawnOptions.env).toMatchObject({
+        GITHUB_TOKEN: "secret-copilot-token",
+        GIT_AUTHOR_NAME: "Review Author",
+        GIT_AUTHOR_EMAIL: "review@example.test",
+        GIT_COMMITTER_NAME: "Review Author",
+        GIT_COMMITTER_EMAIL: "review@example.test",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await run.cleanup();
+    }
   });
 
   it("retains the error from a failed MCP tool execution", async () => {

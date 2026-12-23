@@ -29,6 +29,10 @@ tests/
 `pushTargetCloneValidation` uses synthetic URLs and in-process project route
 mocks for save-time origin checks. `orchestrator.projectMode` verifies that a
 refused stored target never reaches credential resolution or workspace cloning.
+It also verifies checkout-specific identity, a shared lookup per integration, and
+cleanup and retry when active push configuration changes or becomes unreadable,
+including retained worker logs and edits that do not affect pushes. `workerCommitProtocol`
+checks checkout ownership across rewrites and failures in confirmed checkouts.
 
 `tests/unit/` currently holds 150+ test files. This table lists the families; run `ls tests/unit/` for the authoritative, always-current list.
 
@@ -122,6 +126,7 @@ Experimental Copilot native review coverage spans `agentFormModal`, `adminPlugin
 - Reset shared state in `beforeEach` (`vi.clearAllMocks()`, `resetConfig()` from `src/config.ts`, fresh in-memory SQLite).
 - Helper builders / fixtures live in `tests/unit/helpers/` — prefer extending them over inlining.
 - VCS connector tests inject `RecordingGitRunner` from `tests/unit/helpers/recordingGitRunner.ts` to record argument arrays/options and control async outputs or failures without spawning Git.
+- Connector identity tests mock GitHub's authenticated `/user` and Gerrit's SSH account lookup, covering independent overrides, provider defaults, and safe fallback on lookup failure. `vcsIdentityDescriptors` checks that optional GitHub/GitLab form fields reach the connectors without injecting placeholder overrides.
 - `githubVcsConnector` checks new PR POST payloads for a template from the bound target ref, unchanged template formatting, and a cleaned commit body that retains prose and code examples, including a final `Note:` line immediately followed by trailers. It covers missing, blank, and symlink templates, Git read failures, and head-and-base-specific retry reuse without reading or overwriting the existing PR body. Project push tests verify that connector resolution receives the target branch with the repository binding.
 - Returned-workspace regressions in `hostGitExecutor` use temporary filesystem fixtures and runner spies to prove root/nested shared-layout markers and malformed or oversized metadata are rejected without invoking Git or partially rebuilding earlier repositories; leftover linked-worktree registrations (root/nested, directory or file) are stripped without invoking Git, while a symlink inside one is still rejected first; a valid `HEAD` at the 4 KiB bound stays accepted, and real repositories on branches containing non-ASCII whitespace (U+00A0, U+2028, U+3000, U+FEFF) still restore while ASCII space/tab/DEL refs are rejected. Permission regressions (unreadable `HEAD`, non-searchable `objects`/`refs`) run an inert `rev-parse` probe proving Git would otherwise resolve to an agent-created parent repository; they skip as root, which bypasses permission checks. Read-only real Git probes verify effective fetch/push origins for every recorded repository, including multi-root workspaces, and override of repository `ext` permissions. Local empty-commit fixtures check detached/shallow history preservation and restoration after an agent leaves a locked linked worktree. `openShellWorkspaceRunner` verifies rejection after download, and `orchestrator.projectMode` verifies failed restoration cannot reach push. These regressions perform no helper, push, or network probes.
 - Admin route tests with a reduced `stateStore` that intentionally omit user/session or PBAC rule-resolution methods must set `allowUnauthenticatedAdmin: true`; production-style auth tests use the full store and leave the fail-closed default unchanged. The escape hatch is rejected when `nodeEnv` is `production`.

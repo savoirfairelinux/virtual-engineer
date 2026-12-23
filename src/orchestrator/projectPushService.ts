@@ -39,6 +39,17 @@ export interface ProjectPushServiceDependencies {
   ) => Promise<string>;
 }
 
+/**
+ * A push integration changed after the checkout was prepared and before any
+ * push was attempted, so the cycle can be safely discarded and retried.
+ */
+export class StalePushIntegrationError extends Error {
+  constructor() {
+    super("Push integration was disabled or reconfigured after the checkout was prepared");
+    this.name = "StalePushIntegrationError";
+  }
+}
+
 function resolveWorkspaceSubPath(workspacePath: string, localPath: string): string {
   if (isAbsolute(localPath)) {
     throw new Error(`Push target path must stay within the workspace: ${localPath}`);
@@ -63,6 +74,8 @@ export class ProjectPushService {
     fallbackCommitMessage: string,
     agentCommits: CommitDescriptor[] | undefined = undefined,
     topicOverride: string | null = null,
+    preparedConnectors?: ReadonlyMap<number, VcsConnector | undefined>,
+    isIntegrationCurrent?: (integrationId: string) => Promise<boolean>,
   ): Promise<void> {
     const sorted = [...pushTargets].sort((a, b) => a.commitOrder - b.commitOrder);
     const trustedRepoPaths = this.dependencies.workspaceRunner.listTrustedRepoPaths
@@ -71,7 +84,10 @@ export class ProjectPushService {
 
     let dirtyCount = 0;
     let successCount = 0;
+    let pushAttempted = false;
+    const unchangedTargets: ProjectPushTargetRecord[] = [];
     const pushErrors: Array<{ repoKey: string; err: unknown }> = [];
+    const integrationIds = [...new Set(sorted.map((target) => target.integrationId))];
 
     for (const target of sorted) {
       if (trustedRepoPaths !== null && !trustedRepoPaths.has(target.localPath)) {
@@ -103,18 +119,7 @@ export class ProjectPushService {
       }
 
       if (!isDirty) {
-        await this.dependencies.stateStore.saveChangePerRepository(
-          task.taskId,
-          target.repoKey,
-          "",
-          "",
-          "NO_CHANGE",
-          target.integrationId,
-          NO_REVIEW_SYSTEM,
-          0,
-          "",
-        );
-        log.info({ taskId: task.taskId, repoKey: target.repoKey }, "project push target had no changes");
+        unchangedTargets.push(target);
         continue;
       }
 
@@ -122,10 +127,14 @@ export class ProjectPushService {
 
       let vcsConnector: VcsConnector;
       try {
-        vcsConnector = await this.dependencies.resolveVcsConnectorForTarget(
-          target.integrationId,
-          { repoKey: target.repoKey, targetBranch: target.targetBranch },
-        );
+        const connector = preparedConnectors === undefined
+          ? await this.dependencies.resolveVcsConnectorForTarget(
+              target.integrationId,
+              { repoKey: target.repoKey, targetBranch: target.targetBranch },
+            )
+          : preparedConnectors.get(target.id);
+        if (!connector) throw new Error("No VCS connector was available when preparing the checkout");
+        vcsConnector = connector;
       } catch (err) {
         log.warn(
           { taskId: task.taskId, repoKey: target.repoKey, integrationId: target.integrationId, err },
@@ -150,6 +159,15 @@ export class ProjectPushService {
         if (!vcsConnector.pushDirect) {
           throw new Error(`VCS connector for ${reviewSystemLabel} does not implement pushDirect`);
         }
+        if (isIntegrationCurrent !== undefined) {
+          if (!pushAttempted) {
+            const current = await Promise.all(integrationIds.map((id) => isIntegrationCurrent(id).catch(() => false)));
+            if (current.includes(false)) throw new StalePushIntegrationError();
+          } else if (!await isIntegrationCurrent(target.integrationId).catch(() => false)) {
+            throw new Error("Push integration was disabled or reconfigured after the checkout was prepared");
+          }
+        }
+        pushAttempted = true;
         const pushResult = await vcsConnector.pushDirect(
           repoDir,
           ref,
@@ -227,12 +245,29 @@ export class ProjectPushService {
         }
         successCount++;
       } catch (err) {
+        if (err instanceof StalePushIntegrationError) throw err;
         log.error(
           { taskId: task.taskId, repoKey: target.repoKey, err },
           "project push target push failed; continuing with remaining targets",
         );
         pushErrors.push({ repoKey: target.repoKey, err });
       }
+    }
+
+    // A retryable stale cycle must not replace an existing review row.
+    for (const target of unchangedTargets) {
+      await this.dependencies.stateStore.saveChangePerRepository(
+        task.taskId,
+        target.repoKey,
+        "",
+        "",
+        "NO_CHANGE",
+        target.integrationId,
+        NO_REVIEW_SYSTEM,
+        0,
+        "",
+      );
+      log.info({ taskId: task.taskId, repoKey: target.repoKey }, "project push target had no changes");
     }
 
     if (dirtyCount > 0 && successCount === 0 && pushErrors.length > 0) {

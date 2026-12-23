@@ -159,6 +159,9 @@ See [modules/admin.md](modules/admin.md).
 
 ### Workspace — `src/workspace/`
 
+- Coding tasks take Git author and committer identity from each repository's
+  push-target integration. The orchestrator resolves identities before
+  starting the worker; runtime bootstrap only supplies a neutral fallback.
 - `openShellWorkspaceRunner.ts` is the **sole** `WorkspaceRunner`. Per cycle it creates a uniquely named sandbox (`ve-<taskId>-<rand>`), applies the resolved runtime policy, opens the adapter's declared egress, uploads the host workspace (including `.git`, `noGitIgnore: true`) to `/sandbox`, runs the optional post-clone script **inside** the sandbox, execs the agent, downloads the repo back for the coding flow, then destroys sandbox, temporary credential provider, and host directory. Review runs upload only — nothing is downloaded back.
 - `hostGitExecutor.ts` owns all host-side git plumbing (create workspace, clone, fetch/checkout, cherry-pick, `execGit`, trusted-metadata rebuild, destroy). Every invocation goes through `trustedGitArgs` / `trustedGitEnv`.
 - After download, `restoreTrustedRemotes()` validates every recorded root/sub-repository using filesystem operations before rebuilding any `.git` metadata or allowing host Git. Only standalone `.git` directories with a valid, bounded (at most 4 KiB) `HEAD` and local `objects`/`refs` directories that Git would itself recognize (`HEAD` readable, `objects`/`refs` searchable) are accepted, so discovery cannot fall back to a parent repository; shared-repository markers (any `commondir` or `gitdir` entry), gitfiles, symlinks, and missing/bare layouts fail the coding run. It then strips leftover linked-worktree registrations (`.git/worktrees`, e.g. from agent worktree isolation) and rebuilds metadata from each host-recorded, credential-free remote. `listTrustedRepoPaths()` reports the sub-paths VE itself cloned, and `Orchestrator.pushProjectChanges()` refuses to run git in any other directory.

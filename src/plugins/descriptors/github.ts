@@ -4,7 +4,7 @@ import type { ProviderDescriptor } from "../registry.js";
 import { GitHubIssueConnector } from "../../connectors/githubIssueConnector.js";
 import { GitHubPullRequestReviewConnector } from "../../connectors/githubPullRequestReviewConnector.js";
 import { GitHubReviewProvider } from "../../connectors/githubReviewProvider.js";
-import { GitHubVcsConnector } from "../../vcs/githubVcsConnector.js";
+import { GitHubVcsConnector, stripLegacyGitHubAuthorOverrides } from "../../vcs/githubVcsConnector.js";
 import {
   resolveGitHubUrls,
   listGitHubRepositoriesForUser,
@@ -36,8 +36,8 @@ export const githubConfigSchema = z.object({
   oauthClientId: z.string().optional(),
   token: githubTokenSchema,
   targetBranch: z.string().min(1).optional(),
-  gitAuthorName: z.string().min(1).default("Virtual Engineer"),
-  gitAuthorEmail: z.string().min(1).default("ve@virtual-engineer.local"),
+  gitAuthorName: z.string().trim().optional(),
+  gitAuthorEmail: z.string().trim().optional(),
   virtualEngineerUserLogin: z.string().optional(),
   virtualEngineerUserId: z.number().optional(),
   webhookSecret: z.string().min(1).optional(),
@@ -89,6 +89,7 @@ export const githubDescriptor: ProviderDescriptor = {
   name: "GitHub",
   icon: { slug: "github", hex: "181717" },
   configSchema: githubConfigSchema,
+  normalizeStoredConfig: stripLegacyGitHubAuthorOverrides,
   requiredFields: [
     {
       key: "mode",
@@ -141,6 +142,8 @@ export const githubDescriptor: ProviderDescriptor = {
       required: false,
       placeholder: "Auto-generated when empty",
     },
+    { key: "gitAuthorName", label: "Git author name", type: "text", required: false, placeholder: "Use GitHub profile" },
+    { key: "gitAuthorEmail", label: "Git author email", type: "text", required: false, placeholder: "Use GitHub profile or noreply address" },
   ],
   oauth: createGitHubOAuthConfig("github", "GitHub Authentication"),
   createOAuthHandler: (config) => createGitHubDeviceOAuthHandler(config),
