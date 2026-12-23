@@ -67,7 +67,10 @@ export class NodeGitRunner implements GitRunner {
           const safeStdout = sanitizeOutput(stdout, maxBufferBytes);
           const safeStderr = sanitizeOutput(stderr, maxBufferBytes);
           if (!error && forcedReason === undefined) {
-            resolve({ stdout: safeStdout, stderr: safeStderr });
+            resolve({
+              stdout: options.rawStdout ? boundOutput(stdout, maxBufferBytes) : safeStdout,
+              stderr: safeStderr,
+            });
             return;
           }
 
@@ -116,10 +119,13 @@ function numericExitCode(error: ExecFileException | null): number | null {
   return typeof error?.code === "number" ? error.code : null;
 }
 
-function sanitizeOutput(value: string, maxBytes: number): string {
+function boundOutput(value: string, maxBytes: number): string {
   const buffer = Buffer.from(value, "utf8");
-  const bounded = buffer.length <= maxBytes ? value : buffer.subarray(0, maxBytes).toString("utf8");
-  return redactUrls(bounded);
+  return buffer.length <= maxBytes ? value : buffer.subarray(0, maxBytes).toString("utf8");
+}
+
+function sanitizeOutput(value: string, maxBytes: number): string {
+  return redactUrls(boundOutput(value, maxBytes));
 }
 
 function buildErrorMessage(

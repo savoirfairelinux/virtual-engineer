@@ -386,7 +386,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     const project = makeProject();
     const targets = [
       makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs-root", repoKey: "root" }),
-      makePushTarget({ id: 2, commitOrder: 2, localPath: "libs/core", integrationId: "vcs-core", repoKey: "core" }),
+      makePushTarget({ id: 2, commitOrder: 2, localPath: "libs/core", integrationId: "vcs-core", repoKey: "core", targetBranch: "release/next" }),
     ];
     const vcsRoot: VcsConnector = {
       clone: vi.fn(),
@@ -460,7 +460,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     });
     expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-core", {
       repoKey: "core",
-      targetBranch: "main",
+      targetBranch: "release/next",
     });
     // root: Change-Id comes from agentResult.commits[0] ("Iabc"), commitIndex fixed to 0
     expect(stateStore.saveChangePerRepository).toHaveBeenCalledWith(

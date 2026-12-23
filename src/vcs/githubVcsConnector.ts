@@ -1,7 +1,7 @@
 /**
  * GitHubVcsConnector — HTTP-based clone and push for GitHub.
  *
- * Clone uses token in the remote URL; push creates or updates a pull request
+ * Clone uses token in the remote URL; push creates or reuses a pull request
  * via the GitHub REST API. Mirrors the design of GitLabVcsConnector — VE pushes
  * a feature branch, the orchestrator looks up the URL via the PR REST endpoint.
  */
@@ -18,6 +18,7 @@ import { isSameRepository } from "../domain/identifiers.js";
 import { z } from "zod";
 
 const log = getLogger("github-vcs");
+const PULL_REQUEST_TEMPLATE_PATH = ".github/PULL_REQUEST_TEMPLATE.md";
 const branchPullRequestsSchema = z.array(z.object({
   number: z.number().int().positive(),
   html_url: z.url(),
@@ -110,17 +111,10 @@ export class GitHubVcsConnector implements VcsConnector {
       await this.gitRunner.run(["remote", "set-url", "origin", remoteUrl], { cwd: repoDir });
     }
 
-    const subject = (
-      await this.gitRunner.run(["log", "-1", "--pretty=%s"], { cwd: repoDir })
-    ).stdout.trim();
-    const body = (
-      await this.gitRunner.run(["log", "-1", "--pretty=%b"], { cwd: repoDir })
-    ).stdout.trim();
     const pr = await this.createOrFindPullRequest(
+      repoDir,
       ref,
-      this.config.targetBranch ?? "main",
-      subject || `[VE] Push ${ref}`,
-      body
+      this.config.targetBranch ?? "main"
     );
 
     return {
@@ -184,15 +178,14 @@ export class GitHubVcsConnector implements VcsConnector {
   }
 
   private async createOrFindPullRequest(
+    repoDir: string,
     head: string,
-    base: string,
-    title: string,
-    body: string
+    base: string
   ): Promise<GitHubPrShape> {
-    // Try to find existing PR for this head branch first
+    // Only reuse a PR targeting the same base branch.
     const listUrl = `${this.repoApiUrl()}/pulls?state=open&head=${encodeURIComponent(
       `${this.config.owner}:${head}`
-    )}`;
+    )}&base=${encodeURIComponent(base)}`;
     const listResponse = await globalThis.fetch(listUrl, { headers: this.authHeaders() });
     if (listResponse.ok) {
       const existing = (await listResponse.json()) as GitHubPrShape[];
@@ -205,7 +198,13 @@ export class GitHubVcsConnector implements VcsConnector {
       throw new ReviewApiError(listResponse.status, listUrl, errorBody);
     }
 
-    // Create new PR
+    const { stdout: subject } = await this.gitRunner.run(["log", "-1", "--pretty=%s"], { cwd: repoDir });
+    const { stdout: commitBody } = await this.gitRunner.run(["log", "-1", "--pretty=%b"], { cwd: repoDir });
+    const title = subject.trim() || `[VE] Push ${head}`;
+    const summary = stripTrailingCommitMetadata(commitBody);
+    const template = await this.readPullRequestTemplate(repoDir, base);
+    const body = template.trim() ? (summary ? `${summary}\n\n${template}` : template) : summary;
+
     const createUrl = `${this.repoApiUrl()}/pulls`;
     const createResponse = await globalThis.fetch(createUrl, {
       method: "POST",
@@ -223,6 +222,32 @@ export class GitHubVcsConnector implements VcsConnector {
     return pr;
   }
 
+  private async readPullRequestTemplate(repoDir: string, base: string): Promise<string> {
+    // Read the base branch's tree, never the sandbox's HEAD or worktree. Disable
+    // replacement objects and transports (even if a Git object is missing).
+    const options = { cwd: repoDir, env: { GIT_ALLOW_PROTOCOL: "" } };
+    const { stdout: entry } = await this.gitRunner.run([
+      "--no-replace-objects", "ls-tree", "--full-tree", "-z",
+      `refs/remotes/origin/${base}`, "--", PULL_REQUEST_TEMPLATE_PATH,
+    ], options);
+    if (entry === "") return "";
+
+    const [metadata, path] = entry.split("\t");
+    const match = /^(\d{6}) (\w+) ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(metadata ?? "");
+    if (!match || !match[3] || path !== `${PULL_REQUEST_TEMPLATE_PATH}\0`) {
+      throw new Error("Unexpected Git tree entry for the pull request template");
+    }
+    // A symlink is also a blob in Git; only regular files can supply a template.
+    if (match[2] !== "blob" || (match[1] !== "100644" && match[1] !== "100755")) return "";
+
+    // Blob contents are repository data: redaction would rewrite template text
+    // such as "Authorization: n/a" and swallow the lines after it.
+    return (await this.gitRunner.run(
+      ["--no-replace-objects", "cat-file", "blob", match[3]],
+      { ...options, rawStdout: true }
+    )).stdout;
+  }
+
   private authHeaders(): Record<string, string> {
     return {
       Authorization: `Bearer ${this.config.token}`,
@@ -230,6 +255,23 @@ export class GitHubVcsConnector implements VcsConnector {
       "X-GitHub-Api-Version": "2022-11-28",
     };
   }
+}
+
+function stripTrailingCommitMetadata(body: string): string {
+  const lines = body.split(/\r?\n/);
+  while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop();
+
+  // The worker can append trailers without a paragraph break. Only strip
+  // recognized metadata at the end, not the prose that precedes it.
+  const isMetadata = /^(?:(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Refs):[ \t]+\S|Change-Id:[ \t]+I[a-f0-9]+[ \t]*$|(?:GitHub|GitLab|Redmine):[ \t]+(?:#\S+|https?:\/\/\S+)[ \t]*$)/i;
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!;
+    if (line.trim() === "") break;
+    if (isMetadata.test(line)) lines.length = index;
+    else if (!/^[ \t]/.test(line)) break;
+  }
+  while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop();
+  return lines.join("\n");
 }
 
 interface GitHubPrShape {
