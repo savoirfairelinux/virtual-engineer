@@ -5,6 +5,7 @@ import type {
   ExternalChangeId,
   PostedReviewComment,
   PostedReviewCommentInput,
+  ReviewFindingOutcome,
   TaskId,
   ThreadReplyRecordInput,
 } from "../../interfaces.js";
@@ -23,6 +24,7 @@ export interface ReviewDedupStoreApi {
     comments: PostedReviewCommentInput[]
   ): Promise<void>;
   markReviewCommentResolved(id: number): Promise<void>;
+  getReviewFindingOutcomes(projectId: string, limit?: number): Promise<ReviewFindingOutcome[]>;
   getHandledThreadReplyHashes(taskId: TaskId): Promise<Set<string>>;
   markThreadReplyPosted(
     taskId: TaskId,
@@ -123,6 +125,24 @@ export function createReviewDedupStore(context: ReviewDedupStoreContext): Review
     return Promise.resolve();
   }
 
+  function getReviewFindingOutcomes(projectId: string, limit = 2000): Promise<ReviewFindingOutcome[]> {
+    // A cycle created after the finding reassessed it; the posting cycle's row predates its findings.
+    const rows = raw.prepare(
+      `SELECT p.message AS message, p.resolved AS resolved,
+              EXISTS (SELECT 1 FROM agent_cycles c WHERE c.task_id = p.task_id AND c.created_at > p.created_at) AS later
+         FROM posted_review_comments p
+         JOIN tasks t ON t.task_id = p.task_id
+        WHERE t.project_id = ?
+        ORDER BY p.id DESC
+        LIMIT ?`
+    ).all(projectId, limit) as Array<{ message: string; resolved: number; later: number }>;
+    return Promise.resolve(rows.map((row) => ({
+      message: row.message,
+      fixed: row.resolved === 1,
+      assessed: row.resolved === 1 || row.later === 1,
+    })));
+  }
+
   async function getHandledThreadReplyHashes(taskId: TaskId): Promise<Set<string>> {
     const rows = await db.query.reviewThreadReplies.findMany({
       where: eq(reviewThreadReplies.taskId, taskId),
@@ -160,6 +180,7 @@ export function createReviewDedupStore(context: ReviewDedupStoreContext): Review
     getPostedReviewComments,
     markReviewCommentsPosted,
     markReviewCommentResolved,
+    getReviewFindingOutcomes,
     getHandledThreadReplyHashes,
     markThreadReplyPosted,
   };

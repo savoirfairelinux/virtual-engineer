@@ -1030,6 +1030,15 @@ export interface ThreadReply {
 }
 
 /** A persisted record of an inline review comment VE has already posted on a change. */
+/** A finding VE posted on one of a project's reviews, with what later reviews made of it. */
+export interface ReviewFindingOutcome {
+  message: string;
+  /** A later review cycle ran on the change after the finding was posted. */
+  assessed: boolean;
+  /** VE verified the finding fixed. */
+  fixed: boolean;
+}
+
 export interface PostedReviewComment {
   id: number;
   taskId: TaskId;
@@ -1727,6 +1736,8 @@ export interface StateStore {
   ): Promise<void>;
   /** Mark a previously-posted comment thread as resolved. */
   markReviewCommentResolved(id: number): Promise<void>;
+  /** Outcomes of the findings VE posted on a project's reviews, newest first. */
+  getReviewFindingOutcomes(projectId: string, limit?: number): Promise<ReviewFindingOutcome[]>;
 
   // Thread-reply deduplication (VE-as-reviewer side; integration-agnostic)
   /** Handled-message hashes for every reply VE has already posted on this task. */

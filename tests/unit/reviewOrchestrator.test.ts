@@ -1836,6 +1836,38 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     });
   });
 
+  it("weights hosted system context by the outcomes of earlier findings, never Gerrit's", async () => {
+    const outcomes = [1, 2, 3].map((n) => ({ message: `Breaks cli-tools/run.sh:${n}`, assessed: true, fixed: n !== 3 }));
+    const run = async (kind: "github" | "gerrit") => {
+      const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+      const mocks = makeMocks(initial);
+      mocks.store.getProjectReviewConfig = vi.fn(async () => ({
+        integrationId: "gerrit-1",
+        repos: ["p"],
+        assignmentMode: "manual" as const,
+        systemContext: { enabled: true, include: [], exclude: [] },
+      }));
+      const getReviewFindingOutcomes = vi.fn(async () => outcomes);
+      (mocks.store as unknown as Record<string, unknown>)["getReviewFindingOutcomes"] = getReviewFindingOutcomes;
+      const { runner } = makeWorkspaceRunner(kind === "github" ? hostedOutput([]) : undefined);
+      if (kind === "github") {
+        const postReviewOverview = vi.fn(async () => ({ findings: [], remoteId: "1", advisoryOnly: false }));
+        mocks.provider = { ...mocks.provider, kind: "github", postReviewOverview };
+      }
+      await new ReviewOrchestrator(makeDeps(mocks, runner, { listSystemRepositories: vi.fn(async () => ["p", "cli-tools"]) }))
+        .runReview(initial.taskId);
+      const savedCycle = (mocks.store.saveAgentCycle as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[2] as { agentEvents: Array<{ type: string; data: unknown }> };
+      return { getReviewFindingOutcomes, prepared: savedCycle.agentEvents.find((event) => event.type === "review.context_prepared") };
+    };
+
+    const hosted = await run("github");
+    expect(hosted.getReviewFindingOutcomes).toHaveBeenCalledWith("proj-1");
+    expect(hosted.prepared?.data).toMatchObject({ feedback: [{ repo: "cli-tools", assessed: 3, fixed: 2, weight: 1.1 }] });
+    const gerrit = await run("gerrit");
+    expect(gerrit.getReviewFindingOutcomes).not.toHaveBeenCalled();
+    expect(gerrit.prepared?.data).not.toHaveProperty("feedback");
+  });
+
   it("leaves the workspace and prompt unchanged when system context is off", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
     const mocks = makeMocks(initial);

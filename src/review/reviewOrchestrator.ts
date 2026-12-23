@@ -47,6 +47,7 @@ import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoor
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { isReviewBranchSelected } from "../domain/reviewRepository.js";
 import { planSystemContext, prepareSystemContext, resolveSystemBranches, type SystemContextPlan } from "./systemContext/prepare.js";
+import { summarizeSystemFeedback, type RepoFeedback } from "./systemContext/feedback.js";
 import { loadCitationSources, verifySystemCitations, type CitationSources } from "./systemContext/citations.js";
 import type { SystemMap } from "./systemContext/registry.js";
 
@@ -161,6 +162,7 @@ export interface ReviewOrchestratorDeps {
     | "markThreadReplyPosted"
   > & {
     getProjectReviewConfig(projectId: ProjectRecord["id"]): Promise<ProjectReviewConfig | null>;
+    getReviewFindingOutcomes?: StateStore["getReviewFindingOutcomes"];
   };
   reviewProvider: ReviewProvider;
   /** Gerrit integration ID — used to look up the project via the review_target table. */
@@ -1823,7 +1825,28 @@ export class ReviewOrchestrator {
       buildCloneTarget: this.deps.buildCloneTarget,
     });
     if (plan.targets.length === 0) return undefined;
-    return resolveSystemBranches(plan, details.targetBranch, this.deps.listSystemBranches);
+    const resolved = await resolveSystemBranches(plan, details.targetBranch, this.deps.listSystemBranches);
+    const feedback = await this.loadSystemFeedback(projectId, [details.project, ...plan.targets.map((target) => target.repoKey)]);
+    return feedback === undefined ? resolved : { ...resolved, feedback };
+  }
+
+  /**
+   * Outcomes of earlier findings per system repository they cite. Only hosted reviews reassess
+   * prior findings, so other providers have no outcome to learn from.
+   */
+  private async loadSystemFeedback(
+    projectId: ProjectRecord["id"],
+    repoKeys: readonly string[],
+  ): Promise<ReadonlyMap<string, RepoFeedback> | undefined> {
+    const kind = this.deps.reviewProvider.kind;
+    if ((kind !== "github" && kind !== "gitlab") || this.deps.stateStore.getReviewFindingOutcomes === undefined) return undefined;
+    try {
+      const feedback = summarizeSystemFeedback(await this.deps.stateStore.getReviewFindingOutcomes(projectId), repoKeys);
+      return feedback.size > 0 ? feedback : undefined;
+    } catch (err) {
+      log.warn({ err, projectId }, "failed to read review finding outcomes; ranking without feedback");
+      return undefined;
+    }
   }
 
   private withAbortSignal<T>(operation: Promise<T>, signal: AbortSignal, timeoutError: Error): Promise<T> {

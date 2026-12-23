@@ -213,9 +213,16 @@ export async function buildBrief(input: {
   repos: readonly SystemRepoDir[];
   members: ReadonlyArray<{ key: string; branch?: string | undefined; commit?: string | undefined }>;
   readText: (path: string) => Promise<string>;
+  /** Weight of a repository's evidence from the outcomes of earlier findings citing it (1 = neutral). */
+  repoWeight?: ((repo: string) => number) | undefined;
 }): Promise<BriefItem[]> {
   const items: BriefItem[] = [];
   const dirOf = new Map(input.repos.map((repo) => [repo.key, repo.dir]));
+  const weightOf = (repos: Iterable<string>): number => {
+    let weight = 0;
+    for (const repo of repos) weight = Math.max(weight, input.repoWeight?.(repo) ?? 1);
+    return weight === 0 ? 1 : weight;
+  };
   const revisionOf = (repo: string): string => {
     const member = input.members.find((candidate) => candidate.key === repo);
     if (member?.branch !== undefined && member.branch !== "") return `branch \`${member.branch}\``;
@@ -256,7 +263,7 @@ export async function buildBrief(input: {
     items.push({
       kind: "templated-path",
       // The rarer, the more specific: one other repository writing the path its own way is a strong lead.
-      score: 450 - 30 * Math.min(repos, 5),
+      score: (450 - 30 * Math.min(repos, 5)) * weightOf(evidence.map((entry) => entry.repo)),
       title: `\`${path.text}\` is also written by ${repos === 1 ? "another repository" : `${repos} other repositories`}`,
       origin: path.origin,
       evidence,
@@ -273,7 +280,8 @@ export async function buildBrief(input: {
     const changeDefines = changedLinesWith(input.changedFiles, contract.name).some((line) => definesPattern(contract.name).test(line));
     const paired = others.some((occurrence) => occurrence.role === (changeDefines ? "uses" : "defines"));
     const link = Math.max(...others.map((occurrence) => weights.get(occurrence.repo) ?? 0));
-    const score = contractScore(contract, input.reviewedRepo) * (paired ? 1.5 : 1) * (1 + Math.log2(1 + link) / 4);
+    const score = contractScore(contract, input.reviewedRepo) * (paired ? 1.5 : 1) * (1 + Math.log2(1 + link) / 4) *
+      weightOf(others.map((occurrence) => occurrence.repo));
     const ordered = [
       ...others.filter((occurrence) => occurrence.role === "defines"),
       ...others.filter((occurrence) => occurrence.role === "uses"),

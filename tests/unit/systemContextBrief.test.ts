@@ -117,6 +117,29 @@ describe("buildBrief", () => {
   });
 });
 
+describe("buildBrief feedback weighting", () => {
+  it("reorders contracts by the outcomes of earlier findings citing their repositories", async () => {
+    const root = await tree({ "a/x": "", "b/x": "" });
+    const build = (repoWeight?: (repo: string) => number) => buildBrief({
+      reviewedRepo: "s/ansible",
+      changedFiles: [added("defaults/main.yml", "first_var: 1", "second_var: 2")],
+      contracts: [
+        contract("first_var", "added", [{ repo: "s/a", path: "x", line: 1, role: "uses" }]),
+        contract("second_var", "added", [{ repo: "s/b", path: "x", line: 1, role: "uses" }]),
+      ],
+      edges: [],
+      repos: [{ key: "s/a", dir: join(root, "a") }, { key: "s/b", dir: join(root, "b") }],
+      members: [{ key: "s/a" }, { key: "s/b" }],
+      readText,
+      repoWeight,
+    });
+
+    expect((await build()).map((item) => item.title.split(" ")[0])).toEqual(["`first_var`", "`second_var`"]);
+    expect((await build((repo) => (repo === "s/a" ? 0.6 : 1.4))).map((item) => item.title.split(" ")[0]))
+      .toEqual(["`second_var`", "`first_var`"]);
+  });
+});
+
 describe("buildBriefPromptSection", () => {
   it("keeps the most relevant items within the budget, dropping snippets before items", () => {
     const item = (title: string, score: number): BriefItem => ({

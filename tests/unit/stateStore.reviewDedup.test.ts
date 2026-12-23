@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { SqliteStateStore } from "../../src/state/stateStore.js";
-import { makeTaskId, makeTicketId, makeExternalChangeId } from "../../src/interfaces.js";
+import { makeTaskId, makeTicketId, makeExternalChangeId, makeProjectId } from "../../src/interfaces.js";
 import { randomUUID } from "crypto";
 import { tempDatabasePath } from "./helpers/tempDatabase.js";
 
@@ -34,6 +34,37 @@ describe("SqliteStateStore — review dedup", () => {
       expect(after.has("comment-abc")).toBe(true);
       expect(after.has("comment-def")).toBe(true);
       expect(after.has("comment-xyz")).toBe(false);
+    });
+  });
+
+  describe("review finding outcomes", () => {
+    it("reports per project whether a later cycle reassessed each finding and whether it was fixed", async () => {
+      const raw = (store as unknown as { raw: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).raw;
+      const changeId = makeExternalChangeId("owner/repo#1");
+      const reviewed = makeTaskId(randomUUID());
+      const pending = makeTaskId(randomUUID());
+      const otherProject = makeTaskId(randomUUID());
+      await store.createTask(reviewed, makeTicketId("r1"), undefined, undefined, undefined, undefined, undefined, undefined, makeProjectId("p1"));
+      await store.createTask(pending, makeTicketId("r2"), undefined, undefined, undefined, undefined, undefined, undefined, makeProjectId("p1"));
+      await store.createTask(otherProject, makeTicketId("r3"), undefined, undefined, undefined, undefined, undefined, undefined, makeProjectId("p2"));
+      const finding = (hash: string) => ({ commentHash: hash, file: "a", line: 1, message: `finding ${hash}`, severity: "warning" });
+      await store.markReviewCommentsPosted(reviewed, changeId, [finding("fixed"), finding("open")]);
+      await store.markReviewCommentsPosted(pending, changeId, [finding("new")]);
+      await store.markReviewCommentsPosted(otherProject, changeId, [finding("elsewhere")]);
+      const cycle = { status: "success" as const, modifiedFiles: [], summary: "", agentLogs: "", metadata: {} };
+      await store.saveAgentCycle(reviewed, 2, cycle);
+      raw.prepare("UPDATE posted_review_comments SET created_at = created_at - 60").run();
+      raw.prepare("UPDATE agent_cycles SET created_at = created_at - 120 WHERE task_id = ?").run(pending);
+      const [fixed] = (await store.getPostedReviewComments(reviewed)).filter((comment) => comment.commentHash === "fixed");
+      await store.markReviewCommentResolved(fixed!.id);
+
+      const outcomes = await store.getReviewFindingOutcomes("p1");
+
+      expect(outcomes).toEqual([
+        { message: "finding new", assessed: false, fixed: false },
+        { message: "finding open", assessed: true, fixed: false },
+        { message: "finding fixed", assessed: true, fixed: true },
+      ]);
     });
   });
 

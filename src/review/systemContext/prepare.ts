@@ -25,6 +25,7 @@ import {
   type SystemMember,
   type SystemRepoSelection,
 } from "./registry.js";
+import { feedbackWeight, type RepoFeedback } from "./feedback.js";
 import { BRIEF_FILE, buildBrief, buildBriefPromptSection, renderBrief, type BriefItem } from "./brief.js";
 import {
   addedLineKeys,
@@ -60,6 +61,8 @@ export interface SystemContextPlan {
   revisionSources: Record<string, string>;
   /** Branches of each target, when the forge listed them; set by {@link resolveSystemBranches}. */
   branchLists?: Record<string, readonly string[]> | undefined;
+  /** Outcomes of earlier findings citing each target, from {@link summarizeSystemFeedback}. */
+  feedback?: ReadonlyMap<string, RepoFeedback> | undefined;
 }
 
 export function planSystemContext(input: {
@@ -231,6 +234,7 @@ export async function prepareSystemContext(input: {
       repos,
       members,
       readText,
+      repoWeight: (repo) => feedbackWeight(input.plan.feedback?.get(repo)),
     })
     : [];
   const map: SystemMap = {
@@ -276,6 +280,15 @@ export async function prepareSystemContext(input: {
       crossRepoContracts: contracts.filter((contract) => contract.repos.some((repo) => repo !== input.details.project)).length,
       brief: Object.fromEntries(["missing-path", "templated-path", "contract", "path-reference"]
         .map((kind) => [kind, brief.filter((item) => item.kind === kind).length])),
+      ...(input.plan.feedback !== undefined && input.plan.feedback.size > 0
+        ? {
+            feedback: [...input.plan.feedback].map(([repo, entry]) => ({
+              repo,
+              ...entry,
+              weight: Number(feedbackWeight(entry).toFixed(2)),
+            })),
+          }
+        : {}),
     },
   };
 }
