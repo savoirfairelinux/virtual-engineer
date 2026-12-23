@@ -412,9 +412,11 @@ describe("AgentFormModal MCP servers", () => {
   });
 
   it.each([
-    { enabled: false, codingAccess: "read" as const },
-    { enabled: true, codingAccess: "none" as const },
-  ])("preserves unavailable selections on an unrelated edit: %j", async (availability) => {
+    { enabled: false, codingAccess: "read" as const, remove: false },
+    { enabled: true, codingAccess: "none" as const, remove: false },
+    { enabled: false, codingAccess: "read" as const, remove: true },
+    { enabled: true, codingAccess: "none" as const, remove: true },
+  ])("lets admins remove an unavailable binding without changing others: %j", async ({ remove, ...availability }) => {
     const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     render(<AgentFormModal
@@ -422,24 +424,29 @@ describe("AgentFormModal MCP servers", () => {
         id: "agent-1", name: "Coder", type: "coding", integrationId: "copilot-cached",
         enabled: true, maxConcurrent: 1, model: null, reviewStrategy: "ve_direct",
         systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
-        mcpServers: [{ id: "mcp-tracker", allowWrite: false }],
+        mcpServers: [{ id: "mcp-tracker", allowWrite: false }, { id: "mcp-other", allowWrite: true }],
         modelConfig: {}, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
       }}
       integrations={[cachedCopilotIntegration]}
       plugins={[copilotPlugin]}
       prompts={prompts}
-      mcpServerOptions={[{
-        id: "mcp-tracker", name: "tracker", description: "", tools: [],
+      mcpServerOptions={["tracker", "other"].map((name) => ({
+        id: `mcp-${name}`, name, description: "", tools: [],
         reviewAccess: "read", ...availability,
-      }]}
+      }))}
       onClose={vi.fn()}
       onSaved={vi.fn()}
     />);
+    if (remove) {
+      fireEvent.click(screen.getByRole("checkbox", { name: "Use MCP server tracker" }));
+      expect(screen.queryByRole("checkbox", { name: "Use MCP server tracker" })).toBeNull();
+    }
     fireEvent.change(screen.getByRole("textbox", { name: /Name/ }), { target: { value: "Renamed" } });
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
     const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>;
-    expect(body).not.toHaveProperty("mcpServers");
+    if (remove) expect(body["mcpServers"]).toEqual([{ id: "mcp-other", allowWrite: true }]);
+    else expect(body).not.toHaveProperty("mcpServers");
   });
 
   it("offers the servers open to the agent type and saves the selection with its write unlock", async () => {

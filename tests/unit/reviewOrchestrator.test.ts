@@ -1764,29 +1764,36 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     expect(runner.destroyWorkspace).toHaveBeenCalledOnce();
   });
 
-  it("passes the review agent's MCP servers to the workspace input", async () => {
+  it("uses the current MCP servers after a queued review acquires its slot", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
     const mocks = makeMocks(initial);
     const { runner } = makeWorkspaceRunner();
     const mcpServers = [{ name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search"] }];
+    const resolveMcpServers = vi.fn(async () => mcpServers);
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
       concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
-      mcpServers,
+      resolveMcpServers,
       model: undefined,
       token: "gh_test_token",
       systemPrompt: "You are a code reviewer.",
       instructionsPrompt: "Review the code changes.",
     }));
 
-    await new ReviewOrchestrator(makeDeps(mocks, runner, { resolveAgentForProject })).runReview(initial.taskId);
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(async () => {
+        expect(resolveMcpServers).not.toHaveBeenCalled();
+        resolveMcpServers.mockResolvedValue([]);
+        return {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+      }),
+      release: vi.fn(),
+    };
+    await new ReviewOrchestrator(makeDeps(mocks, runner, { resolveAgentForProject, concurrencyTracker })).runReview(initial.taskId);
 
-    expect(runner.runReviewInDocker).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ mcpServers }),
-      expect.anything(),
-    );
+    expect(resolveMcpServers).toHaveBeenCalledOnce();
+    expect(runner.runReviewInDocker).toHaveBeenCalledOnce();
+    expect(runner.runReviewInDocker.mock.calls[0]?.[1]).not.toHaveProperty("mcpServers");
   });
 
   it("propagates native review strategy to the Docker workspace input", async () => {
@@ -3712,6 +3719,9 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
       return rawReview([]);
     });
     const queue: Array<() => void> = [];
+    const trackerServer = { name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search", "update"] };
+    const resolveMcpServers = vi.fn(async () => [{ ...trackerServer, tools: ["search"] }])
+      .mockResolvedValueOnce([trackerServer]);
     let held = 0;
     const concurrencyTracker = {
       acquireWhenAvailable: vi.fn(() => {
@@ -3729,8 +3739,12 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
       }),
     };
 
+    const resolveDeepAgent = deepAgent().resolveAgentForProject!;
     await new ReviewOrchestrator(makeDeps(mocks, runner, {
-      ...deepAgent(),
+      resolveAgentForProject: async (project) => {
+        const runtime = await resolveDeepAgent(project);
+        return runtime === null ? null : { ...runtime, resolveMcpServers };
+      },
       concurrencyTracker: concurrencyTracker as never,
     })).runReview(initial.taskId);
 
@@ -3739,6 +3753,12 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(runner.applyPriorPatchset).toHaveBeenCalledOnce();
     expect(forkReviewWorkspace).toHaveBeenCalledTimes(6);
     expect(runner.runReviewInDocker).toHaveBeenCalledTimes(6);
+    expect(resolveMcpServers).toHaveBeenCalledTimes(6);
+    const [, initialInput] = runner.runReviewInDocker.mock.calls[0]!;
+    expect(initialInput).toMatchObject({ mcpServers: [trackerServer] });
+    for (const [, input] of runner.runReviewInDocker.mock.calls.slice(1)) {
+      expect(input).toMatchObject({ mcpServers: [{ ...trackerServer, tools: ["search"] }] });
+    }
     expect(seen.handles).not.toContain(handle);
     expect(runner.destroyWorkspace).toHaveBeenCalledTimes(7);
     expect(seen.maxActive).toBe(1);

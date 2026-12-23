@@ -151,11 +151,13 @@ export const MCP_SERVER_AGENT_PROVIDERS: readonly string[] = ["copilot", "claude
  * Validate an agent's MCP server selections against the servers and the
  * agent's configuration. Each server must exist and grant the agent type at
  * least read access, and write access when the selection unlocks writes.
+ * Unchanged bindings can be retained when editing other selections.
  */
 export async function validateAgentMcpServers(
   selections: readonly AgentMcpServerBinding[],
   agent: { type: AgentType; provider: string | null; nativeReview: boolean },
-  getServer: (id: string) => Promise<Pick<McpServerRecord, "name" | "codingAccess" | "reviewAccess"> | null>,
+  getServer: (id: string) => Promise<Pick<McpServerRecord, "name" | "enabled" | "codingAccess" | "reviewAccess"> | null>,
+  existingSelections: readonly AgentMcpServerBinding[] = [],
 ): Promise<AgentMcpServerBinding[]> {
   if (selections.length === 0) return [];
   if (agent.provider === null || !MCP_SERVER_AGENT_PROVIDERS.includes(agent.provider)) {
@@ -169,8 +171,14 @@ export async function validateAgentMcpServers(
       throw new McpServerConfigError(`MCP server '${selection.mcpServerId}' is selected twice`);
     }
     seen.add(selection.mcpServerId);
+    if (existingSelections.some(({ mcpServerId, allowWrite }) =>
+      mcpServerId === selection.mcpServerId && allowWrite === selection.allowWrite)) {
+      result.push(selection);
+      continue;
+    }
     const server = await getServer(selection.mcpServerId);
     if (server === null) throw new McpServerConfigError(`MCP server '${selection.mcpServerId}' not found`);
+    if (!server.enabled) throw new McpServerConfigError(`MCP server '${server.name}' is disabled`);
     const ceiling = mcpServerCeiling(server, agent.type);
     if (ceiling === "none") {
       throw new McpServerConfigError(`MCP server '${server.name}' is not available to ${agent.type} agents`);

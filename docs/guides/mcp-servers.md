@@ -24,4 +24,6 @@ The agent's prompt names the selected servers and their tools. Projects use the 
 
 ## What changes when you edit a server
 
-Runs pick up the current server settings when they start. Disabling a server, closing it to an agent type, or removing a tool takes effect on the next run of every agent that selected it; lowering a ceiling from write to read relocks write tools even for agents that allowed them. Deleting a server removes it from every agent.
+Runs pick up the current server settings when they start. For reviews, this includes each separate deep-review stage, even if it was already queued. Disabling a server, closing it to an agent type, or removing a tool takes effect on the next run of every agent that selected it; lowering a ceiling from write to read relocks write tools even for agents that allowed them.
+
+Unavailable selections stay visible in the agent editor. Uncheck one to remove the binding and prevent it from taking effect again if the server is reopened. Deleting a server removes it from every agent.

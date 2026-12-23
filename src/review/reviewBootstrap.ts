@@ -331,7 +331,7 @@ async function resolveReviewAgentForProject(
   concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
   reviewStrategy: ReviewStrategy;
   reviewDepth: ReviewDepth;
-  mcpServers: ResolvedMcpServer[];
+  resolveMcpServers?: () => Promise<ResolvedMcpServer[]>;
   reviewCodeTools: ReviewCodeTool[];
   model: string | undefined;
   token: string;
@@ -447,16 +447,15 @@ async function resolveReviewAgentForProject(
     }
 
     const getAgentMcpServers = store.getAgentMcpServers?.bind(store);
-    const mcpServers = getAgentMcpServers === undefined
-      ? []
-      : await resolveAgentMcpServers({ getAgentMcpServers }, { id: agent.id, type: "review" }, getConfig().adminAuthSecret);
 
     return {
       adapter,
       concurrency: { integrationKey: agent.integrationId, perIntegration: Math.max(1, Math.floor(agent.maxConcurrent)) },
       reviewStrategy: strategyConfig.reviewStrategy,
       reviewDepth: strategyConfig.reviewDepth,
-      mcpServers,
+      ...(getAgentMcpServers !== undefined && strategyConfig.reviewStrategy === "ve_direct"
+        ? { resolveMcpServers: () => resolveAgentMcpServers({ getAgentMcpServers }, { id: agent.id, type: "review" }, getConfig().adminAuthSecret) }
+        : {}),
       reviewCodeTools: strategyConfig.reviewCodeTools,
       model: resolvedModel,
       token,

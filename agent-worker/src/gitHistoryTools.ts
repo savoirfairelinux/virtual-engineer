@@ -97,12 +97,16 @@ async function shallowBoundaryExclusions(
   }
   const exclusions: string[] = [];
   for (const hash of roots.trim().split(/\s+/).filter(Boolean)) {
-    const commit = await git(['cat-file', '-p', hash]);
-    const headerEnd = commit.indexOf('\n\n');
-    if (headerEnd < 0) throw new Error(`Cannot inspect commit headers for ${hash}`);
-    if (/^parent [a-f0-9]+$/m.test(commit.slice(0, headerEnd))) exclusions.push(`^${hash}`);
+    if (await hasRecordedParent(git, hash)) exclusions.push(`^${hash}`);
   }
   return exclusions;
+}
+
+async function hasRecordedParent(git: (args: string[]) => Promise<string>, hash: string): Promise<boolean> {
+  const commit = await git(['cat-file', '-p', hash]);
+  const headerEnd = commit.indexOf('\n\n');
+  if (headerEnd < 0) throw new Error(`Cannot inspect commit headers for ${hash}`);
+  return /^parent [a-f0-9]+$/m.test(commit.slice(0, headerEnd));
 }
 
 export async function runGitTool(
@@ -128,7 +132,13 @@ export async function runGitTool(
       const path = stringArg(args, 'path');
       const pathArgs = path === undefined ? [] : ['--', repositoryPath(repoPath, path)];
       const showRevision = revision.startsWith('HEAD') ? `${historyRef}${revision.slice('HEAD'.length)}` : revision;
-      return await git(['show', '--stat', '--patch', '--format=fuller', showRevision, ...pathArgs]);
+      const hash = (await git(['rev-parse', '--verify', `${showRevision}^{commit}`])).trim();
+      if ((await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true'
+        && (await git(['rev-list', '--parents', '-n1', hash])).trim() === hash
+        && await hasRecordedParent(git, hash)) {
+        throw new ToolInputError(`Cannot show a patch for commit ${hash}: parent history is unavailable in this shallow checkout.`);
+      }
+      return await git(['show', '--stat', '--patch', '--format=fuller', hash, ...pathArgs]);
     }
     case 'git_blame': {
       const path = repositoryPath(repoPath, stringArg(args, 'path', true));

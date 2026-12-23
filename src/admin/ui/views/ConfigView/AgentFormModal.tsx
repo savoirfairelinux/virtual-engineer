@@ -136,6 +136,8 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
     provider: selectedProvider,
     reviewStrategy: form.reviewStrategy,
   });
+  const unavailableMcpServers = mcpServerOptions?.filter((server) =>
+    mcpSelections.some(({ id }) => id === server.id) && !offeredMcpServers.includes(server)) ?? [];
 
   const discoverModels = async (integrationId: string): Promise<void> => {
     const requestId = ++modelsRequestId.current;
@@ -295,7 +297,9 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         }),
         maxConcurrent: isNaN(maxConcurrent) ? 1 : maxConcurrent,
         ...(mcpServerOptions !== undefined && (!isEdit || selectionsChanged || contextChanged)
-          ? { mcpServers: mcpSelectionsForSave(mcpSelections, offeredMcpServers, normalizedForm.type) }
+          ? { mcpServers: isEdit && !contextChanged
+              ? mcpSelections
+              : mcpSelectionsForSave(mcpSelections, offeredMcpServers, normalizedForm.type) }
           : {}),
         systemPromptId: normalizedForm.systemPromptId,
         instructionsPromptId: normalizedForm.instructionsPromptId,
@@ -369,7 +373,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
           </Field>
         )}
 
-        {offeredMcpServers.length > 0 && (
+        {(offeredMcpServers.length > 0 || unavailableMcpServers.length > 0) && (
           <Field label="MCP servers" hint="Tools this agent may call. Write tools stay locked unless allowed here.">
             <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
               {offeredMcpServers.map((server) => {
@@ -411,6 +415,17 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
                   </div>
                 );
               })}
+              {unavailableMcpServers.map((server) => (
+                <label key={server.id} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                  <input
+                    type="checkbox"
+                    aria-label={`Use MCP server ${server.name}`}
+                    checked
+                    onChange={() => setMcpSelections((prev) => prev.filter(({ id }) => id !== server.id))}
+                  />
+                  <span>{server.name} <span style={{ color: "var(--text-faint)" }}>· Unavailable (uncheck to remove)</span></span>
+                </label>
+              ))}
             </div>
           </Field>
         )}

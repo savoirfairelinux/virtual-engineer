@@ -434,14 +434,16 @@ async function normalizeAgentMcpServers(
 ): Promise<AgentMcpServerBinding[] | undefined> {
   if (input.requested === undefined && input.revalidateStoredSelections !== true) return undefined;
   const store = deps.mcpServerStore;
+  const existingSelections = input.agentId !== null ? await agentMcpSelections(deps, input.agentId) : [];
   const selections = input.requested !== undefined
     ? input.requested.map((item) => ({ mcpServerId: item.id, allowWrite: item.allowWrite }))
-    : input.agentId !== null ? await agentMcpSelections(deps, input.agentId) : [];
+    : existingSelections;
   if (selections.length > 0 && !store) throw new McpServerConfigError("MCP server store not available");
   const validated = await validateAgentMcpServers(
     selections,
     { type: input.type, provider: input.provider, nativeReview: input.type === "review" && input.reviewStrategy !== "ve_direct" },
     (id) => store?.getMcpServerById(id) ?? Promise.resolve(null),
+    input.revalidateStoredSelections === true ? [] : existingSelections,
   );
   return validated;
 }
@@ -982,11 +984,9 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
       const mcpServers = await normalizeAgentMcpServers(deps, {
         agentId: id,
         requested: parsed.data.mcpServers,
-        revalidateStoredSelections: parsed.data.mcpServers === undefined && (
-          prospectiveType !== existing.type
+        revalidateStoredSelections: prospectiveType !== existing.type
           || prospectiveIntegrationId !== existing.integrationId
-          || strategyConfig.reviewStrategy !== resolveReviewStrategy(existingConfig)
-        ),
+          || strategyConfig.reviewStrategy !== resolveReviewStrategy(existingConfig),
         type: prospectiveType,
         provider,
         reviewStrategy: strategyConfig.reviewStrategy,

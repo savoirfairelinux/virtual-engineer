@@ -203,6 +203,7 @@ describe("git history tools", () => {
       writeFileSync(join(source, "other.txt"), "unrelated\n");
       gitAt("add", ".");
       gitAt("commit", "-qm", "shallow boundary");
+      const boundary = gitAt("rev-parse", "HEAD").trim();
       for (let index = 0; index < 6; index++) {
         writeFileSync(join(source, "new.txt"), `change ${index}\n`);
         writeFileSync(join(source, "old.txt"), `old marker\n${index % 2 === 0 ? "alternate marker\n" : ""}`);
@@ -228,6 +229,11 @@ describe("git history tools", () => {
       expect(await runGitTool(shallow, "git_search_history", { text: "old marker", path: "old.txt" }))
         .toMatch(/No commit.*retained history/i);
       expect(await runGitTool(shallow, "git_log", {})).toContain("shallow boundary");
+      await expect(runGitTool(shallow, "git_show", { commit: boundary.slice(0, 12) }))
+        .rejects.toThrow(/parent history is unavailable/i);
+      await expect(runGitTool(shallow, "git_show", { commit: "HEAD~7", path: "other.txt" }))
+        .rejects.toThrow(/parent history is unavailable/i);
+      expect(await runGitTool(shallow, "git_show", { commit: root })).toContain("+independent marker");
       const recent = await runGitTool(shallow, "git_log", { path: "old.txt", max_count: 5 });
       expect(recent).toContain("new file change 1");
       expect(recent).not.toContain("new file change 0");

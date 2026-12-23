@@ -66,6 +66,9 @@ Tool calls and permission decisions are recorded into `agent_cycles.agent_events
 - Project remote skill source configuration (`SKILL_SOURCES_JSON`, `SSH_AUTH_SOCK`, `GIT_SSH_COMMAND`, private-key paths) is not passed into the sandbox — fetched skill sources are staged host-side before upload instead (see **External Skills** below), so only the resulting files, never the fetch credentials, reach the sandbox.
 - Copilot sets `workingDirectory` and Claude sets `cwd` to the sandbox repository directory (`process.cwd()` in the worker). Copilot keeps `enableConfigDiscovery=true`, so the CLI discovers repository skills and repository MCP configuration natively; Claude loads user/project settings and all native skills and keeps `strictMcpConfig=true`, so only VE-provided MCP servers are accepted.
 
+`git_show` reports unavailable parent history instead of displaying an empty-tree
+diff for an artificial shallow boundary. Genuine root commits still show a patch.
+
 ## Git Hardening (agent-worker)
 
 **Scope**: this covers the git commands *the worker itself* invokes (commit collection, Change-Id injection, squash). It does **not** cover git processes spawned by the provider CLIs: Copilot, Claude, Aider, Goose, Codex, Gemini, OpenCode, and Cursor are launched with their backend API keys in the environment (see the per-provider allowlists in `agent-worker/src/providers/*.ts`), and the git children they spawn for their own edit/commit tools inherit that environment. Giving those a credential-free git boundary would require a PATH shim and is not implemented.

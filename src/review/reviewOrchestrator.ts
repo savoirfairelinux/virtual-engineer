@@ -184,8 +184,8 @@ export interface ReviewOrchestratorDeps {
     reviewStrategy: import("../interfaces.js").ReviewStrategy;
     /** `deep` runs the staged pipeline; absent means a standard single run. */
     reviewDepth?: import("../interfaces.js").ReviewDepth | undefined;
-    /** MCP servers the review agent selected, prepared in each review sandbox. */
-    mcpServers?: import("../domain/mcpServers.js").ResolvedMcpServer[] | undefined;
+    /** Resolve current MCP permissions and headers just before each sandbox launch. */
+    resolveMcpServers?: (() => Promise<import("../domain/mcpServers.js").ResolvedMcpServer[]>) | undefined;
     /** Code-intelligence tools prepared in each review sandbox; absent means none. */
     reviewCodeTools?: readonly import("../interfaces.js").ReviewCodeTool[] | undefined;
     model: string | undefined;
@@ -1054,6 +1054,10 @@ export class ReviewOrchestrator {
           eventTags?: Record<string, unknown>,
         ): Promise<string> => {
           const stderrLineBuffer = { partial: "" };
+          const mcpServers = projectAgentRuntime.resolveMcpServers === undefined
+            ? []
+            : await withinDeadline(projectAgentRuntime.resolveMcpServers());
+          deadlineController.signal.throwIfAborted();
           const reviewResult = await this.awaitSignalAware(runReviewInDocker(reviewHandle, {
             projectId: project.id,
             reviewStrategy: projectAgentRuntime.reviewStrategy,
@@ -1083,9 +1087,7 @@ export class ReviewOrchestrator {
             ...(project.skillSourcesJson !== "[]"
               ? { skillSourcesJson: project.skillSourcesJson }
               : {}),
-            ...(projectAgentRuntime.mcpServers !== undefined && projectAgentRuntime.mcpServers.length > 0
-              ? { mcpServers: projectAgentRuntime.mcpServers }
-              : {}),
+            ...(mcpServers.length > 0 ? { mcpServers } : {}),
             ...(reviewCodeTools.length > 0 ? { reviewCodeTools } : {}),
           }, {
             onStderrChunk: (chunk: string) => {

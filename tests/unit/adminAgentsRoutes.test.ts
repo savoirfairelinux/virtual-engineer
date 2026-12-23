@@ -537,6 +537,26 @@ describe("Admin API — Agent routes (/api/admin/agents)", () => {
     expect(write.status).toBe(400);
     expect(write.body?.["error"]).toMatch(/does not allow write tools for coding agents/i);
 
+    const disabled = await store.createMcpServer({
+      name: "disabled", url: "https://disabled.example.com/mcp",
+      codingAccess: "read", reviewAccess: "none", enabled: false,
+    });
+    const newBinding = await post({ mcpServers: [{ id: disabled.id }] });
+    expect(newBinding.status).toBe(400);
+    expect(newBinding.body?.["error"]).toMatch(/disabled/i);
+
+    await store.setAgentMcpServers(agent["id"] as string, [
+      { mcpServerId: tracker.id, allowWrite: true }, { mcpServerId: disabled.id, allowWrite: false },
+    ]);
+    await store.updateMcpServer(tracker.id, { codingAccess: "none" });
+    const removed = await rest(server, `/api/admin/agents/${agent["id"] as string}`, {
+      method: "PUT",
+      body: { mcpServers: [{ id: tracker.id, allowWrite: true }] },
+    });
+    expect(removed.status).toBe(200);
+    expect((removed.body?.["agent"] as Record<string, unknown>)["mcpServers"])
+      .toEqual([{ id: tracker.id, allowWrite: true }]);
+
     const missing = await post({ mcpServers: [{ id: "missing" }] });
     expect(missing.status).toBe(400);
     expect(missing.body?.["error"]).toMatch(/not found/i);
