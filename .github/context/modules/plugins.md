@@ -65,6 +65,8 @@ for that integration. Leaving a field blank lets GitHub derive it from its
 authenticated profile or lets GitLab use the shared default. Existing Gerrit
 overrides remain supported; unset values can still be resolved via SSH. See
 [VCS identity resolution](vcs.md#interface--vcsconnectorts).
+GitHub normalizes legacy placeholder identity fields before the admin API
+displays or merges saved settings, without discarding genuine overrides.
 
 Factories receive the stripped config (Zod defaults removed for keys absent in the raw DB row) plus the full `Integration` row. Descriptor hooks are the production construction and connection-testing path. Explicit `registerFactory` / `registerConnectionTester` hooks remain available for tests and embedders and take precedence when registered.
 

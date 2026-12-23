@@ -59,6 +59,20 @@ export interface GitHubVcsConnectorConfig {
   targetBranch?: string;
 }
 
+export function stripLegacyGitHubAuthorOverrides<T extends object>(
+  config: T & { gitAuthorName?: unknown; gitAuthorEmail?: unknown },
+): T & { gitAuthorName?: unknown; gitAuthorEmail?: unknown } {
+  if (normalizeGitIdentityValue(config.gitAuthorEmail) !== DEFAULT_GIT_COMMIT_IDENTITY.email) return config;
+
+  // Older integration forms saved the placeholder email without exposing it.
+  const updated = { ...config };
+  delete updated.gitAuthorEmail;
+  if (normalizeGitIdentityValue(config.gitAuthorName) === DEFAULT_GIT_COMMIT_IDENTITY.name) {
+    delete updated.gitAuthorName;
+  }
+  return updated;
+}
+
 export class GitHubVcsConnector implements VcsConnector {
   readonly useChangeIdContinuity = false;
   readonly reviewSystemLabel = "github" as const;
@@ -69,13 +83,9 @@ export class GitHubVcsConnector implements VcsConnector {
   ) {}
 
   async resolveCommitIdentity(): Promise<GitCommitIdentity> {
-    const storedName = normalizeGitIdentityValue(this.config.gitAuthorName);
-    const storedEmail = normalizeGitIdentityValue(this.config.gitAuthorEmail);
-    // Older integration forms saved this exact pair without exposing either field.
-    const legacyDefaults = storedName === DEFAULT_GIT_COMMIT_IDENTITY.name
-      && storedEmail === DEFAULT_GIT_COMMIT_IDENTITY.email;
-    const name = legacyDefaults ? undefined : storedName;
-    const email = legacyDefaults ? undefined : storedEmail;
+    const overrides = stripLegacyGitHubAuthorOverrides(this.config);
+    const name = normalizeGitIdentityValue(overrides.gitAuthorName);
+    const email = normalizeGitIdentityValue(overrides.gitAuthorEmail);
     if (name && email) return { name, email };
 
     try {

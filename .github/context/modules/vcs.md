@@ -98,7 +98,7 @@ Application revalidates complete task, integration, push-target, and change-row 
 
 ### `githubVcsConnector.ts`
 - HTTP-based clone and push for GitHub, mirroring the GitLab design: clones via HTTPS with the token in the remote URL, pushes a feature branch, and creates or updates a Pull Request via the GitHub REST API (`apiBaseUrl` supports both `api.github.com` and GHE `/api/v3`).
-- Resolves missing Git author fields through `GET /user` on the configured API. Uses the public profile email when present and constructs `<id>+<login>@users.noreply.github.com` only for GitHub.com; uses the login when the display name is blank. If both overrides are set, it skips the lookup unless they match the exact legacy placeholder pair.
+- Resolves missing Git author fields through `GET /user` on the configured API. Uses the public profile email when present and constructs `<id>+<login>@users.noreply.github.com` only for GitHub.com; uses the login when the display name is blank. The legacy placeholder email is treated as unset even when the name is customized. Two genuine overrides skip the lookup.
 - `reviewSystemLabel = "github"`, `useChangeIdContinuity = false`.
 - `buildPushSpec(baseBranch, taskId, ticketTitle)` derives the branch ref via `buildFeatureBranchRef` (no Gerrit topic).
 - Does not implement `getUnresolvedComments` / `resolveComments`: PR review comments, CI check runs, and thread resolution come from the repository-bound `GitHubPullRequestReviewConnector`.

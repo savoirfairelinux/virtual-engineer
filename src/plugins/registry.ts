@@ -322,6 +322,8 @@ export interface ProviderDescriptor {
    * the route hardcoding provider checks.
    */
   normalizeConfigForRead?: (maskedConfig: Record<string, unknown>) => Record<string, unknown>;
+  /** Normalize legacy values before displaying or merging integration configuration. */
+  normalizeStoredConfig?: (config: Record<string, unknown>) => Record<string, unknown>;
   /**
    * Optional SSH key pair generator for providers that support UI-generated keys.
    * Called by the admin API `POST /integrations/:id/ssh-key/generate` endpoint.

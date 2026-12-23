@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join, dirname } from "path";
 import { tmpdir } from "os";
 import type { AgentResult } from "../../src/interfaces.js";
@@ -125,7 +125,7 @@ describe("agent-worker multi-commit protocol", () => {
       rootCommitSha = git(["rev-parse", "HEAD"], repoDir).trim();
       addCommit(subPath, "child.txt", "child\n", "feat: add child");
       addCommit(subPath, "more.txt", "more\n", "feat: add more");
-      addCommit(fallbackPath, "fallback.txt", "fallback\n", "feat: add fallback");
+      addCommit(fallbackPath, "child.txt", "fallback\n", "feat: add fallback");
       return Promise.resolve({
         content: "done", toolCallCount: 0, toolsByKind: {}, cleanup: () => Promise.resolve(),
       });
@@ -153,10 +153,70 @@ describe("agent-worker multi-commit protocol", () => {
     expect(result.status).toBe("success");
     expect(result.commits?.map(({ repoKey }) => repoKey)).toEqual(["root", "child", "child", "fallback"]);
     expect(result.commits?.every(({ changeId }) => /^I[0-9a-f]{40}$/.test(changeId))).toBe(true);
+    expect(result.modifiedFiles).toEqual({ root: ["root.txt"], child: ["child.txt", "more.txt"], fallback: ["child.txt"] });
     expect(git(["rev-parse", "HEAD"], repoDir).trim()).toBe(rootCommitSha);
     expect(identities(repoDir)).toEqual(["Root Bot <root@example.test> | Root Bot <root@example.test>"]);
     expect(identities(subPath, 2)).toEqual(Array<string>(2).fill("Child Bot <child@example.test> | Child Bot <child@example.test>"));
     expect(identities(fallbackPath)).toEqual(["Session Author <author@example.test> | Session Committer <committer@example.test>"]);
+  });
+
+  it("uses the root checkout for rewritten commits below a missing secondary path", async () => {
+    let originalSha = "";
+    worker.runner.mockImplementation(() => {
+      addCommit(repoDir, "missing/config.txt", "root-owned\n", "feat: add root config");
+      originalSha = git(["rev-parse", "HEAD"], repoDir).trim();
+      return Promise.resolve({
+        content: "done", toolCallCount: 0, toolsByKind: {}, cleanup: () => Promise.resolve(),
+      });
+    });
+    vi.stubEnv("ROOT_CHANGE_ID", undefined);
+    vi.stubEnv("PER_REPO_CHANGE_IDS_JSON", undefined);
+    vi.stubEnv("REPOSITORY_MAP_JSON", JSON.stringify({
+      superproject: { repoKey: "root", localPath: ".", commitIdentity: { name: "Root Bot", email: "root@example.test" } },
+      submodules: [{ repoKey: "missing", localPath: "missing" }],
+    }));
+
+    const result = await runCodingWorker();
+
+    expect(result.commits).toEqual([expect.objectContaining({
+      repoKey: "root",
+      changeId: deriveChangeId("test-task", "root", 0, "feat: add root config"),
+    })]);
+    expect(result.commits?.[0]?.sha).not.toBe(originalSha);
+    expect(result.modifiedFiles).toEqual({ root: ["missing/config.txt"] });
+    expect(git(["log", "-1", "--format=%cn <%ce>"], repoDir).trim()).toBe("Root Bot <root@example.test>");
+  });
+
+  it("does not start the agent if a confirmed checkout's Git config cannot be written", async () => {
+    const subPath = join(repoDir, "child");
+    git(["clone", ".", subPath], repoDir);
+    writeFileSync(join(subPath, ".git", "config.lock"), "");
+    vi.stubEnv("REPOSITORY_MAP_JSON", JSON.stringify({
+      superproject: { repoKey: "root", localPath: "." },
+      submodules: [{ repoKey: "child", localPath: "child" }],
+    }));
+    worker.runner.mockReset();
+
+    await expect(runCodingWorker()).rejects.toThrow(/config/);
+    expect(worker.runner).not.toHaveBeenCalled();
+  });
+
+  it("fails collection if a prepared checkout disappears while the agent runs", async () => {
+    const subPath = join(repoDir, "child");
+    git(["clone", ".", subPath], repoDir);
+    const cleanup = vi.fn().mockResolvedValue(undefined);
+    worker.runner.mockImplementation(() => {
+      renameSync(join(subPath, ".git"), join(subPath, ".git-unavailable"));
+      addCommit(repoDir, "root.txt", "root\n", "feat: add root");
+      return Promise.resolve({ content: "done", toolCallCount: 0, toolsByKind: {}, cleanup });
+    });
+    vi.stubEnv("REPOSITORY_MAP_JSON", JSON.stringify({
+      superproject: { repoKey: "root", localPath: "." },
+      submodules: [{ repoKey: "child", localPath: "child" }],
+    }));
+
+    await expect(runCodingWorker()).rejects.toThrow("Secondary checkout is no longer a repository root: child");
+    expect(cleanup).toHaveBeenCalledOnce();
   });
 
   it("preserves the prior Gerrit patchset author and Change-Id on a retry", async () => {
@@ -184,6 +244,7 @@ describe("agent-worker multi-commit protocol", () => {
 
     const result = await runCodingWorker();
     expect(result.status).toBe("success");
+    expect(result.modifiedFiles).toEqual(["work.txt"]);
     expect(result.commits?.map(({ repoKey, changeId }) => ({ repoKey, changeId }))).toEqual([{ repoKey: "root", changeId }]);
     expect(git(["rev-parse", "HEAD^"], repoDir).trim()).toBe(upstream);
     expect(git(["log", "-1", "--format=%an <%ae> | %cn <%ce>"], repoDir).trim())

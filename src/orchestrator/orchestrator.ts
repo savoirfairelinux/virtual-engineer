@@ -2,6 +2,7 @@ import pRetry from "p-retry";
 import { randomUUID } from "crypto";
 import type {
   FeedbackItem,
+  Integration,
   IntegrationBindingContext,
   ReviewConnector,
   TicketConnector,
@@ -535,11 +536,6 @@ export class Orchestrator {
     return this.projectConnectorResolver.tryResolveVcsConnectorForTarget(integrationId, context);
   }
 
-  /** Resolve the VCS connector for a push target, throwing if none is available. */
-  private async resolveVcsConnectorForTarget(integrationId: string, context?: IntegrationBindingContext): Promise<VcsConnector> {
-    return this.projectConnectorResolver.resolveVcsConnectorForTarget(integrationId, context);
-  }
-
   /** Resolve the ticket connector for a project-bound task via the project's ticket source. */
   private async resolveTicketConnector(task: Pick<Task, "taskId" | "projectId">): Promise<TicketConnector> {
     return this.projectConnectorResolver.resolveTicketConnector(task);
@@ -777,11 +773,23 @@ export class Orchestrator {
         "preparing project-mode workspace"
       );
 
+      const readPushIntegration = async (id: string): Promise<Integration | null> => {
+        try {
+          return await (this.integrationStore ?? (this.stateStore as unknown as IntegrationStore)).getIntegration(id);
+        } catch {
+          throw new Error("Could not read push integration configuration");
+        }
+      };
+      const integrationIds = [...new Set(projectPushTargets.map((target) => target.integrationId))];
+      const integrationSnapshots = new Map(await Promise.all(integrationIds.map(async (id) => {
+        const integration = await readPushIntegration(id);
+        return [id, integration && { ...integration }] as const;
+      })));
       const enrichment = await enrichPushTargets(projectPushTargets, {
-        getIntegration: (integrationId) =>
-          (this.integrationStore ?? (this.stateStore as unknown as IntegrationStore)).getIntegration(integrationId),
+        getIntegration: (id) => Promise.resolve(integrationSnapshots.get(id) ?? null),
         resolveIntegrationConfig: (integration) => this.projectConnectorResolver.resolveIntegrationConfig(integration),
-        resolveVcsConnectorForTarget: (integrationId, context) => this.resolveVcsConnectorForTarget(integrationId, context),
+        resolveVcsConnectorForTarget: (id, context) =>
+          this.projectConnectorResolver.resolveVcsConnectorForTarget(id, context, integrationSnapshots.get(id) ?? null),
       });
       if (!enrichment.ok) throw new Error(enrichment.reason);
 
@@ -813,23 +821,35 @@ export class Orchestrator {
           "no model resolved from project agent config — container will use adapter default (DEFAULT_COPILOT_MODEL)"
         );
       }
-      const rootConnector = await this.resolveVcsConnectorForTarget(root.integrationId, { repoKey: root.repoKey, targetBranch: root.targetBranch });
+      const rootConnector = await this.projectConnectorResolver.resolveVcsConnectorForTarget(
+        root.integrationId,
+        { repoKey: root.repoKey, targetBranch: root.targetBranch },
+        integrationSnapshots.get(root.integrationId) ?? null,
+      );
       const pushRef = await this.resolvePushRef(task, () =>
         rootConnector.buildPushSpec(cloneBranch, task.taskId, ticket.subject).ref
       );
 
       const hasPriorPatchset = await this.checkoutPriorPatchset(task, cycleNumber, activeHandle, root, rootConnector);
       const defaultIdentity = { name: this.config.gitAuthorName, email: this.config.gitAuthorEmail };
+      const identityLookups = new Map<string, Promise<GitCommitIdentity>>();
       const targetSettings = await Promise.all(projectPushTargets.map(async (target) => {
         const connector = target.id === root.id
           ? rootConnector
-          : await this.tryResolveVcsConnectorForTarget(target.integrationId, {
-            repoKey: target.repoKey,
-            targetBranch: target.targetBranch,
-          });
+          : await this.projectConnectorResolver.tryResolveVcsConnectorForTarget(
+            target.integrationId,
+            { repoKey: target.repoKey, targetBranch: target.targetBranch },
+            integrationSnapshots.get(target.integrationId) ?? null,
+          );
+        let lookup = identityLookups.get(target.integrationId);
+        if (lookup === undefined && connector?.resolveCommitIdentity !== undefined) {
+          lookup = connector.resolveCommitIdentity();
+          identityLookups.set(target.integrationId, lookup);
+        }
         return {
           target,
-          identity: await connector?.resolveCommitIdentity?.() ?? defaultIdentity,
+          connector,
+          identity: await lookup ?? defaultIdentity,
           useChangeIdContinuity: connector?.useChangeIdContinuity === true,
         };
       }));
@@ -875,7 +895,7 @@ export class Orchestrator {
       );
 
       // Normalize result to support both flat (single-repo) and repo-grouped (multi-repo) formats.
-      const normalizedResult = normalizeAgentResult(agentResult);
+      let normalizedResult = normalizeAgentResult(agentResult);
       const fileCount = getModifiedFileCount(agentResult.modifiedFiles);
 
       log.info(
@@ -906,6 +926,20 @@ export class Orchestrator {
           "task reached terminal state while agent was running; discarding result"
         );
         return;
+      }
+
+      if (normalizedResult.status === "success") {
+        const unchanged = await Promise.all(integrationIds.map(async (id) => {
+          const before = integrationSnapshots.get(id);
+          const after = await readPushIntegration(id);
+          return before?.provider === after?.provider && before?.enabled === after?.enabled
+            && before?.configJson === after?.configJson;
+        }));
+        if (unchanged.includes(false)) {
+          const summary = "Push integration configuration changed during the agent cycle; discarding the result";
+          log.warn({ taskId: task.taskId, cycleNumber }, summary);
+          normalizedResult = { status: "failed", modifiedFiles: [], summary, agentLogs: "", metadata: {} };
+        }
       }
 
       if (normalizedResult.status === "no_change") {
@@ -948,7 +982,8 @@ export class Orchestrator {
             projectPushTargets,
             commitMessage,
             agentResult.commits,
-            projectRecord.gerritTopicOverride
+            projectRecord.gerritTopicOverride,
+            new Map(targetSettings.map(({ target, connector }) => [target.id, connector])),
           );
         }
 
@@ -1123,6 +1158,7 @@ export class Orchestrator {
     fallbackCommitMessage: string,
     agentCommits: import("../interfaces.js").CommitDescriptor[] | undefined = undefined,
     topicOverride: string | null = null,
+    preparedConnectors?: ReadonlyMap<number, VcsConnector | undefined>,
   ): Promise<void> {
     return this.projectPushService.pushProjectChanges(
       task,
@@ -1131,6 +1167,7 @@ export class Orchestrator {
       fallbackCommitMessage,
       agentCommits,
       topicOverride,
+      preparedConnectors,
     );
   }
 

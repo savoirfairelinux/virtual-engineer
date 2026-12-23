@@ -29,7 +29,11 @@ from the coding agent's login. GitHub uses the pushing token's profile name
 (or login) and public email. On GitHub.com, it uses the account's noreply
 address when the public email is missing. In the GitHub or GitLab integration settings, set **Git
 author name** or **Git author email** to override either field. For GitHub
-attribution, use an email associated with the account.
+attribution, use an email associated with the account. The old GitHub placeholder
+`ve@virtual-engineer.local` is treated as unset, even with a custom author name.
+If a push integration's credentials or settings change while the agent runs,
+Virtual Engineer discards the result and retries within the configured cycle
+limit instead of pushing with mismatched attribution.
 
 ## Reviewers
 

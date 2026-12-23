@@ -63,6 +63,7 @@ export class ProjectPushService {
     fallbackCommitMessage: string,
     agentCommits: CommitDescriptor[] | undefined = undefined,
     topicOverride: string | null = null,
+    preparedConnectors?: ReadonlyMap<number, VcsConnector | undefined>,
   ): Promise<void> {
     const sorted = [...pushTargets].sort((a, b) => a.commitOrder - b.commitOrder);
     const trustedRepoPaths = this.dependencies.workspaceRunner.listTrustedRepoPaths
@@ -122,10 +123,11 @@ export class ProjectPushService {
 
       let vcsConnector: VcsConnector;
       try {
-        vcsConnector = await this.dependencies.resolveVcsConnectorForTarget(
-          target.integrationId,
-          { repoKey: target.repoKey },
-        );
+        const connector = preparedConnectors === undefined
+          ? await this.dependencies.resolveVcsConnectorForTarget(target.integrationId, { repoKey: target.repoKey })
+          : preparedConnectors.get(target.id);
+        if (!connector) throw new Error("No VCS connector was available when preparing the checkout");
+        vcsConnector = connector;
       } catch (err) {
         log.warn(
           { taskId: task.taskId, repoKey: target.repoKey, integrationId: target.integrationId, err },

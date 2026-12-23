@@ -227,9 +227,7 @@ export async function buildAgentTaskContext(params: BuildAgentTaskContextParams)
       ...(typeof projectAgentRuntime.config.extra["openCodeApiBase"] === "string"
         ? { openCodeApiBase: projectAgentRuntime.config.extra["openCodeApiBase"] }
         : {}),
-      ...(projectPushTargets.length > 1 || projectPushTargets.some((t) => t.localPath !== ".")
-        ? { repositoryMap: buildRepositoryMap(projectPushTargets, commitIdentities) }
-        : {}),
+      repositoryMap: buildRepositoryMap(projectPushTargets, commitIdentities),
       ...(vendorComponents.length > 0 ? { vendorComponents } : {}),
       ...(projectRecord.skillSourcesJson !== "[]"
         ? { skillSourcesJson: projectRecord.skillSourcesJson }

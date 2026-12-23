@@ -115,6 +115,12 @@ describe("GitHubVcsConnector", () => {
         .resolves.toEqual({ name: "ve-bot", email: "42+ve-bot@users.noreply.github.com" });
     });
 
+    it("resolves a legacy email even if the configured name is custom", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot" }));
+      await expect(resolveFor({ gitAuthorName: "Custom Bot", gitAuthorEmail: "ve@virtual-engineer.local" }))
+        .resolves.toEqual({ name: "Custom Bot", email: "42+ve-bot@users.noreply.github.com" });
+    });
+
     it("applies each override independently", async () => {
       fetchMock.mockImplementation(async () => jsonResponse({ id: 42, login: "ve-bot", name: "VE Bot", email: null }));
       await expect(resolveFor({ gitAuthorName: " Custom Bot " }))

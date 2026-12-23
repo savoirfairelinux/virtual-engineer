@@ -4,7 +4,7 @@ import type { ProviderDescriptor } from "../registry.js";
 import { GitHubIssueConnector } from "../../connectors/githubIssueConnector.js";
 import { GitHubPullRequestReviewConnector } from "../../connectors/githubPullRequestReviewConnector.js";
 import { GitHubReviewProvider } from "../../connectors/githubReviewProvider.js";
-import { GitHubVcsConnector } from "../../vcs/githubVcsConnector.js";
+import { GitHubVcsConnector, stripLegacyGitHubAuthorOverrides } from "../../vcs/githubVcsConnector.js";
 import {
   resolveGitHubUrls,
   listGitHubRepositoriesForUser,
@@ -89,6 +89,7 @@ export const githubDescriptor: ProviderDescriptor = {
   name: "GitHub",
   icon: { slug: "github", hex: "181717" },
   configSchema: githubConfigSchema,
+  normalizeStoredConfig: stripLegacyGitHubAuthorOverrides,
   requiredFields: [
     {
       key: "mode",
