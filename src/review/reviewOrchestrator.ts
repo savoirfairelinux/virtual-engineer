@@ -27,6 +27,7 @@ import {
   makeTicketId,
 } from "../interfaces.js";
 import { buildReviewPrompt, type SinceLastReviewDelta } from "./reviewPromptBuilder.js";
+import { collectRepositoryHistory, REVIEW_HISTORY_DEPTH } from "./repositoryHistory.js";
 import { getReviewDecision, parseReviewResult } from "./reviewResultParser.js";
 import {
   appendReviewOutputContract,
@@ -34,11 +35,12 @@ import {
 } from "./reviewOutputContract.js";
 import { filterCommentsByAllowedFiles } from "./commentFilter.js";
 import { computeCommentHash, computeThreadReplyHash } from "./commentHash.js";
-import { applyVolumeAndSeverityGate, buildFoldedSummary } from "./commentSeverity.js";
+import { applyVolumeAndSeverityGate, buildFoldedSummary, severityRank } from "./commentSeverity.js";
 import { agentLogBus, pushToTaskBuffer, clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { evaluateExistingReviewTask } from "./reviewRetriggerGuard.js";
 import { processReviewStderrLine } from "./reviewStderrEvents.js";
-import { AgentWorkerProtocolError } from "../workspace/agentWorkerProtocol.js";
+import { DeepReviewFailureError, runDeepReview, type DeepStageOutput, type DeepStageRecord, type DeepStageRequest } from "./deepReview.js";
+import { AgentWorkerProtocolError, type WorkerOutputDiagnostics } from "../workspace/agentWorkerProtocol.js";
 import { shouldSkipReviewPosting, selectRepliesToPost } from "./reviewPostingGate.js";
 import { ConcurrencyDrainError, type ConcurrencyLease, type ConcurrencyTracker } from "../orchestrator/concurrencyTracker.js";
 import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoordinator.js";
@@ -59,6 +61,22 @@ class ReviewSupersededError extends Error {
   }
 }
 
+/** The change closed or moved on before the deep review's final stage. */
+class DeepReviewStaleError extends Error {
+  constructor(readonly latestDetails: ReviewChangeDetails) {
+    super(`Deep review stopped before its final stage: change is ${latestDetails.status} at patchset ${latestDetails.currentPatchset}`);
+  }
+}
+
+function workerOutputDiagnostics(error: unknown): WorkerOutputDiagnostics | undefined {
+  const errors = error instanceof DeepReviewFailureError ? error.stageErrors : [error];
+  for (let index = errors.length - 1; index >= 0; index--) {
+    const stageError = errors[index];
+    if (stageError instanceof AgentWorkerProtocolError) return stageError.diagnostics;
+  }
+  return undefined;
+}
+
 /**
  * Paths that accept inline comments. A merge carries the provider's authoritative list, even
  * when empty; an empty regular diff (e.g. a transient fetch failure) falls back to no filtering.
@@ -66,6 +84,44 @@ class ReviewSupersededError extends Error {
 function allowedCommentFiles(diff: ReviewChangeDiff): ReadonlySet<string> | undefined {
   if (diff.merge !== undefined) return new Set(diff.merge.commentableFiles);
   return diff.files.length > 0 ? new Set(diff.files.map((f) => f.path)) : undefined;
+}
+
+function referencedExternalFindings(
+  references: NonNullable<ReviewAgentResult["existingThreadFindings"]>,
+  threads: readonly ReviewDiscussionThread[],
+  details: ReviewChangeDetails,
+  kind: "github" | "gitlab",
+): Array<{ comment: InlineReviewComment; url: string | null }> {
+  const eligible = threads.filter((thread) => !thread.resolved && thread.comments[0] !== undefined && !thread.comments[0].isOwn).slice(0, 100);
+  const byId = new Map(eligible.map((thread) => [thread.threadId, thread]));
+  const seen = new Set<string>();
+  return references.map(({ threadId, severity }) => {
+    const thread = byId.get(threadId);
+    if (thread === undefined || seen.has(threadId)) throw new Error(`Invalid existing review thread reference: ${threadId}`);
+    seen.add(threadId);
+    const first = thread.comments[0]!;
+    let url: string | null = null;
+    if (first.url !== undefined) {
+      try {
+        const base = new URL(details.url);
+        const candidate = new URL(first.url, base);
+        const anchor = kind === "github" ? /^#discussion_r\d+$/ : /^#note_\d+$/;
+        if (["https:", "http:"].includes(candidate.protocol) && candidate.origin === base.origin &&
+            candidate.pathname === base.pathname && !candidate.search && !candidate.username && !candidate.password &&
+            anchor.test(candidate.hash)) {
+          url = candidate.href;
+        } else {
+          log.warn({ threadId }, "discarding invalid existing review thread URL");
+        }
+      } catch {
+        log.warn({ threadId }, "discarding invalid existing review thread URL");
+      }
+    }
+    return {
+      comment: { file: thread.file ?? "Review discussion", line: thread.line ?? 0, message: `${first.author}: ${first.message}`, severity },
+      url,
+    };
+  });
 }
 
 export function buildReviewSystemPrompt(
@@ -124,7 +180,10 @@ export interface ReviewOrchestratorDeps {
    */
   resolveAgentForProject: (project: ProjectRecord) => Promise<{
     adapter: AgentAdapter;
+    concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
     reviewStrategy: import("../interfaces.js").ReviewStrategy;
+    /** `deep` runs the staged pipeline; absent means a standard single run. */
+    reviewDepth?: import("../interfaces.js").ReviewDepth | undefined;
     model: string | undefined;
     token: string;
     systemPrompt: string;
@@ -679,15 +738,20 @@ export class ReviewOrchestrator {
     };
     lifecycleSignal?.addEventListener("abort", cancelForLifecycle, { once: true });
     if (lifecycleSignal?.aborted === true) cancelForLifecycle();
+    // One deadline per pass: pausing keeps the remaining time instead of resetting it.
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let deadlineRemainingMs = timeoutMs;
+    let deadlineResumedAt = 0;
     const startDeadline = (): void => {
       if (deadlineTimer !== undefined || deadlineController.signal.aborted) return;
-      deadlineTimer = setTimeout(() => deadlineController.abort(timeoutError), timeoutMs);
+      deadlineResumedAt = Date.now();
+      deadlineTimer = setTimeout(() => deadlineController.abort(timeoutError), Math.max(0, deadlineRemainingMs));
     };
     const pauseDeadline = (): void => {
       if (deadlineTimer === undefined) return;
       clearTimeout(deadlineTimer);
       deadlineTimer = undefined;
+      deadlineRemainingMs -= Date.now() - deadlineResumedAt;
     };
     const clearDeadline = (): void => {
       pauseDeadline();
@@ -698,6 +762,8 @@ export class ReviewOrchestrator {
     startDeadline();
     let cycleLease: ConcurrencyLease | undefined;
     let reviewPublicationId: string | undefined;
+    /** Deep-review cycle metadata; the stage records fill in as stages finish. */
+    let deepMetadata: { reviewDepth: "deep"; stages: DeepStageRecord[] } | undefined;
 
     try {
       const project = task.projectId
@@ -710,6 +776,11 @@ export class ReviewOrchestrator {
         );
       }
 
+      const projectAgentRuntime = await withinDeadline(this.deps.resolveAgentForProject(project));
+      if (!projectAgentRuntime) {
+        throw new Error(`No runnable review agent configured for project ${project.id}`);
+      }
+
       if (this.deps.concurrencyTracker !== undefined) {
         const lifecycleCanCancelQueue = lifecycleSignal !== undefined;
         if (lifecycleCanCancelQueue) pauseDeadline();
@@ -720,6 +791,7 @@ export class ReviewOrchestrator {
             deadlineController.signal,
             taskId,
             task.createdAt.getTime(),
+            projectAgentRuntime.concurrency,
           ),
           deadlineController.signal,
           timeoutError,
@@ -755,10 +827,6 @@ export class ReviewOrchestrator {
       // may be shared across several projects (one per review integration), so the
       // per-project agent must be resolved here — per task — rather than once when
       // the orchestrator was built. A missing runtime is fatal for this task.
-      const projectAgentRuntime = await this.deps.resolveAgentForProject(project);
-      if (!projectAgentRuntime) {
-        throw new Error(`No runnable review agent configured for project ${project.id}`);
-      }
       const reviewInstructions = projectAgentRuntime.instructionsPrompt;
       const reviewSystemPrompt = buildReviewSystemPrompt(
         projectAgentRuntime.systemPrompt,
@@ -797,6 +865,7 @@ export class ReviewOrchestrator {
       // (tracked by the reply ledger).
       const threadById = new Map<string, { thread: ReviewDiscussionThread; handledHash: string }>();
       const eligibleThreads: ReviewDiscussionThread[] = [];
+      let priorReviewThreads: ReviewDiscussionThread[] = [];
       const threadsSupported =
         typeof this.deps.reviewProvider.getDiscussionThreads === "function" &&
         typeof this.deps.reviewProvider.postThreadReply === "function";
@@ -806,6 +875,7 @@ export class ReviewOrchestrator {
           const allThreads = await withinDeadline(
             this.deps.reviewProvider.getDiscussionThreads(changeId, deadlineController.signal)
           );
+          priorReviewThreads = allThreads;
           for (const thread of allThreads) {
             if (thread.resolved) continue;
             const lastHuman = [...thread.comments].reverse().find((c) => !c.isOwn);
@@ -858,6 +928,64 @@ export class ReviewOrchestrator {
         }
       }
 
+      // Archive a result made stale by a closed change (returns true) or a
+      // newer patchset (throws ReviewSupersededError) without side effects.
+      const discardStaleResult = async (latestDetails: ReviewChangeDetails, rawOutput: string): Promise<boolean> => {
+        if (latestDetails.status !== "OPEN") {
+          await this.assertReviewStillActive(taskId);
+          emitReviewEvent("review.closed", {
+            analyzedPatchset: details.currentPatchset,
+            status: latestDetails.status,
+          });
+          await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, {
+            status: "success",
+            modifiedFiles: [],
+            summary: `Review result discarded because the change became ${latestDetails.status}`,
+            agentLogs: rawOutput,
+            agentEvents: collectedEvents,
+            metadata: {
+              reviewMode: true,
+              superseded: true,
+              analyzedPatchset: details.currentPatchset,
+              changeStatus: latestDetails.status,
+              ...deepMetadata,
+            },
+          });
+          clearTaskEventBuffer(taskId);
+          await this.deps.stateStore.transition(taskId, "REVIEW_COMMENTING");
+          await this.deps.stateStore.transition(taskId, "REVIEW_DONE");
+          return true;
+        }
+        if (latestDetails.currentPatchset !== details.currentPatchset) {
+          if (supersededRetries >= MAX_SUPERSEDED_REVIEW_RETRIES) {
+            throw new Error(
+              `Review superseded more than ${MAX_SUPERSEDED_REVIEW_RETRIES} times; latest patchset is ${latestDetails.currentPatchset}`
+            );
+          }
+          emitReviewEvent("review.superseded", {
+            analyzedPatchset: details.currentPatchset,
+            latestPatchset: latestDetails.currentPatchset,
+          });
+          await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, {
+            status: "success",
+            modifiedFiles: [],
+            summary: `Review result discarded because patchset ${latestDetails.currentPatchset} replaced ${details.currentPatchset}`,
+            agentLogs: rawOutput,
+            agentEvents: collectedEvents,
+            metadata: {
+              reviewMode: true,
+              superseded: true,
+              analyzedPatchset: details.currentPatchset,
+              latestPatchset: latestDetails.currentPatchset,
+              ...deepMetadata,
+            },
+          });
+          clearTaskEventBuffer(taskId);
+          throw new ReviewSupersededError(latestDetails);
+        }
+        return false;
+      };
+
       // A clean merge changes nothing beyond already-reviewed commits, so no agent runs.
       const cleanMerge = !hostedReview && diff.merge !== undefined && diff.files.length === 0;
       let rawOutput: string;
@@ -871,32 +999,30 @@ export class ReviewOrchestrator {
         rawOutput = "";
         result = { comments: [], summary: CLEAN_MERGE_REVIEW_SUMMARY, score: 0, replies: [] };
       } else {
-        const { prompt, attachments: promptAttachments } = buildReviewPrompt({
-          details,
-          diff,
-          instructionsPrompt: reviewInstructions,
-          ...(priorComments.length > 0
-            ? {
-                priorComments: priorComments.map((c) => ({
-                  ...(hostedReview ? { id: c.id } : {}),
-                  file: c.file,
-                  line: c.line,
-                  message: c.message,
-                })),
-                reassessPriorFindings: hostedReview,
-              }
-            : {}),
-          ...(eligibleThreads.length > 0 ? { discussionThreads: eligibleThreads } : {}),
-          ...(sinceLastReview !== undefined ? { sinceLastReview } : {}),
-        });
-
-        emitReviewEvent("review.prompt_built", {
-          promptLength: prompt.length,
-          patchset: details.currentPatchset,
-          ...(promptAttachments.length > 0
-            ? { attachments: promptAttachments.map((a) => ({ fileName: a.fileName, length: a.content.length })) }
-            : {}),
-        });
+        // `finding` context serves deep-review finding stages: no discussion
+        // threads and no reassessment. `full` is the standard single pass.
+        let repositoryHistory: string | undefined;
+        const buildPassPrompt = (instructionsPrompt: string, context: DeepStageRequest["context"]): ReturnType<typeof buildReviewPrompt> =>
+          buildReviewPrompt({
+            details,
+            diff,
+            instructionsPrompt,
+            ...(priorComments.length > 0
+              ? {
+                  priorComments: priorComments.map((c) => ({
+                    ...(hostedReview ? { id: c.id } : {}),
+                    file: c.file,
+                    line: c.line,
+                    message: c.message,
+                  })),
+                  reassessPriorFindings: context === "full" && hostedReview,
+                }
+              : {}),
+            ...(context === "full" && eligibleThreads.length > 0 ? { discussionThreads: eligibleThreads } : {}),
+            ...(sinceLastReview !== undefined ? { sinceLastReview } : {}),
+            ...(repositoryHistory !== undefined ? { repositoryHistory } : {}),
+          });
+        const deepReview = projectAgentRuntime.reviewDepth === "deep";
 
         if (this.deps.workspaceRunner.prepareProjectWorkspace === undefined) {
           throw new Error(
@@ -909,48 +1035,20 @@ export class ReviewOrchestrator {
             "workspaceRunner does not support runReviewInDocker — Docker review execution is required."
           );
         }
+        if (deepReview && this.deps.workspaceRunner.forkReviewWorkspace === undefined) {
+          throw new Error(
+            "workspaceRunner does not support forkReviewWorkspace — deep review requires forked review workspaces."
+          );
+        }
         const prepareProjectWorkspace = this.deps.workspaceRunner.prepareProjectWorkspace.bind(this.deps.workspaceRunner);
         const runReviewInDocker = this.deps.workspaceRunner.runReviewInDocker.bind(this.deps.workspaceRunner);
 
-        let handle: WorkspaceHandle | undefined;
-
-        try {
-          handle = await this.awaitSignalAware(
-            this.deps.workspaceRunner.createWorkspace(taskId, deadlineController.signal),
-            deadlineController.signal,
-            timeoutError,
-          );
-
-          const cloneResult = await this.awaitSignalAware(
-            prepareProjectWorkspace(
-              handle,
-              [cloneTarget],
-              project.postCloneScript || undefined,
-              sshKnownHostsPath ?? undefined,
-              deadlineController.signal,
-            ),
-            deadlineController.signal,
-            timeoutError,
-          );
-          if (!cloneResult.success) {
-            throw new Error(`Repository clone failed: ${cloneResult.error ?? "unknown error"}`);
-          }
-
-          if (this.deps.applyPatchset !== undefined) {
-            await this.awaitSignalAware(
-              this.deps.applyPatchset(handle, details, deadlineController.signal),
-              deadlineController.signal,
-              timeoutError,
-            );
-          }
-
-          emitReviewEvent("review.agent_started", {
-            mode: "docker",
-            reviewStrategy: projectAgentRuntime.reviewStrategy,
-          });
-
+        const runAgentIn = async (
+          reviewHandle: WorkspaceHandle,
+          { prompt, attachments: promptAttachments }: ReturnType<typeof buildReviewPrompt>,
+          eventTags?: Record<string, unknown>,
+        ): Promise<string> => {
           const stderrLineBuffer = { partial: "" };
-          const reviewHandle = handle;
           const reviewResult = await this.awaitSignalAware(runReviewInDocker(reviewHandle, {
             projectId: project.id,
             reviewStrategy: projectAgentRuntime.reviewStrategy,
@@ -961,7 +1059,7 @@ export class ReviewOrchestrator {
             prompt,
             ...(promptAttachments.length > 0 ? { attachments: promptAttachments } : {}),
             systemPrompt: reviewSystemPrompt,
-            reviewOutputSchema: getReviewOutputJsonSchema(this.deps.reviewProvider.kind),
+            reviewOutputSchema: getReviewOutputJsonSchema(this.deps.reviewProvider.kind, eventTags?.["stageId"] === "rank"),
             agentToken: projectAgentRuntime.token,
             model: projectAgentRuntime.model,
             abortSignal: deadlineController.signal,
@@ -987,14 +1085,140 @@ export class ReviewOrchestrator {
               for (const line of lines) {
                 const trimmed = line.trim();
                 if (!trimmed) continue;
-                processReviewStderrLine(trimmed, taskId, cycleNumber, collectedEvents);
+                processReviewStderrLine(trimmed, taskId, cycleNumber, collectedEvents, eventTags);
               }
             },
           }), deadlineController.signal, timeoutError);
           if (stderrLineBuffer.partial.trim()) {
-            processReviewStderrLine(stderrLineBuffer.partial.trim(), taskId, cycleNumber, collectedEvents);
+            processReviewStderrLine(stderrLineBuffer.partial.trim(), taskId, cycleNumber, collectedEvents, eventTags);
           }
-          rawOutput = reviewResult.rawOutput;
+          return reviewResult.rawOutput;
+        };
+
+        let handle: WorkspaceHandle | undefined;
+        let deepResult: ReviewAgentResult | undefined;
+        let staleDetails: ReviewChangeDetails | undefined;
+
+        try {
+          handle = await this.awaitSignalAware(
+            this.deps.workspaceRunner.createWorkspace(taskId, deadlineController.signal),
+            deadlineController.signal,
+            timeoutError,
+          );
+
+          const cloneResult = await this.awaitSignalAware(
+            prepareProjectWorkspace(
+              handle,
+              [cloneTarget],
+              project.postCloneScript || undefined,
+              sshKnownHostsPath ?? undefined,
+              deadlineController.signal,
+              { historyDepth: REVIEW_HISTORY_DEPTH },
+            ),
+            deadlineController.signal,
+            timeoutError,
+          );
+          if (!cloneResult.success) {
+            throw new Error(`Repository clone failed: ${cloneResult.error ?? "unknown error"}`);
+          }
+
+          if (this.deps.applyPatchset !== undefined) {
+            await this.awaitSignalAware(
+              this.deps.applyPatchset(handle, details, deadlineController.signal),
+              deadlineController.signal,
+              timeoutError,
+            );
+          }
+
+          // Review agents cannot run Git: hand them the recent history instead.
+          if (this.deps.workspaceRunner.execGitInVolume !== undefined) {
+            const execGit = this.deps.workspaceRunner.execGitInVolume.bind(this.deps.workspaceRunner);
+            const historyHandle = handle;
+            try {
+              repositoryHistory = await this.awaitSignalAware(
+                collectRepositoryHistory(
+                  (args) => execGit(historyHandle, args, undefined, deadlineController.signal),
+                  { branch: details.targetBranch, paths: diff.files.map((file) => file.path) },
+                ),
+                deadlineController.signal,
+                timeoutError,
+              );
+            } catch (err) {
+              if (deadlineController.signal.aborted) throw err;
+              log.warn({ err, taskId }, "failed to read repository history; reviewing without it");
+            }
+          }
+
+          if (!deepReview) {
+            const standardPrompt = buildPassPrompt(reviewInstructions, "full");
+            emitReviewEvent("review.prompt_built", {
+              promptLength: standardPrompt.prompt.length,
+              patchset: details.currentPatchset,
+              ...(standardPrompt.attachments.length > 0
+                ? { attachments: standardPrompt.attachments.map((a) => ({ fileName: a.fileName, length: a.content.length })) }
+                : {}),
+            });
+            emitReviewEvent("review.agent_started", {
+              mode: "docker",
+              reviewStrategy: projectAgentRuntime.reviewStrategy,
+            });
+            rawOutput = await runAgentIn(handle, standardPrompt);
+          } else {
+            emitReviewEvent("review.agent_started", {
+              mode: "docker",
+              reviewStrategy: projectAgentRuntime.reviewStrategy,
+              reviewDepth: "deep",
+            });
+            deepMetadata = { reviewDepth: "deep", stages: [] };
+            try {
+              const outcome = await this.runDeepReviewStages({
+                seed: handle,
+                taskId,
+                projectId: project.id,
+                agentId: project.agentId,
+                concurrency: projectAgentRuntime.concurrency,
+                priority: task.createdAt.getTime(),
+                signal: deadlineController.signal,
+                takePassLease: () => {
+                  const lease = cycleLease;
+                  cycleLease = undefined;
+                  return lease;
+                },
+                setDeadlinePaused: lifecycleSignal === undefined
+                  ? undefined
+                  : (paused): void => { if (paused) pauseDeadline(); else startDeadline(); },
+                runAgent: (stageHandle, request) =>
+                  runAgentIn(stageHandle, buildPassPrompt(request.instructions, request.context), {
+                    stageId: request.stageId,
+                    attempt: request.attempt,
+                  }),
+                selectCandidates: (comments) => {
+                  return filterCommentsByAllowedFiles([...comments], allowedCommentFiles(diff), {
+                    changeId,
+                    phase: "deep-review-candidates",
+                  }).filter((comment) => severityRank(comment.severity) > severityRank("nit"));
+                },
+                priorThreads: priorReviewThreads,
+                hosted: hostedReview,
+                beforeRank: async () => {
+                  const latest = await withinDeadline(
+                    this.deps.reviewProvider.getChangeDetails(changeId, deadlineController.signal)
+                  );
+                  if (latest.status !== "OPEN" || latest.currentPatchset !== details.currentPatchset) {
+                    throw new DeepReviewStaleError(latest);
+                  }
+                },
+                emit: emitReviewEvent,
+                records: deepMetadata.stages,
+              });
+              rawOutput = outcome.rawOutput;
+              deepResult = outcome.result;
+            } catch (err) {
+              if (!(err instanceof DeepReviewStaleError)) throw err;
+              staleDetails = err.latestDetails;
+              rawOutput = "";
+            }
+          }
         } finally {
           if (handle !== undefined) {
             await this.deps.workspaceRunner.destroyWorkspace(handle).catch((err: unknown) =>
@@ -1007,10 +1231,18 @@ export class ReviewOrchestrator {
           }
         }
 
-        emitReviewEvent("review.agent_completed", { outputLength: rawOutput.length });
-        emitReviewEvent("review.parsing", {});
+        if (staleDetails !== undefined) {
+          await discardStaleResult(staleDetails, rawOutput);
+          return;
+        }
 
-        result = parseReviewResult(rawOutput, this.deps.reviewProvider.kind);
+        emitReviewEvent("review.agent_completed", { outputLength: rawOutput.length });
+        if (deepResult !== undefined) {
+          result = deepResult;
+        } else {
+          emitReviewEvent("review.parsing", {});
+          result = parseReviewResult(rawOutput, this.deps.reviewProvider.kind);
+        }
       }
       const decision = getReviewDecision(result);
       if (hostedReview && decision < 0 && !result.requiredAction?.trim()) {
@@ -1045,56 +1277,7 @@ export class ReviewOrchestrator {
       const latestDetails = await withinDeadline(
         this.deps.reviewProvider.getChangeDetails(changeId, deadlineController.signal)
       );
-      if (latestDetails.status !== "OPEN") {
-        await this.assertReviewStillActive(taskId);
-        emitReviewEvent("review.closed", {
-          analyzedPatchset: details.currentPatchset,
-          status: latestDetails.status,
-        });
-        await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, {
-          status: "success",
-          modifiedFiles: [],
-          summary: `Review result discarded because the change became ${latestDetails.status}`,
-          agentLogs: rawOutput,
-          agentEvents: collectedEvents,
-          metadata: {
-            reviewMode: true,
-            superseded: true,
-            analyzedPatchset: details.currentPatchset,
-            changeStatus: latestDetails.status,
-          },
-        });
-        clearTaskEventBuffer(taskId);
-        await this.deps.stateStore.transition(taskId, "REVIEW_COMMENTING");
-        await this.deps.stateStore.transition(taskId, "REVIEW_DONE");
-        return;
-      }
-      if (latestDetails.currentPatchset !== details.currentPatchset) {
-        if (supersededRetries >= MAX_SUPERSEDED_REVIEW_RETRIES) {
-          throw new Error(
-            `Review superseded more than ${MAX_SUPERSEDED_REVIEW_RETRIES} times; latest patchset is ${latestDetails.currentPatchset}`
-          );
-        }
-        emitReviewEvent("review.superseded", {
-          analyzedPatchset: details.currentPatchset,
-          latestPatchset: latestDetails.currentPatchset,
-        });
-        await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, {
-          status: "success",
-          modifiedFiles: [],
-          summary: `Review result discarded because patchset ${latestDetails.currentPatchset} replaced ${details.currentPatchset}`,
-          agentLogs: rawOutput,
-          agentEvents: collectedEvents,
-          metadata: {
-            reviewMode: true,
-            superseded: true,
-            analyzedPatchset: details.currentPatchset,
-            latestPatchset: latestDetails.currentPatchset,
-          },
-        });
-        clearTaskEventBuffer(taskId);
-        throw new ReviewSupersededError(latestDetails);
-      }
+      if (await discardStaleResult(latestDetails, rawOutput)) return;
       const reviewPatchset = details.currentPatchset;
       const fixedFindings = activePrior.filter((comment) => assessmentById.get(comment.id)?.status === "fixed");
       const fixedHashes = new Set(fixedFindings.map((comment) => comment.commentHash));
@@ -1144,6 +1327,9 @@ export class ReviewOrchestrator {
       // cap the volume. Replies are posted independently of the summary gate.
       const maxReplies = this.deps.maxReviewReplies ?? 20;
       const repliesToPost = selectRepliesToPost(result.replies, threadById, maxReplies);
+      const externalFindings = hostedReview && deepMetadata !== undefined
+        ? referencedExternalFindings(result.existingThreadFindings ?? [], priorReviewThreads, details, this.deps.reviewProvider.kind === "github" ? "github" : "gitlab")
+        : [];
 
       // Avoid re-posting an identical Gerrit verdict on re-reviews. When a pass
       // finds nothing new to say (no inline comments, no folded notes) and the
@@ -1194,12 +1380,14 @@ export class ReviewOrchestrator {
             score: decision,
             comments: commentsToPost,
             folded,
-            previous: activePrior
-              .filter((comment) => assessmentById.get(comment.id)?.status === "still_present")
+            previous: [
+              ...activePrior.filter((comment) => assessmentById.get(comment.id)?.status === "still_present")
               .map((comment) => ({
                 comment: { file: comment.file, line: comment.line, message: comment.message, severity: comment.severity },
                 url: comment.providerCommentUrl,
               })),
+              ...externalFindings,
+            ],
             reReview: task.reviewedPatchset !== null,
             fixedCount: fixedFindings.length,
             onPublicationCreated: async (remoteId: string): Promise<void> => {
@@ -1342,6 +1530,7 @@ export class ReviewOrchestrator {
           score: result.score,
           ...(cleanMerge ? { agentSkipped: "clean_merge" } : {}),
           ...(reviewPublicationId !== undefined ? { reviewPublicationId } : {}),
+          ...deepMetadata,
         },
       };
       await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, cycleResult);
@@ -1426,14 +1615,14 @@ export class ReviewOrchestrator {
       emitReviewEvent("review.failed", { message });
 
       // Save a failure cycle for visibility.
-      const workerOutput = err instanceof AgentWorkerProtocolError ? err.diagnostics : undefined;
+      const workerOutput = workerOutputDiagnostics(err);
       const failCycleResult: AgentResult = {
         status: "failed",
         modifiedFiles: [],
         summary: message,
         agentLogs: workerOutput?.stdout ?? "",
         agentEvents: collectedEvents,
-        metadata: { reviewMode: true, error: message, ...(reviewPublicationId !== undefined ? { reviewPublicationId } : {}), ...(workerOutput !== undefined ? { workerOutput } : {}) },
+        metadata: { reviewMode: true, error: message, ...(reviewPublicationId !== undefined ? { reviewPublicationId } : {}), ...(workerOutput !== undefined ? { workerOutput } : {}), ...deepMetadata },
       };
       await this.deps.stateStore.saveAgentCycle(taskId, cycleNumber, failCycleResult).catch(
         (saveErr: unknown) => log.warn({ err: saveErr, taskId }, "failed to save review failure cycle")
@@ -1456,6 +1645,88 @@ export class ReviewOrchestrator {
   }
 
   // ─── Internals ──────────────────────────────────────────────────────────────
+
+  /**
+   * Run the deep review stages from one prepared seed workspace. Each stage
+   * runs in its own fork and holds exactly one concurrency slot while it runs;
+   * the first stage takes over the slot the pass already holds, and no stage
+   * waits for a slot while holding one.
+   */
+  private async runDeepReviewStages(input: {
+    seed: WorkspaceHandle;
+    taskId: TaskId;
+    projectId: ProjectRecord["id"];
+    agentId: Parameters<ConcurrencyTracker["acquireWhenAvailable"]>[1];
+    concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
+    priority: number;
+    signal: AbortSignal;
+    takePassLease: () => ConcurrencyLease | undefined;
+    /** Pauses the pass deadline while a stage waits for a slot and none runs; undefined keeps it running. */
+    setDeadlinePaused: ((paused: boolean) => void) | undefined;
+    runAgent: (handle: WorkspaceHandle, request: DeepStageRequest) => Promise<string>;
+    selectCandidates: (comments: readonly InlineReviewComment[]) => InlineReviewComment[];
+    priorThreads: ReviewDiscussionThread[];
+    hosted: boolean;
+    beforeRank: () => Promise<void>;
+    emit: (type: string, data: Record<string, unknown>) => void;
+    records: DeepStageRecord[];
+  }): Promise<DeepStageOutput> {
+    const runner = this.deps.workspaceRunner;
+    if (runner.forkReviewWorkspace === undefined) {
+      throw new Error("workspaceRunner does not support forkReviewWorkspace — deep review requires forked review workspaces.");
+    }
+    const forkReviewWorkspace = runner.forkReviewWorkspace.bind(runner);
+    const tracker = this.deps.concurrencyTracker;
+    let waiting = 0;
+    let running = 0;
+    const syncDeadline = (): void => input.setDeadlinePaused?.(waiting > 0 && running === 0);
+
+    const runStage = async (request: DeepStageRequest): Promise<DeepStageOutput> => {
+      let lease = input.takePassLease();
+      if (lease === undefined && tracker !== undefined) {
+        waiting++;
+        syncDeadline();
+        try {
+          lease = await tracker.acquireWhenAvailable(input.projectId, input.agentId, input.signal, input.taskId, input.priority, input.concurrency);
+        } finally {
+          waiting--;
+        }
+      }
+      running++;
+      syncDeadline();
+      let handle: WorkspaceHandle | undefined;
+      try {
+        if (request.stageId === "rank") await input.beforeRank();
+        handle = await forkReviewWorkspace(input.seed, input.signal);
+        const rawOutput = await input.runAgent(handle, request);
+        const result = parseReviewResult(rawOutput, this.deps.reviewProvider.kind);
+        if (input.hosted && request.stageId === "rank" && result.existingThreadFindings === undefined) {
+          throw new Error("Deep review consolidation omitted existingThreadFindings");
+        }
+        return { rawOutput, result };
+      } finally {
+        running--;
+        if (handle !== undefined) {
+          await runner.destroyWorkspace(handle).catch((err: unknown) =>
+            log.warn({ err, taskId: input.taskId, stageId: request.stageId }, "failed to destroy deep review stage workspace")
+          );
+        }
+        if (lease !== undefined) tracker?.release(lease);
+        syncDeadline();
+      }
+    };
+
+    return runDeepReview({
+      signal: input.signal,
+      runStage,
+      selectCandidates: input.selectCandidates,
+      priorThreads: input.priorThreads,
+      hosted: input.hosted,
+      isRetryableError: (error) => !(error instanceof DeepReviewStaleError),
+      emit: input.emit,
+      records: input.records,
+    });
+  }
 
   private withAbortSignal<T>(operation: Promise<T>, signal: AbortSignal, timeoutError: Error): Promise<T> {
     if (signal.aborted) return Promise.reject(toRejectionError(signal.reason, timeoutError));

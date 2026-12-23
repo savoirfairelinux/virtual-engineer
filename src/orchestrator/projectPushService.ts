@@ -124,7 +124,10 @@ export class ProjectPushService {
       let vcsConnector: VcsConnector;
       try {
         const connector = preparedConnectors === undefined
-          ? await this.dependencies.resolveVcsConnectorForTarget(target.integrationId, { repoKey: target.repoKey })
+          ? await this.dependencies.resolveVcsConnectorForTarget(
+              target.integrationId,
+              { repoKey: target.repoKey, targetBranch: target.targetBranch },
+            )
           : preparedConnectors.get(target.id);
         if (!connector) throw new Error("No VCS connector was available when preparing the checkout");
         vcsConnector = connector;

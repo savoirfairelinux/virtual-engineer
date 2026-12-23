@@ -7,16 +7,20 @@ import { TaskLifecycleCoordinator } from "../../src/orchestrator/taskLifecycleCo
 import { ConcurrencyDrainError } from "../../src/orchestrator/concurrencyTracker.js";
 import { AgentWorkerProtocolError } from "../../src/workspace/agentWorkerProtocol.js";
 import { computeCommentHash, computeThreadReplyHash } from "../../src/review/commentHash.js";
+import { computeCycleCost } from "../../src/agents/cycleCost.js";
+import { renderReviewOverview } from "../../src/review/reviewOverview.js";
 import {
   makeExternalChangeId,
   makeProjectId,
   makeTaskId,
   makeTicketId,
   type AgentAdapter,
+  type AgentResult,
   type ProjectRecord,
   type ReviewChangeDetails,
   type ReviewChangeDiff,
   type ReviewDiscussionThread,
+  type ReviewOverviewPublication,
   type ReviewProvider,
   type Task,
   type TaskState,
@@ -25,6 +29,7 @@ import {
 } from "../../src/interfaces.js";
 
 const CHANGE_ID = makeExternalChangeId("p~master~Iabc");
+type ReviewOrchestratorDepsOverride = Partial<import("../../src/review/reviewOrchestrator.js").ReviewOrchestratorDeps>;
 
 describe("buildReviewSystemPrompt", () => {
   it("keeps the output contract out of MCP-native agent prompts", () => {
@@ -259,6 +264,7 @@ function makeDeps(
     workspaceRunner: runner,
     resolveAgentForProject: vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       model: "test-model",
       token: "gh_test_token",
@@ -883,6 +889,40 @@ describe("ReviewOrchestrator.startReviewTask", () => {
 });
 
 describe("ReviewOrchestrator.runReview â happy path", () => {
+  it("clones review history and passes the target branch log in the prompt", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner, handle } = makeWorkspaceRunner();
+    const execGitInVolume = vi.fn(async (_handle: unknown, args: string[]) =>
+      args.at(-1) === "--" ? "\x1eabc1234\x1f2026-11-20\x1fnet: fix timeout\n" : "");
+    (runner as unknown as { execGitInVolume: typeof execGitInVolume }).execGitInVolume = execGitInVolume;
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner)).runReview(initial.taskId);
+
+    expect(runner.prepareProjectWorkspace).toHaveBeenCalledWith(
+      handle, expect.any(Array), undefined, undefined, expect.any(AbortSignal), { historyDepth: 50 },
+    );
+    expect(execGitInVolume).toHaveBeenCalledWith(handle, expect.arrayContaining(["refs/heads/main"]), undefined, expect.any(AbortSignal));
+    const prompt = (runner.runReviewInDocker.mock.calls[0]?.[1] as { prompt: string }).prompt;
+    expect(prompt).toContain("## Repository history");
+    expect(prompt).toContain("commit abc1234 (2026-11-20)\nnet: fix timeout");
+  });
+
+  it("reviews without history when reading it fails", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner } = makeWorkspaceRunner();
+    (runner as unknown as { execGitInVolume: () => Promise<string> }).execGitInVolume = vi.fn(async () => {
+      throw new Error("shallow file missing");
+    });
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner)).runReview(initial.taskId);
+
+    const prompt = (runner.runReviewInDocker.mock.calls[0]?.[1] as { prompt: string }).prompt;
+    expect(prompt).not.toContain("## Repository history");
+    expect(mocks.provider.postReviewComments).toHaveBeenCalledOnce();
+  });
+
   it("runs the full Docker path: PENDING â RUNNING â COMMENTING â WATCHING", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING" });
     const mocks = makeMocks(initial);
@@ -1698,6 +1738,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
       undefined,
       undefined,
       expect.any(AbortSignal),
+      { historyDepth: 50 },
     );
     expect(runner.applyPriorPatchset).toHaveBeenCalledWith(
       expect.anything(),
@@ -1729,6 +1770,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const { runner } = makeWorkspaceRunner();
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "copilot_native" as const,
       model: undefined,
       token: "gh_test_token",
@@ -1763,6 +1805,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
       "npm ci",
       undefined,
       expect.any(AbortSignal),
+      { historyDepth: 50 },
     );
   });
 
@@ -1773,6 +1816,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const projectAdapter = { name: "copilot" } as AgentAdapter;
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: projectAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       model: "gpt-5",
       token: "project-specific-token",
@@ -1801,6 +1845,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     const { runner } = makeWorkspaceRunner();
     const resolveAgentForProject = vi.fn(async () => ({
       adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       reviewStrategy: "ve_direct" as const,
       model: "gpt-5",
       token: "project-specific-token",
@@ -1929,6 +1974,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
       project.id === makeProjectId("proj-1")
         ? {
             adapter: adapterA,
+            concurrency: { integrationKey: "copilot-a", perIntegration: 1 },
           reviewStrategy: "ve_direct" as const,
             model: "model-a",
             token: "token-a",
@@ -1937,6 +1983,7 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
           }
         : {
             adapter: adapterB,
+            concurrency: { integrationKey: "copilot-b", perIntegration: 1 },
           reviewStrategy: "ve_direct" as const,
             model: "model-b",
             token: "token-b",
@@ -2420,6 +2467,7 @@ describe("ReviewOrchestrator.runReview â failure paths", () => {
       expect.any(AbortSignal),
       initial.taskId,
       expect.any(Number),
+      { integrationKey: "copilot-1", perIntegration: 1 },
     );
     expect(concurrencyTracker.release).toHaveBeenCalledOnce();
     expect(concurrencyTracker.release).toHaveBeenCalledWith(lease);
@@ -3434,6 +3482,419 @@ describe("ReviewOrchestrator.runReview - discussion replies", () => {
 
     expect(mocks.store.getHandledThreadReplyHashes).not.toHaveBeenCalled();
     expect(mocks.store.markThreadReplyPosted).not.toHaveBeenCalled();
+  });
+});
+
+describe("ReviewOrchestrator.runReview - deep review", () => {
+  const STAGES = [
+    ["intent and scope", "intent"],
+    ["control flow and data", "logic"],
+    ["state, lifetime, and concurrency", "state"],
+    ["contracts and integration", "contracts"],
+    ["regression coverage and operational guidance", "maintainability"],
+  ] as const;
+
+  function stageOf(prompt: string): string {
+    if (prompt.includes("# Consolidation Workflow")) return "rank";
+    return STAGES.find(([title]) => prompt.includes(`## Scope of this pass: ${title}`))?.[1] ?? "unknown";
+  }
+
+  function rawReview(comments: unknown[], summary = ""): string {
+    return ["REVIEW_RESULT_START", JSON.stringify({ comments, summary, vote: -1, replies: [] }), "REVIEW_RESULT_END"].join("\n");
+  }
+
+  function deepRunner(stage: (stageId: string, signal: AbortSignal | undefined) => Promise<string>) {
+    const { runner, handle } = makeWorkspaceRunner();
+    let forks = 0;
+    let active = 0;
+    const seen = { maxActive: 0, prompts: new Map<string, string>(), handles: [] as unknown[] };
+    const forkReviewWorkspace = vi.fn(async () => ({ ...handle, containerId: `fork-${++forks}` }));
+    (runner as unknown as { forkReviewWorkspace: typeof forkReviewWorkspace }).forkReviewWorkspace = forkReviewWorkspace;
+    (runner as unknown as { execGitInVolume: () => Promise<string> }).execGitInVolume = vi.fn(async () =>
+      "\x1eabc1234\x1f2026-11-20\x1fnet: fix timeout\n");
+    runner.runReviewInDocker.mockImplementation(async (
+      workspace: unknown,
+      input: { prompt: string; abortSignal?: AbortSignal },
+      callbacks?: { onStderrChunk?: (chunk: string) => void },
+    ) => {
+      const stageId = stageOf(input.prompt);
+      seen.prompts.set(stageId, input.prompt);
+      seen.handles.push(workspace);
+      active++;
+      seen.maxActive = Math.max(seen.maxActive, active);
+      try {
+        callbacks?.onStderrChunk?.(`${JSON.stringify({ __ve_event: true, type: "assistant.usage", data: { model: "m", inputTokens: 10, outputTokens: 5, cost: 0.01 } })}\n`);
+        return { rawOutput: await stage(stageId, input.abortSignal) };
+      } finally {
+        active--;
+      }
+    });
+    return { runner, handle, forkReviewWorkspace, seen };
+  }
+
+  function deepAgent(): ReviewOrchestratorDepsOverride {
+    return {
+      resolveAgentForProject: vi.fn(async () => ({
+        adapter: { name: "copilot" } as AgentAdapter,
+        concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
+        reviewStrategy: "ve_direct" as const,
+        reviewDepth: "deep" as const,
+        model: "test-model",
+        token: "gh_test_token",
+        systemPrompt: "You are a code reviewer.",
+        instructionsPrompt: "Bound workflow instructions.",
+      })),
+    };
+  }
+
+  it.each(["github", "gitlab"] as const)("links verified external %s threads in the hosted overview", async (kind) => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const changeUrl = kind === "github" ? "https://github.example/org/repo/pull/42" : "https://gitlab.example/org/repo/-/merge_requests/42";
+    const threadUrl = kind === "github" ? `${changeUrl}#discussion_r123` : "#note_123";
+    mocks.provider.getChangeDetails = vi.fn(async () => makeDetails({ url: changeUrl }));
+    let body = "";
+    mocks.provider = {
+      ...mocks.provider, kind,
+      getDiscussionThreads: vi.fn(async () => [
+        {
+          threadId: "external-1", file: "src/a.ts", line: 1, resolved: false,
+          comments: [{ author: "alice", message: "Guard is missing", isOwn: false, url: threadUrl }],
+        },
+        {
+          threadId: "external-2", file: "src/a.ts", line: 2, resolved: false,
+          comments: [{ author: "bob", message: "Unsafe URL", isOwn: false, url: "https://evil.example/phishing#note_123" }],
+        },
+      ]),
+      postThreadReply: vi.fn(async () => undefined),
+      postReviewOverview: vi.fn(async (_id: unknown, _revision: unknown, publication: ReviewOverviewPublication) => {
+        body = renderReviewOverview({
+          score: publication.score, summary: publication.summary, changeOverview: publication.changeOverview,
+          findings: publication.previous.map(({ comment, url }) => ({ comment, status: "previous", url: url ?? undefined })),
+        });
+        return { findings: [], remoteId: null, advisoryOnly: false };
+      }),
+    };
+    const { runner } = deepRunner(async (stageId) => JSON.stringify({
+      comments: [], summary: stageId === "intent" ? "SPECIALISTS: none" : "Still blocked",
+      changeOverview: "Adds a guard.", requiredAction: "Fix the guard.", priorFindingAssessments: [],
+      [kind === "github" ? "reviewAction" : "approvalAction"]: kind === "github" ? "REQUEST_CHANGES" : "UNAPPROVE",
+      replies: [], ...(stageId === "rank" ? { existingThreadFindings: [
+        { threadId: "external-1", severity: "error" }, { threadId: "external-2", severity: "warning" },
+      ] } : {}),
+    }));
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId);
+    expect(body).toContain(`](${new URL(threadUrl, changeUrl).href})`);
+    expect(body).toContain("alice: Guard is missing");
+    expect(body).toContain("bob: Unsafe URL");
+    expect(body).not.toContain("evil.example");
+    expect(body).toContain("Previously reported");
+  });
+
+  it.each([
+    [undefined, /omitted existingThreadFindings/],
+    [[{ threadId: "invented", severity: "error" }], /Invalid existing review thread reference/],
+  ])("rejects missing or invented external references before publishing", async (references, error) => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const postReviewOverview = vi.fn();
+    mocks.provider = {
+      ...mocks.provider, kind: "github", postReviewOverview,
+      getDiscussionThreads: vi.fn(async () => []),
+      postThreadReply: vi.fn(async () => undefined),
+    };
+    const { runner } = deepRunner(async (stageId) => JSON.stringify({
+      comments: [], summary: stageId === "intent" ? "SPECIALISTS: none" : "summary",
+      changeOverview: "Adds a guard.", requiredAction: "", priorFindingAssessments: [],
+      reviewAction: "COMMENT", replies: [],
+      ...(stageId === "rank" && references !== undefined ? { existingThreadFindings: references } : {}),
+    }));
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId)).rejects.toThrow(error);
+    expect(postReviewOverview).not.toHaveBeenCalled();
+    expect(mocks.store.transition).not.toHaveBeenCalledWith(initial.taskId, "REVIEW_COMMENTING");
+  });
+
+  it("persists worker diagnostics when every deep-review finding stage fails", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const error = new AgentWorkerProtocolError("Agent worker returned invalid JSON", "partial deep result", {
+      code: 1, stderr: "invalid worker envelope",
+    });
+    const { runner } = deepRunner(async () => { throw error; });
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId))
+      .rejects.toThrow(/every finding stage failed/);
+
+    const failedCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(failedCycle.agentLogs).toBe("partial deep result");
+    expect(failedCycle.metadata["workerOutput"]).toEqual(error.diagnostics);
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(10);
+  });
+
+  it("persists worker diagnostics when the final deep-review stage exhausts retries", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const error = new AgentWorkerProtocolError("Agent worker returned invalid JSON", "partial rank result", {
+      code: 1, stderr: "invalid final envelope",
+    });
+    const { runner } = deepRunner(async (stageId) => {
+      if (stageId === "rank") throw error;
+      return rawReview([]);
+    });
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent())).runReview(initial.taskId))
+      .rejects.toThrow(/final stage failed/);
+
+    const failedCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(failedCycle.agentLogs).toBe("partial rank result");
+    expect(failedCycle.metadata["workerOutput"]).toEqual(error.diagnostics);
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(7);
+  });
+
+  it("runs six stages from one checkout, one slot at a time, and posts the final stage", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    mocks.provider.getDiscussionThreads = vi.fn(async () => [{
+      threadId: "disc-1", file: "src/a.ts", line: 1, resolved: false,
+      comments: [{ author: "alice", message: "Why this?", isOwn: false }],
+    }]);
+    mocks.provider.postThreadReply = vi.fn(async () => undefined);
+    const { runner, handle, forkReviewWorkspace, seen } = deepRunner(async (stageId) => {
+      if (stageId === "intent") return rawReview([{ file: "src/a.ts", line: 1, message: "Does more than it says", severity: "warning" }]);
+      if (stageId === "logic") {
+        return rawReview([
+          { file: "src/elsewhere.ts", line: 4, message: "Outside the diff", severity: "error" },
+          { file: "src/a.ts", line: 2, message: "Cosmetic only", severity: "nit" },
+        ]);
+      }
+      if (stageId === "rank") return rawReview([{ file: "src/a.ts", line: 1, message: "Ranked finding", severity: "error" }], "final summary");
+      return rawReview([]);
+    });
+    const queue: Array<() => void> = [];
+    let held = 0;
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(() => {
+        const lease = {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+        if (held === 0) {
+          held = 1;
+          return Promise.resolve(lease);
+        }
+        return new Promise((resolve) => queue.push(() => resolve(lease)));
+      }),
+      release: vi.fn(() => {
+        const next = queue.shift();
+        if (next === undefined) held = 0;
+        else next();
+      }),
+    };
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      concurrencyTracker: concurrencyTracker as never,
+    })).runReview(initial.taskId);
+
+    expect(runner.createWorkspace).toHaveBeenCalledOnce();
+    expect(runner.prepareProjectWorkspace).toHaveBeenCalledOnce();
+    expect(runner.applyPriorPatchset).toHaveBeenCalledOnce();
+    expect(forkReviewWorkspace).toHaveBeenCalledTimes(6);
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(6);
+    expect(seen.handles).not.toContain(handle);
+    expect(runner.destroyWorkspace).toHaveBeenCalledTimes(7);
+    expect(seen.maxActive).toBe(1);
+    expect(concurrencyTracker.acquireWhenAvailable).toHaveBeenCalledTimes(6);
+    for (const call of concurrencyTracker.acquireWhenAvailable.mock.calls as unknown[][]) {
+      expect(call[5]).toEqual({ integrationKey: "copilot-1", perIntegration: 1 });
+    }
+    expect(concurrencyTracker.release).toHaveBeenCalledTimes(6);
+
+    for (const stageId of [...STAGES.map(([, id]) => id), "rank"]) {
+      expect(seen.prompts.get(stageId)).toContain("commit abc1234 (2026-11-20)");
+    }
+    for (const [, stageId] of STAGES) {
+      expect(seen.prompts.get(stageId)).not.toContain("Why this?");
+      expect(seen.prompts.get(stageId)).not.toContain("Bound workflow instructions.");
+    }
+    const rankPrompt = seen.prompts.get("rank") ?? "";
+    expect(rankPrompt).toContain("Why this?");
+    expect(rankPrompt).toContain("[1] src/a.ts:1 (warning) Does more than it says");
+    expect(rankPrompt).not.toContain("Outside the diff");
+    expect(rankPrompt).not.toContain("Cosmetic only");
+
+    expect(mocks.provider.postReviewComments).toHaveBeenCalledWith(
+      CHANGE_ID, 2,
+      [expect.objectContaining({ message: "Ranked finding" })],
+      expect.stringContaining("final summary"),
+      undefined,
+      expect.any(AbortSignal),
+    );
+    const finalCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(finalCycle.metadata).toMatchObject({ reviewDepth: "deep" });
+    expect((finalCycle.metadata["stages"] as Array<{ id: string; failed: boolean }>).map((stage) => [stage.id, stage.failed]))
+      .toEqual([["intent", false], ["logic", false], ["state", false], ["contracts", false], ["maintainability", false], ["rank", false]]);
+    const events = finalCycle.agentEvents ?? [];
+    expect(events.filter((event) => event.type === "review.agent_started")).toHaveLength(1);
+    expect(events.filter((event) => event.type === "review.stage_completed")).toHaveLength(6);
+    const usage = events.filter((event) => event.type === "assistant.usage");
+    expect(usage.map((event) => (event.data as { stageId: string }).stageId).sort())
+      .toEqual(["contracts", "intent", "logic", "maintainability", "rank", "state"]);
+    expect(computeCycleCost(events).tokens.input).toBe(60);
+  });
+
+  it("keeps stage summaries and below-floor findings through consolidation and counts retry usage", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    let logicAttempts = 0;
+    let rankPrompt = "";
+    const { runner, seen } = deepRunner(async (stageId) => {
+      if (stageId === "intent") {
+        return rawReview([], "SPECIALISTS: logic\nIntent summary: this change affects merge behavior.");
+      }
+      if (stageId === "logic") {
+        logicAttempts++;
+        if (logicAttempts === 1) throw new Error("transient stage failure");
+        return rawReview(
+          [{ file: "src/a.ts", line: 2, message: "Warning candidate", severity: "warning" }],
+          "A merge-only path has behavior changes that cannot be anchored inline.",
+        );
+      }
+      if (stageId === "rank") {
+        rankPrompt = seen.prompts.get("rank") ?? "";
+        return rawReview(
+          [{ file: "src/a.ts", line: 2, message: "Warning candidate", severity: "warning" }],
+          "final summary",
+        );
+      }
+      return rawReview([]);
+    });
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      reviewMinSeverity: "error",
+    })).runReview(initial.taskId);
+
+    expect(rankPrompt).toContain("Intent summary: this change affects merge behavior.");
+    expect(rankPrompt).toContain("A merge-only path has behavior changes that cannot be anchored inline.");
+    expect(rankPrompt).toContain("[1] src/a.ts:2 (warning) Warning candidate");
+    expect(rankPrompt).not.toContain("SPECIALISTS:");
+    expect(mocks.provider.postReviewComments).toHaveBeenCalledWith(
+      CHANGE_ID, 2, [], expect.stringContaining("Warning candidate"), undefined, expect.any(AbortSignal),
+    );
+
+    const finalCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    const usage = (finalCycle.agentEvents ?? []).filter((event) => event.type === "assistant.usage");
+    expect(usage.filter((event) => (event.data as { stageId: string }).stageId === "logic")
+      .map((event) => (event.data as { attempt: number }).attempt)).toEqual([1, 2]);
+    expect(computeCycleCost(finalCycle.agentEvents).tokens.input).toBe(40);
+  });
+
+  it("requeues a deep review when shutdown drains a stage slot", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner, seen } = deepRunner(async (stageId) => {
+      if (stageId === "intent") return rawReview([], "SPECIALISTS: logic, state");
+      if (stageId === "logic") {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return rawReview([]);
+    });
+    const lease = {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+    let acquisitions = 0;
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(() => {
+        acquisitions++;
+        return acquisitions <= 2 ? Promise.resolve(lease) : Promise.reject(new ConcurrencyDrainError());
+      }),
+      release: vi.fn(),
+    };
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      concurrencyTracker: concurrencyTracker as never,
+    })).runReview(initial.taskId)).resolves.toBeUndefined();
+
+    expect(acquisitions).toBe(3);
+    expect(seen.prompts.has("rank")).toBe(false);
+    expect(mocks.store.transition).toHaveBeenCalledWith(
+      initial.taskId, "REVIEW_PENDING", { reason: "shutdown-before-agent-start" }, "REVIEW_RUNNING",
+    );
+    expect(mocks.store.transition).not.toHaveBeenCalledWith(initial.taskId, "REVIEW_FAILED");
+  });
+
+  it("takes the superseded path without running the final stage when a newer patchset lands", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner, forkReviewWorkspace, seen } = deepRunner(async () => rawReview([], "done"));
+    let latestPatchset = 2;
+    mocks.provider.getChangeDetails = vi.fn(async () =>
+      makeDetails({ currentPatchset: latestPatchset })) as ReviewProvider["getChangeDetails"];
+    const lease = {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+    let acquisitions = 0;
+    let releaseRank: ((value: typeof lease) => void) | undefined;
+    let notifyRankQueued: (() => void) | undefined;
+    const rankQueued = new Promise<void>((resolve) => { notifyRankQueued = resolve; });
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(() => {
+        acquisitions++;
+        if (acquisitions === 6) {
+          notifyRankQueued?.();
+          return new Promise<typeof lease>((resolve) => { releaseRank = resolve; });
+        }
+        return Promise.resolve(lease);
+      }),
+      release: vi.fn(),
+    };
+
+    const review = new ReviewOrchestrator(makeDeps(mocks, runner, {
+      ...deepAgent(),
+      concurrencyTracker: concurrencyTracker as never,
+    })).runReview(initial.taskId);
+    await rankQueued;
+    latestPatchset = 3;
+    releaseRank?.(lease);
+    await review;
+
+    const superseded = mocks.store.saveAgentCycle.mock.calls
+      .map((call: unknown[]) => call[2] as AgentResult)
+      .find((cycle: AgentResult) => cycle.metadata["superseded"] === true);
+    expect(superseded?.metadata).toMatchObject({ latestPatchset: 3, reviewDepth: "deep" });
+    expect(superseded?.metadata["stages"]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "rank", attempts: 1, durationMs: expect.any(Number), failed: true }),
+    ]));
+    expect(mocks.store.updateExternalChangeId).toHaveBeenCalledWith(initial.taskId, CHANGE_ID, 3, expect.anything());
+    // Five finding stages of the stale pass, then all six stages of the rerun.
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(11);
+    expect(forkReviewWorkspace).toHaveBeenCalledTimes(11);
+    expect(seen.prompts.has("rank")).toBe(true);
+  });
+
+  it("stops every running stage on timeout and destroys each fork and the seed", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner, forkReviewWorkspace } = deepRunner(async (stageId, signal) => {
+      if (stageId === "intent") return rawReview([]);
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+
+    await expect(new ReviewOrchestrator(makeDeps(mocks, runner, { ...deepAgent(), agentTimeoutMs: 50 }))
+      .runReview(initial.taskId)).rejects.toThrow("Review timed out after 50ms");
+
+    expect(forkReviewWorkspace).toHaveBeenCalledTimes(5);
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(5);
+    expect(runner.destroyWorkspace).toHaveBeenCalledTimes(6);
+    expect(mocks.store.transition).toHaveBeenCalledWith(initial.taskId, "REVIEW_FAILED");
+    const failedCycle = mocks.store.saveAgentCycle.mock.calls.at(-1)?.[2] as AgentResult;
+    expect(failedCycle.metadata["stages"]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "intent", failed: false }),
+      expect.objectContaining({ id: "logic", attempts: 1, durationMs: expect.any(Number), failed: true }),
+      expect.objectContaining({ id: "state", attempts: 1, durationMs: expect.any(Number), failed: true }),
+      expect.objectContaining({ id: "contracts", attempts: 1, durationMs: expect.any(Number), failed: true }),
+      expect.objectContaining({ id: "maintainability", attempts: 1, durationMs: expect.any(Number), failed: true }),
+    ]));
+    expect(failedCycle.agentEvents?.filter((event) => event.type === "review.stage_failed")).toHaveLength(4);
   });
 });
 

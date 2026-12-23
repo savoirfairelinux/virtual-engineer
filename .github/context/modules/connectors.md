@@ -139,6 +139,7 @@ GitHub PR review diff retrieval paginates the `/files` listing (100 files/page) 
 ### `GitLabMergeRequestReviewProvider` — [src/connectors/gitlabMergeRequestReviewProvider.ts](../../../src/connectors/gitlabMergeRequestReviewProvider.ts)
 
 - Reviewer-side `ReviewProvider` (`kind = "gitlab"`) that lets VE act as a reviewer on GitLab MRs, mirroring the Gerrit/GitHub providers.
+- Discussion comments carry relative `#note_<id>` anchors, resolved and validated against the reviewed MR before use in an overview.
 - Built via the `gitlab` descriptor's `createReviewer`; resolves base URL, OAuth/PAT token, and project id (with the VE-project repo binding as the source of truth and `config.projectId` as a legacy fallback).
 - `changeId` accepts `project#iid` or a legacy bare `iid` (which falls back to the bound project).
 - `isReviewer()` resolves `/user` and compares MR reviewers; `ensureReviewerAssignment()` updates `reviewer_ids` as a union, preserving all existing reviewers.
