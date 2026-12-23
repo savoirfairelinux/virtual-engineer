@@ -18,6 +18,10 @@ Shared SSH transport and Gerrit protocol helper. Encapsulates `ssh gerrit …` e
 
 `buildGerritGitSshCommand()` derives Git SSH options from the same builder and POSIX-quotes every argument, including key and known-hosts paths. It omits the builder's final `-- <host>` pair because Git supplies its own SSH options and destination. Branch discovery, review diff fetches, and VCS operations use this wrapper rather than reconstructing SSH flags independently.
 
+The `owner:self` account lookup is scoped to the Gerrit credentials for the
+push target. If the lookup fails, it reports the failure without logging SSH
+command or response details and lets the VCS connector use its fallback.
+
 ### `GitLabHttpClient` — [src/connectors/gitlabHttpClient.ts](../../../src/connectors/gitlabHttpClient.ts)
 
 Shared HTTP helper with `Authorization: Bearer` injection, error translation, paginated fetching, and bounded credential redaction for URLs and upstream response bodies. Used by both `GitLabIssueConnector` and `GitLabMergeRequestConnector`, so the same runtime path works for both GitLab PATs and GitLab OAuth access tokens.

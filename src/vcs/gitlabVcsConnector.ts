@@ -4,7 +4,14 @@
  */
 
 import { getLogger } from "../logger.js";
-import type { ExistingReview, VcsConnector, VcsPushResult } from "./vcsConnector.js";
+import {
+  DEFAULT_GIT_COMMIT_IDENTITY,
+  normalizeGitIdentityValue,
+  type ExistingReview,
+  type GitCommitIdentity,
+  type VcsConnector,
+  type VcsPushResult,
+} from "./vcsConnector.js";
 import { buildFeatureBranchRef } from "./branchNaming.js";
 import type { ReviewComment } from "../interfaces.js";
 import { ReviewApiError } from "../interfaces.js";
@@ -40,8 +47,8 @@ export interface GitLabVcsConnectorConfig {
   baseUrl: string;
   projectId: string | number;
   token: string;
-  gitAuthorName: string;
-  gitAuthorEmail: string;
+  gitAuthorName?: string | undefined;
+  gitAuthorEmail?: string | undefined;
   /** Target branch for MR creation. Defaults to "main". */
   targetBranch?: string;
 }
@@ -60,6 +67,13 @@ export class GitLabVcsConnector implements VcsConnector {
       config.token,
       (statusCode, url, body) => new ReviewApiError(statusCode, url, body)
     );
+  }
+
+  resolveCommitIdentity(): Promise<GitCommitIdentity> {
+    return Promise.resolve({
+      name: normalizeGitIdentityValue(this.config.gitAuthorName) ?? DEFAULT_GIT_COMMIT_IDENTITY.name,
+      email: normalizeGitIdentityValue(this.config.gitAuthorEmail) ?? DEFAULT_GIT_COMMIT_IDENTITY.email,
+    });
   }
 
   buildPushSpec(_baseBranch: string, taskId: string, ticketTitle?: string | null): { ref: string; topic?: string } {

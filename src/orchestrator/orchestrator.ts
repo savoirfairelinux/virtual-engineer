@@ -1,7 +1,9 @@
 import pRetry from "p-retry";
 import { randomUUID } from "crypto";
 import type {
+  AgentResult,
   FeedbackItem,
+  Integration,
   IntegrationBindingContext,
   ReviewConnector,
   TicketConnector,
@@ -37,24 +39,68 @@ import {
 import { clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { normalizeAgentResult, getModifiedFileCount } from "../agents/agentEventTypes.js";
 import { resolveProviderOptions } from "../agents/providerOptions.js";
-import type { VcsConnector } from "../vcs/vcsConnector.js";
+import { getProviderDescriptor } from "../plugins/registry.js";
+import { normalizeGitIdentityValue, type GitCommitIdentity, type VcsConnector } from "../vcs/vcsConnector.js";
 import { VcsConnectorFactory } from "../vcs/vcsFactory.js";
 import { redactUrls } from "../utils/redactUrl.js";
 import { toRejectionError } from "../utils/rejection.js";
 import { describeContextOverflow, isInfrastructureError } from "../utils/errorClassifier.js";
 import {
   buildAgentTaskContext,
-  resolveChangeIdContinuityRepoKeys,
   type ProjectAgentRuntime,
 } from "./agentContextBuilder.js";
 import { AgentRuntimeResolver } from "./agentRuntimeResolver.js";
-import { ProjectPushService } from "./projectPushService.js";
+import { ProjectPushService, StalePushIntegrationError } from "./projectPushService.js";
 import { enrichPushTargets } from "./pushTargetEnrichment.js";
 import { ProjectConnectorResolver } from "./projectConnectorResolver.js";
 import { type ProjectModeDeps } from "./projectMode.js";
 export type { ProjectModeDeps } from "./projectMode.js";
 
 const log = getLogger("orchestrator");
+
+/** Config keys that only affect webhook intake or reviewing, never cloning, identity, or pushing. */
+const NON_PUSH_CONFIG_KEYS = new Set(["webhookSecret", "webhookAllowedIps", "reviewerAccountId"]);
+const GIT_AUTHOR_CONFIG_KEYS = new Set(["gitAuthorName", "gitAuthorEmail"]);
+
+/**
+ * Snapshot of the integration settings that can affect a push. Author fields are
+ * compared by their effective value. Unknown keys are kept so a new push-relevant
+ * field is never silently ignored.
+ */
+function pushIntegrationFingerprint(integration: Integration | null): string | null {
+  if (integration === null) return null;
+  let config: unknown = integration.configJson;
+  try {
+    const parsed = JSON.parse(integration.configJson) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const stored = parsed as Record<string, unknown>;
+      const normalized = getProviderDescriptor(integration.provider)?.normalizeStoredConfig?.(stored) ?? stored;
+      config = Object.fromEntries(Object.entries(normalized)
+        .filter(([key]) => !NON_PUSH_CONFIG_KEYS.has(key))
+        .map(([key, value]) => [key, GIT_AUTHOR_CONFIG_KEYS.has(key) ? normalizeGitIdentityValue(value) : value] as const)
+        .filter(([, value]) => value !== undefined)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    }
+  } catch {
+    // Compare the raw JSON when it cannot be parsed.
+  }
+  return JSON.stringify([integration.provider, integration.enabled, config]);
+}
+
+/**
+ * Fail a completed cycle whose commits can no longer be pushed, keeping the logs
+ * and events that record what the worker did and what it cost.
+ */
+function discardStaleResult(result: AgentResult, summary: string): AgentResult {
+  return {
+    status: "failed",
+    modifiedFiles: [],
+    summary,
+    agentLogs: result.agentLogs,
+    agentEvents: result.agentEvents,
+    metadata: { stalePushIntegration: true },
+  };
+}
 
 function getCloneUrlProjectPath(cloneUrl: string): string | null {
   let repositoryPath: string;
@@ -536,11 +582,6 @@ export class Orchestrator {
     return this.projectConnectorResolver.tryResolveVcsConnectorForTarget(integrationId, context);
   }
 
-  /** Resolve the VCS connector for a push target, throwing if none is available. */
-  private async resolveVcsConnectorForTarget(integrationId: string, context?: IntegrationBindingContext): Promise<VcsConnector> {
-    return this.projectConnectorResolver.resolveVcsConnectorForTarget(integrationId, context);
-  }
-
   /** Resolve the ticket connector for a project-bound task via the project's ticket source. */
   private async resolveTicketConnector(task: Pick<Task, "taskId" | "projectId">): Promise<TicketConnector> {
     return this.projectConnectorResolver.resolveTicketConnector(task);
@@ -778,11 +819,26 @@ export class Orchestrator {
         "preparing project-mode workspace"
       );
 
+      const readPushIntegration = async (id: string): Promise<Integration | null> => {
+        try {
+          return await (this.integrationStore ?? (this.stateStore as unknown as IntegrationStore)).getIntegration(id);
+        } catch {
+          throw new Error("Could not read push integration configuration");
+        }
+      };
+      const integrationIds = [...new Set(projectPushTargets.map((target) => target.integrationId))];
+      const integrationSnapshots = new Map(await Promise.all(integrationIds.map(async (id) => {
+        const integration = await readPushIntegration(id);
+        return [id, integration && { ...integration }] as const;
+      })));
+      const isIntegrationCurrent = async (id: string): Promise<boolean> =>
+        pushIntegrationFingerprint(integrationSnapshots.get(id) ?? null)
+          === pushIntegrationFingerprint(await readPushIntegration(id));
       const enrichment = await enrichPushTargets(projectPushTargets, {
-        getIntegration: (integrationId) =>
-          (this.integrationStore ?? (this.stateStore as unknown as IntegrationStore)).getIntegration(integrationId),
+        getIntegration: (id) => Promise.resolve(integrationSnapshots.get(id) ?? null),
         resolveIntegrationConfig: (integration) => this.projectConnectorResolver.resolveIntegrationConfig(integration),
-        resolveVcsConnectorForTarget: (integrationId, context) => this.resolveVcsConnectorForTarget(integrationId, context),
+        resolveVcsConnectorForTarget: (id, context) =>
+          this.projectConnectorResolver.resolveVcsConnectorForTarget(id, context, integrationSnapshots.get(id) ?? null),
       });
       if (!enrichment.ok) throw new Error(enrichment.reason);
 
@@ -814,18 +870,43 @@ export class Orchestrator {
           "no model resolved from project agent config — container will use adapter default (DEFAULT_COPILOT_MODEL)"
         );
       }
-      const rootConnector = await this.resolveVcsConnectorForTarget(root.integrationId, { repoKey: root.repoKey, targetBranch: root.targetBranch });
+      const rootConnector = await this.projectConnectorResolver.resolveVcsConnectorForTarget(
+        root.integrationId,
+        { repoKey: root.repoKey, targetBranch: root.targetBranch },
+        integrationSnapshots.get(root.integrationId) ?? null,
+      );
       const pushRef = await this.resolvePushRef(task, () =>
         rootConnector.buildPushSpec(cloneBranch, task.taskId, ticket.subject).ref
       );
 
       const hasPriorPatchset = await this.checkoutPriorPatchset(task, cycleNumber, activeHandle, root, rootConnector);
-      const changeIdContinuityRepoKeys = await resolveChangeIdContinuityRepoKeys(
-        projectPushTargets,
-        (target) => this.tryResolveVcsConnectorForTarget(target.integrationId, {
-          repoKey: target.repoKey,
-          targetBranch: target.targetBranch,
-        }),
+      const defaultIdentity = { name: this.config.gitAuthorName, email: this.config.gitAuthorEmail };
+      const identityLookups = new Map<string, Promise<GitCommitIdentity>>();
+      const targetSettings = await Promise.all(projectPushTargets.map(async (target) => {
+        const connector = target.id === root.id
+          ? rootConnector
+          : await this.projectConnectorResolver.tryResolveVcsConnectorForTarget(
+            target.integrationId,
+            { repoKey: target.repoKey, targetBranch: target.targetBranch },
+            integrationSnapshots.get(target.integrationId) ?? null,
+          );
+        let lookup = identityLookups.get(target.integrationId);
+        if (lookup === undefined && connector?.resolveCommitIdentity !== undefined) {
+          lookup = connector.resolveCommitIdentity();
+          identityLookups.set(target.integrationId, lookup);
+        }
+        return {
+          target,
+          connector,
+          identity: await lookup ?? defaultIdentity,
+          useChangeIdContinuity: connector?.useChangeIdContinuity === true,
+        };
+      }));
+      const commitIdentities = new Map<number, GitCommitIdentity>(
+        targetSettings.map(({ target, identity }) => [target.id, identity]),
+      );
+      const changeIdContinuityRepoKeys = new Set(
+        targetSettings.filter((settings) => settings.useChangeIdContinuity).map(({ target }) => target.repoKey),
       );
       const context = await buildAgentTaskContext({
         task,
@@ -847,8 +928,8 @@ export class Orchestrator {
         vendorComponents,
         projectRecord,
         agentContainerImage: this.config.agentContainerImage,
-        gitAuthorName: this.config.gitAuthorName,
-        gitAuthorEmail: this.config.gitAuthorEmail,
+        rootCommitIdentity: commitIdentities.get(root.id) ?? defaultIdentity,
+        commitIdentities,
         getChangesForTask: (taskId) => this.stateStore.getChangesForTask(taskId),
       });
 
@@ -863,7 +944,7 @@ export class Orchestrator {
       );
 
       // Normalize result to support both flat (single-repo) and repo-grouped (multi-repo) formats.
-      const normalizedResult = normalizeAgentResult(agentResult);
+      let normalizedResult = normalizeAgentResult(agentResult);
       const fileCount = getModifiedFileCount(agentResult.modifiedFiles);
 
       log.info(
@@ -894,6 +975,15 @@ export class Orchestrator {
           "task reached terminal state while agent was running; discarding result"
         );
         return;
+      }
+
+      if (normalizedResult.status === "success") {
+        const unchanged = await Promise.all(integrationIds.map((id) => isIntegrationCurrent(id).catch(() => false)));
+        if (unchanged.includes(false)) {
+          const summary = "Push integration configuration changed or became unreadable during the agent cycle; discarding the result";
+          log.warn({ taskId: task.taskId, cycleNumber }, summary);
+          normalizedResult = discardStaleResult(normalizedResult, summary);
+        }
       }
 
       if (normalizedResult.status === "no_change") {
@@ -929,31 +1019,53 @@ export class Orchestrator {
 
         // For Gerrit: agent commits[] are pre-validated; each becomes a separate change (topic-grouped).
         // For GitLab: all N commits land in one MR via force-push.
+        let stalePush: StalePushIntegrationError | undefined;
         if (task.projectId && this.projectMode && projectPushTargets.length > 0) {
-          await this.pushProjectChanges(
-            task,
-            activeHandle,
-            projectPushTargets,
-            commitMessage,
-            agentResult.commits,
-            projectRecord.gerritTopicOverride
-          );
+          try {
+            await this.pushProjectChanges(
+              task,
+              activeHandle,
+              projectPushTargets,
+              commitMessage,
+              agentResult.commits,
+              projectRecord.gerritTopicOverride,
+              new Map(targetSettings.map(({ target, connector }) => [target.id, connector])),
+              isIntegrationCurrent,
+            );
+          } catch (err) {
+            if (!(err instanceof StalePushIntegrationError)) throw err;
+            stalePush = err;
+          }
         }
 
-        task = await this.stateStore.transition(task.taskId, "IN_REVIEW");
-        const ticketConn = await this.resolveTicketConnector(task);
-        await ticketConn.transitionToInReview(task.ticketId);
+        if (stalePush !== undefined) {
+          const summary = `${stalePush.message}; discarding the result`;
+          log.warn({ taskId: task.taskId, cycleNumber }, summary);
+          await this.stateStore.saveAgentCycle(task.taskId, cycleNumber, discardStaleResult(normalizedResult, summary));
+          if (cycleNumber >= this.config.maxAgentCycles) {
+            await this.handleAbandoned(task, `Agent failed after ${cycleNumber} cycles`);
+            return;
+          }
+          const retryMetadata = isRetryCycle
+            ? pendingRetryMetadata(await this.stateStore.getStateTransitions(task.taskId))
+            : undefined;
+          pendingRetry = await this.stateStore.transition(task.taskId, "RETRY_CYCLE", retryMetadata);
+        } else {
+          task = await this.stateStore.transition(task.taskId, "IN_REVIEW");
+          const ticketConn = await this.resolveTicketConnector(task);
+          await ticketConn.transitionToInReview(task.ticketId);
 
-        // Opt-in (default off): post the review URL(s) as a ticket note. A fix may
-        // land in a different repo than the ticket, so the full URL is unambiguous.
-        // Only on cycle 1 — later cycles add patchsets to the same change/URL.
-        if (projectRecord?.postReviewLinkToTicket && cycleNumber === 1) {
-          const changes = await this.stateStore.getChangesForTask(task.taskId);
-          const links = changes
-            .filter((c) => c.status !== "NO_CHANGE" && c.status !== "ORPHANED" && c.reviewUrl)
-            .map((c) => `${c.repoKey}: ${c.reviewUrl}`);
-          if (links.length > 0) {
-            await this.addTicketNote(task, `Virtual Engineer opened a review:\n\n${links.join("\n")}`, false);
+          // Opt-in (default off): post the review URL(s) as a ticket note. A fix may
+          // land in a different repo than the ticket, so the full URL is unambiguous.
+          // Only on cycle 1 — later cycles add patchsets to the same change/URL.
+          if (projectRecord?.postReviewLinkToTicket && cycleNumber === 1) {
+            const changes = await this.stateStore.getChangesForTask(task.taskId);
+            const links = changes
+              .filter((c) => c.status !== "NO_CHANGE" && c.status !== "ORPHANED" && c.reviewUrl)
+              .map((c) => `${c.repoKey}: ${c.reviewUrl}`);
+            if (links.length > 0) {
+              await this.addTicketNote(task, `Virtual Engineer opened a review:\n\n${links.join("\n")}`, false);
+            }
           }
         }
       }
@@ -1111,6 +1223,8 @@ export class Orchestrator {
     fallbackCommitMessage: string,
     agentCommits: import("../interfaces.js").CommitDescriptor[] | undefined = undefined,
     topicOverride: string | null = null,
+    preparedConnectors?: ReadonlyMap<number, VcsConnector | undefined>,
+    isIntegrationCurrent?: (integrationId: string) => Promise<boolean>,
   ): Promise<void> {
     return this.projectPushService.pushProjectChanges(
       task,
@@ -1119,6 +1233,8 @@ export class Orchestrator {
       fallbackCommitMessage,
       agentCommits,
       topicOverride,
+      preparedConnectors,
+      isIntegrationCurrent,
     );
   }
 
@@ -1308,12 +1424,18 @@ export class Orchestrator {
 
   /**
    * Collect prior agent-cycle failure logs as feedback items for the next cycle.
+   * Logs of a cycle discarded for stale push settings describe a successful run,
+   * so they are not reported to the agent as a failure.
    */
   private async buildPriorFeedback(task: Task, reviewFeedback: FeedbackItem[] = []): Promise<FeedbackItem[]> {
     const cycles = await this.stateStore.getAgentCycles(task.taskId);
     const feedback: FeedbackItem[] = [];
     const lastCycle = cycles.at(-1);
-    if (lastCycle?.result.status === "failed" && lastCycle.result.agentLogs) {
+    if (
+      lastCycle?.result.status === "failed"
+      && lastCycle.result.agentLogs
+      && lastCycle.result.metadata["stalePushIntegration"] !== true
+    ) {
       feedback.push({
         source: "lint_failure",
         content: lastCycle.result.agentLogs.slice(0, 3000),

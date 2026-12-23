@@ -111,11 +111,15 @@ export function isGeneratedSshFilePath(filePath: string): boolean {
  * Write PEM private key material to a deterministic temp file and return its path.
  * Replaces the generated file atomically on every call.
  *
+ * The path is derived from both the integration and the key material, so a
+ * connector resolved from an older configuration snapshot never overwrites the
+ * key file that a connector for a rotated key already references.
+ *
  * @param pem         Decrypted PEM private key string.
- * @param integrationId  Used to derive a stable temp path unique to this integration.
+ * @param integrationId  Used with the key material to derive a stable temp path.
  */
 export function resolveKeyFromPem(pem: string, integrationId: string): string {
-  const path = join(generatedDirectory(), `key-${stableId(integrationId)}.pem`);
+  const path = join(generatedDirectory(), `key-${stableId(`${integrationId}\0${pem}`)}.pem`);
   return writeGeneratedFile(path, Buffer.from(pem, "utf8"), 0o600);
 }
 
@@ -125,10 +129,10 @@ export function resolveKeyFromPem(pem: string, integrationId: string): string {
  * Replaces the generated file atomically on every call.
  *
  * @param publicKey   OpenSSH-format public key string (from `ssh-add -L` or generated).
- * @param integrationId  Used to derive a stable temp path unique to this integration.
+ * @param integrationId  Used with the public key to derive a stable temp path.
  */
 export function resolveAgentPubKeyPath(publicKey: string, integrationId: string): string {
-  const path = join(generatedDirectory(), `agent-${stableId(integrationId)}.pub`);
+  const path = join(generatedDirectory(), `agent-${stableId(`${integrationId}\0${publicKey.trim()}`)}.pub`);
   return writeGeneratedFile(path, Buffer.from(publicKey.trim() + "\n", "utf8"), 0o644);
 }
 

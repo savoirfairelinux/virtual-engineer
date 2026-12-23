@@ -27,16 +27,13 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
   buildSubmissionMcpConfig,
 } from '../mcpSubmission.js';
 
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 const REASONING_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
 
@@ -55,7 +52,7 @@ function resolveCodexBinary(): string {
  * Environment Variable Allowlist (Security): the subprocess receives only
  * whitelisted env vars to prevent secrets leakage.
  */
-function buildCodexEnv(): Record<string, string> {
+function buildCodexEnv(mode: AgentRunOptions['mode']): Record<string, string> {
   const allowlist = [
     'PATH',
     'HOME',
@@ -66,10 +63,6 @@ function buildCodexEnv(): Record<string, string> {
     'USER',
     'LANG',
     'LC_ALL',
-    'GIT_AUTHOR_NAME',
-    'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_NAME',
-    'GIT_COMMITTER_EMAIL',
     'CODEX_API_KEY',
   ];
   const env: Record<string, string> = {};
@@ -79,11 +72,7 @@ function buildCodexEnv(): Record<string, string> {
       env[key] = value;
     }
   }
-  env['GIT_AUTHOR_NAME'] = GIT_AUTHOR_NAME;
-  env['GIT_AUTHOR_EMAIL'] = GIT_AUTHOR_EMAIL;
-  env['GIT_COMMITTER_NAME'] = GIT_COMMITTER_NAME;
-  env['GIT_COMMITTER_EMAIL'] = GIT_COMMITTER_EMAIL;
-  return env;
+  return { ...env, ...nativeGitIdentityEnv(mode) };
 }
 
 /**
@@ -287,7 +276,7 @@ export async function runCodexAgent(
     : agentInstructions;
   const fullAgentInstructions = appendSubmissionInstruction(baseInstructions, submission.toolName);
 
-  const env = buildCodexEnv();
+  const env = buildCodexEnv(mode);
   // Scope Codex's config + credentials to an isolated per-run directory rather
   // than the shared default `~/.codex`, so concurrent/successive runs on the
   // same HOME never see each other's auth.json or MCP registration.

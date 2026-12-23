@@ -302,4 +302,32 @@ describe("GerritVcsConnector", () => {
       await expect(connector.queryAuthorIdentity()).resolves.toBeUndefined();
     });
   });
+
+  describe("resolveCommitIdentity", () => {
+    it("looks up the SSH account when there are no configured overrides", async () => {
+      mockQueryOwnAccountIdentity.mockResolvedValue({ name: "Gerrit Bot", email: "gerrit@example.com" });
+      const noOverrides = new GerritVcsConnector({ ...mockConfig, gitAuthorName: "", gitAuthorEmail: "" }, gitRunner);
+      await expect(noOverrides.resolveCommitIdentity())
+        .resolves.toEqual({ name: "Gerrit Bot", email: "gerrit@example.com" });
+    });
+
+    it("uses the bound account instead of stale configured fields", async () => {
+      mockQueryOwnAccountIdentity.mockResolvedValue({ name: "Gerrit Bot", email: "gerrit@example.com" });
+      await expect(connector.resolveCommitIdentity())
+        .resolves.toEqual({ name: "Gerrit Bot", email: "gerrit@example.com" });
+    });
+
+    it("uses the configured fields when the SSH account is unavailable", async () => {
+      mockQueryOwnAccountIdentity.mockResolvedValue(undefined);
+      await expect(connector.resolveCommitIdentity())
+        .resolves.toEqual({ name: "Virtual Engineer", email: "ve@example.com" });
+    });
+
+    it("retains the configured override if the SSH lookup fails", async () => {
+      mockQueryOwnAccountIdentity.mockRejectedValue(new Error("SSH failed"));
+      const nameOnly = new GerritVcsConnector({ ...mockConfig, gitAuthorName: "Gerrit Bot", gitAuthorEmail: "" }, gitRunner);
+      await expect(nameOnly.resolveCommitIdentity())
+        .resolves.toEqual({ name: "Gerrit Bot", email: "ve@virtual-engineer.local" });
+    });
+  });
 });

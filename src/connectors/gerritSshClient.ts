@@ -365,8 +365,8 @@ export class GerritSshClient {
       const owner = (rows[0] as { owner?: { name?: string; email?: string } } | undefined)?.owner;
       if (!owner?.email) return undefined;
       return { name: owner.name ?? owner.email, email: owner.email };
-    } catch (err) {
-      log.debug({ err }, "Gerrit SSH: could not resolve own account identity (owner:self)");
+    } catch {
+      log.debug("Gerrit SSH: could not resolve own account identity (owner:self)");
       return undefined;
     }
   }
