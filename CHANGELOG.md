@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.5.0](https://github.com/savoirfairelinux/virtual-engineer/compare/v0.4.0...v0.5.0) (2026-12-23)
+
+
+### Features
+
+* **admin:** manage MCP servers and agent selections ([60fa5fe](https://github.com/savoirfairelinux/virtual-engineer/commit/60fa5febec76ef04d2a8804d230044f651a48af3))
+* **agent-worker:** prepare code tools in review sandboxes ([d81fa0a](https://github.com/savoirfairelinux/virtual-engineer/commit/d81fa0a1a87a32251408c798f5d7a701095b2e1a))
+* **agents:** add review code tools option ([8a5a08e](https://github.com/savoirfairelinux/virtual-engineer/commit/8a5a08e9f234de5f7af10acbaf82e64657ce8618))
+* **agents:** add review depth option ([9c73461](https://github.com/savoirfairelinux/virtual-engineer/commit/9c7346197969eb1644965db5ee1522ab232ad28d))
+* **agents:** give Copilot and Claude agents their MCP servers ([8133d4d](https://github.com/savoirfairelinux/virtual-engineer/commit/8133d4d22e8dd5c4b3548851b3bdb094061534e6))
+* **review:** run deep reviews in stages ([a48a827](https://github.com/savoirfairelinux/virtual-engineer/commit/a48a827f77c93c507d4c5c8cbb94dea6aee54fae))
+* **workspace:** fork review workspaces ([e1fab30](https://github.com/savoirfairelinux/virtual-engineer/commit/e1fab307bd06eb670551f0b2262062040a6cb691))
+
+
+### Bug Fixes
+
+* **admin:** preserve MCP server selections and forms ([9fb55f6](https://github.com/savoirfairelinux/virtual-engineer/commit/9fb55f650b5edee3ffb351f17c85ef67b56d34b5))
+* **admin:** preserve unavailable MCP selections ([46eef52](https://github.com/savoirfairelinux/virtual-engineer/commit/46eef52e562ddd313568f402b39b1ab817ab0ef4))
+* **deps:** bump semver and hono past advisories ([1690d45](https://github.com/savoirfairelinux/virtual-engineer/commit/1690d4552bf7c28d784633ee2521e39b2bd9a770))
+* **mcp:** enforce review allowlists and conditional updates ([e9e53ad](https://github.com/savoirfairelinux/virtual-engineer/commit/e9e53ad0d1f0d88b4629fcb7b2029eeb854b63bb))
+* **orchestrator:** keep work on non-push edits ([3d5c97c](https://github.com/savoirfairelinux/virtual-engineer/commit/3d5c97ca96e2b9709592049882a56bed877b62ce))
+* **orchestrator:** preflight all push integrations before publishing ([9173dd4](https://github.com/savoirfairelinux/virtual-engineer/commit/9173dd4e385d836e525a6f6b4eb32938ef1191c0))
+* **orchestrator:** preserve deep review context ([5f59587](https://github.com/savoirfairelinux/virtual-engineer/commit/5f59587dc4d204455a254664787d685f53c3c7e9))
+* **orchestrator:** retry when push settings go stale before any push ([53f16d2](https://github.com/savoirfairelinux/virtual-engineer/commit/53f16d249c64f56ff1769b2a9238e9006dfa7e24))
+* **orchestrator:** return neutral verifier results ([1804337](https://github.com/savoirfairelinux/virtual-engineer/commit/18043375e1b1ebc604ee3055e674f14a0bca13f2))
+* **review:** harden deep-review stage failures ([8691912](https://github.com/savoirfairelinux/virtual-engineer/commit/869191212e0e44ba9f88566d64a634b6ef524b22))
+* **review:** harden Git history tools ([e606004](https://github.com/savoirfairelinux/virtual-engineer/commit/e606004786a73301b7224b70968db2ab0aba6fca))
+* **review:** limit filtered file history ([529181e](https://github.com/savoirfairelinux/virtual-engineer/commit/529181e1156387714852fbdfead33a7d47eaea0a))
+* **review:** omit shallow boundaries from file history ([4b6eaad](https://github.com/savoirfairelinux/virtual-engineer/commit/4b6eaad641b8b7da2349a5fe83236b8ccb02ac15))
+* **review:** preserve Git history path semantics ([4b2cf9a](https://github.com/savoirfairelinux/virtual-engineer/commit/4b2cf9ac99dfa8af321d03848d2eb3f922b5528f))
+* **review:** refresh MCP permissions at sandbox launch ([86b50eb](https://github.com/savoirfairelinux/virtual-engineer/commit/86b50ebe3d181a389a4ac16ca966bd4c45060a31))
+* **review:** retain deep-review findings on retry ([0883418](https://github.com/savoirfairelinux/virtual-engineer/commit/0883418bf42e0d4517288e7df58384480b22d08e))
+* **review:** use literal pathspecs for file history ([b66120d](https://github.com/savoirfairelinux/virtual-engineer/commit/b66120d5eae9a67fe88ce740daa6921e985a8c54))
+* **review:** use target branch for git history tools ([37ab8be](https://github.com/savoirfairelinux/virtual-engineer/commit/37ab8bea8257c4d32db775e42e359a4f404425a6))
+* **ssh:** keep generated key files per key version ([5f71cd7](https://github.com/savoirfairelinux/virtual-engineer/commit/5f71cd743b647a570f7831755f52fb355c28defb))
+* **vcs:** guard each push against stale integration settings ([250ff29](https://github.com/savoirfairelinux/virtual-engineer/commit/250ff29d62f66e9d5fb4d7be5048ecce25756d70))
+* **vcs:** honor the configured push target branch ([0e5d9c9](https://github.com/savoirfairelinux/virtual-engineer/commit/0e5d9c9db2c6a6bbb77ebdc9db7e6a69202bb124))
+* **vcs:** honor the configured push target branch ([14844d1](https://github.com/savoirfairelinux/virtual-engineer/commit/14844d10a81b9806afe38adc6d995185752078a6))
+* **vcs:** keep commit identity aligned with the prepared checkout ([7b0fdcc](https://github.com/savoirfairelinux/virtual-engineer/commit/7b0fdccf422c55f687380105417b9c2dfd39658c))
+* **vcs:** preserve prose in GitHub PR descriptions ([e45ec79](https://github.com/savoirfairelinux/virtual-engineer/commit/e45ec791ccd24c740526c00f9e9b91da101f0da7))
+* **vcs:** read PR template blobs without output redaction ([e0ffb30](https://github.com/savoirfairelinux/virtual-engineer/commit/e0ffb3055c02a8109042458adbdc8caf2e239410))
+* **vcs:** resolve identity per push target ([55a2d27](https://github.com/savoirfairelinux/virtual-engineer/commit/55a2d27440d3fcf2c4840b07505474fec03dfd57))
+* **vcs:** resolve identity per push target ([fba0090](https://github.com/savoirfairelinux/virtual-engineer/commit/fba00907381e7584481a3d510cf7563bb2a27e3a))
+* **vcs:** use GitHub pull request templates ([9da3bb1](https://github.com/savoirfairelinux/virtual-engineer/commit/9da3bb191cd27c2a82f20e4ab5b0f293e80aa524))
+* **vcs:** use GitHub pull request templates ([ef68ea3](https://github.com/savoirfairelinux/virtual-engineer/commit/ef68ea3ca779625d4cc8ce4fb28afbea74795b41)), closes [#273](https://github.com/savoirfairelinux/virtual-engineer/issues/273)
+* **workspace:** harden MCP sandbox lifecycle ([3343f45](https://github.com/savoirfairelinux/virtual-engineer/commit/3343f45a965a88d55375863cebe608a9148ab341))
+
 ## [0.4.0](https://github.com/savoirfairelinux/virtual-engineer/compare/v0.3.0...v0.4.0) (2026-12-11)
 
 
