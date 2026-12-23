@@ -773,6 +773,49 @@ describe("Orchestrator — Phase 4 project mode", () => {
       .not.toMatch(/initial-secret|changed-sensitive-value/);
   });
 
+  it("keeps the agent result when only webhook intake settings change during the worker run", async () => {
+    let activeConfig: Record<string, unknown> = { token: "initial-secret", webhookSecret: "old" };
+    const stateStore = makeStateStore({
+      getIntegration: vi.fn<IntegrationStore["getIntegration"]>(async (id) => ({
+        id, provider: "gerrit", name: id, configJson: JSON.stringify(activeConfig), enabled: true,
+        createdAt: new Date(), updatedAt: new Date(),
+      })),
+    });
+    const ws = makeWorkspaceRunner();
+    const runAgent = vi.mocked(ws.runAgent);
+    const result = runAgent.getMockImplementation()!;
+    runAgent.mockImplementationOnce(async (...args) => {
+      activeConfig = { webhookAllowedIps: ["10.0.0.1"], token: "initial-secret", webhookSecret: "rotated" };
+      return result(...args);
+    });
+    const pushDirect = vi.fn().mockResolvedValue({ changeId: "I1", url: "u", status: "OPEN" });
+    const target = makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs", repoKey: "root" });
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [target]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: vi.fn(async () => ({
+        pushDirect,
+        buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+        useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      } as unknown as VcsConnector)),
+    };
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(pushDirect).toHaveBeenCalledOnce();
+    expect(stateStore.saveAgentCycle).not.toHaveBeenCalledWith(
+      expect.anything(), expect.anything(), expect.objectContaining({ status: "failed" }),
+    );
+  });
+
   it.each([
     ["github", "https://github.com/acme/app.git", "x-access-token"],
     ["gitlab", "https://gitlab.example.com/acme/app.git", "oauth2"],

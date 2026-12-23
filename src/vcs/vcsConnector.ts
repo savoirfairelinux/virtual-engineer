@@ -21,9 +21,14 @@ export const DEFAULT_GIT_COMMIT_IDENTITY: Readonly<GitCommitIdentity> = Object.f
   email: "ve@virtual-engineer.local",
 });
 
-/** Blank identity settings are treated as unset. */
+/**
+ * Blank identity settings, and values Git cannot store in a commit header
+ * (null bytes or line breaks), are treated as unset so callers fall back.
+ */
 export function normalizeGitIdentityValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value.trim() || undefined : undefined;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" || /[\0\r\n]/.test(trimmed) ? undefined : trimmed;
 }
 
 /**

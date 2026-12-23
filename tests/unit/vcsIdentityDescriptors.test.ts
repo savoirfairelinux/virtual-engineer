@@ -59,4 +59,14 @@ describe("VCS identity integration configuration", () => {
     await expect(connector.resolveCommitIdentity!())
       .resolves.toEqual({ name: "GitLab Bot", email: "ve@virtual-engineer.local" });
   });
+
+  it.each(["Bad\0Bot", "Bad\nBot", "Bad\rBot"])("falls back when a configured identity contains %j", async (value) => {
+    const connector = createConnector(gitlabDescriptor, {
+      token: "test-token",
+      gitAuthorName: value,
+      gitAuthorEmail: `${value}@example.test`,
+    }, "group/repo");
+    await expect(connector.resolveCommitIdentity!())
+      .resolves.toEqual({ name: "Virtual Engineer", email: "ve@virtual-engineer.local" });
+  });
 });

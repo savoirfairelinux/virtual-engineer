@@ -64,6 +64,7 @@ export class ProjectPushService {
     agentCommits: CommitDescriptor[] | undefined = undefined,
     topicOverride: string | null = null,
     preparedConnectors?: ReadonlyMap<number, VcsConnector | undefined>,
+    isIntegrationCurrent?: (integrationId: string) => Promise<boolean>,
   ): Promise<void> {
     const sorted = [...pushTargets].sort((a, b) => a.commitOrder - b.commitOrder);
     const trustedRepoPaths = this.dependencies.workspaceRunner.listTrustedRepoPaths
@@ -154,6 +155,15 @@ export class ProjectPushService {
 
         if (!vcsConnector.pushDirect) {
           throw new Error(`VCS connector for ${reviewSystemLabel} does not implement pushDirect`);
+        }
+        // An earlier target's push can take long enough for an admin to
+        // disable or reconfigure this integration; never publish through
+        // stale prepared credentials.
+        const current = isIntegrationCurrent === undefined
+          ? true
+          : await isIntegrationCurrent(target.integrationId).catch(() => false);
+        if (!current) {
+          throw new Error("Push integration was disabled or reconfigured after the checkout was prepared");
         }
         const pushResult = await vcsConnector.pushDirect(
           repoDir,

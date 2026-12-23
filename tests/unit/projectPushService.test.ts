@@ -62,6 +62,52 @@ function makeDependencies(
 }
 
 describe("ProjectPushService", () => {
+  it("refuses to push a target whose integration changed after an earlier target pushed", async () => {
+    const stateStore = {
+      saveChangePerRepository: vi.fn().mockResolvedValue(undefined),
+      orphanExcessChanges: vi.fn().mockResolvedValue(0),
+    };
+    const workspaceRunner = {
+      listTrustedRepoPaths: vi.fn(() => [".", "child"]),
+      execGitInVolume: vi.fn().mockResolvedValue("1\n"),
+    };
+    const rootPush = vi.fn().mockResolvedValue({ changeId: "1", url: "https://example.test/1", status: "OPEN" });
+    const childPush = vi.fn().mockResolvedValue({ changeId: "2", url: "https://example.test/2", status: "OPEN" });
+    const connector = (pushDirect: typeof rootPush) => ({
+      pushDirect,
+      buildPushSpec: vi.fn().mockReturnValue({ ref: "feature" }),
+      reviewSystemLabel: "github",
+      useChangeIdContinuity: false,
+    } as unknown as VcsConnector);
+    const root = makeTarget();
+    const child = { ...makeTarget(), id: 2, integrationId: "vcs-2", repoKey: "child", localPath: "child", commitOrder: 2 };
+    let childDisabled = false;
+    rootPush.mockImplementation(async () => {
+      childDisabled = true;
+      return { changeId: "1", url: "https://example.test/1", status: "OPEN" };
+    });
+    const isIntegrationCurrent = vi.fn(async (id: string) => !(id === "vcs-2" && childDisabled));
+    const service = new ProjectPushService(makeDependencies(stateStore, workspaceRunner, connector(rootPush)));
+
+    await service.pushProjectChanges(
+      makeTask(),
+      makeHandle(),
+      [child, root],
+      "feat: fallback",
+      undefined,
+      null,
+      new Map([[root.id, connector(rootPush)], [child.id, connector(childPush)]]),
+      isIntegrationCurrent,
+    );
+
+    expect(rootPush).toHaveBeenCalledOnce();
+    expect(childPush).not.toHaveBeenCalled();
+    expect(stateStore.saveChangePerRepository).toHaveBeenCalledOnce();
+    expect(stateStore.saveChangePerRepository).toHaveBeenCalledWith(
+      makeTask().taskId, "root", "1", "https://example.test/1", "OPEN", "vcs-1", "github", 0, expect.any(String),
+    );
+  });
+
   it("persists each agent commit with its own Change-Id index", async () => {
     const stateStore = {
       saveChangePerRepository: vi.fn().mockResolvedValue(undefined),

@@ -56,6 +56,29 @@ export type { ProjectModeDeps } from "./projectMode.js";
 
 const log = getLogger("orchestrator");
 
+/** Config keys that only affect webhook intake, never cloning, identity, or pushing. */
+const WEBHOOK_ONLY_CONFIG_KEYS = new Set(["webhookSecret", "webhookAllowedIps"]);
+
+/**
+ * Snapshot of the integration settings that can affect a push. Unknown keys are
+ * kept so a new push-relevant field is never silently ignored.
+ */
+function pushIntegrationFingerprint(integration: Integration | null): string | null {
+  if (integration === null) return null;
+  let config: unknown = integration.configJson;
+  try {
+    const parsed = JSON.parse(integration.configJson) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      config = Object.fromEntries(Object.entries(parsed)
+        .filter(([key]) => !WEBHOOK_ONLY_CONFIG_KEYS.has(key))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    }
+  } catch {
+    // Compare the raw JSON when it cannot be parsed.
+  }
+  return JSON.stringify([integration.provider, integration.enabled, config]);
+}
+
 function getCloneUrlProjectPath(cloneUrl: string): string | null {
   let repositoryPath: string;
   try {
@@ -785,6 +808,9 @@ export class Orchestrator {
         const integration = await readPushIntegration(id);
         return [id, integration && { ...integration }] as const;
       })));
+      const isIntegrationCurrent = async (id: string): Promise<boolean> =>
+        pushIntegrationFingerprint(integrationSnapshots.get(id) ?? null)
+          === pushIntegrationFingerprint(await readPushIntegration(id));
       const enrichment = await enrichPushTargets(projectPushTargets, {
         getIntegration: (id) => Promise.resolve(integrationSnapshots.get(id) ?? null),
         resolveIntegrationConfig: (integration) => this.projectConnectorResolver.resolveIntegrationConfig(integration),
@@ -929,12 +955,7 @@ export class Orchestrator {
       }
 
       if (normalizedResult.status === "success") {
-        const unchanged = await Promise.all(integrationIds.map(async (id) => {
-          const before = integrationSnapshots.get(id);
-          const after = await readPushIntegration(id);
-          return before?.provider === after?.provider && before?.enabled === after?.enabled
-            && before?.configJson === after?.configJson;
-        }));
+        const unchanged = await Promise.all(integrationIds.map(isIntegrationCurrent));
         if (unchanged.includes(false)) {
           const summary = "Push integration configuration changed during the agent cycle; discarding the result";
           log.warn({ taskId: task.taskId, cycleNumber }, summary);
@@ -984,6 +1005,7 @@ export class Orchestrator {
             agentResult.commits,
             projectRecord.gerritTopicOverride,
             new Map(targetSettings.map(({ target, connector }) => [target.id, connector])),
+            isIntegrationCurrent,
           );
         }
 
@@ -1159,6 +1181,7 @@ export class Orchestrator {
     agentCommits: import("../interfaces.js").CommitDescriptor[] | undefined = undefined,
     topicOverride: string | null = null,
     preparedConnectors?: ReadonlyMap<number, VcsConnector | undefined>,
+    isIntegrationCurrent?: (integrationId: string) => Promise<boolean>,
   ): Promise<void> {
     return this.projectPushService.pushProjectChanges(
       task,
@@ -1168,6 +1191,7 @@ export class Orchestrator {
       agentCommits,
       topicOverride,
       preparedConnectors,
+      isIntegrationCurrent,
     );
   }
 
