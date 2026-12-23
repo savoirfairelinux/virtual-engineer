@@ -47,6 +47,8 @@ import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoor
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { isReviewBranchSelected } from "../domain/reviewRepository.js";
 import { planSystemContext, prepareSystemContext, resolveSystemBranches, type SystemContextPlan } from "./systemContext/prepare.js";
+import { loadCitationSources, verifySystemCitations, type CitationSources } from "./systemContext/citations.js";
+import type { SystemMap } from "./systemContext/registry.js";
 
 const log = getLogger("review-orchestrator");
 const MAX_SUPERSEDED_REVIEW_RETRIES = 3;
@@ -1003,6 +1005,7 @@ export class ReviewOrchestrator {
       const cleanMerge = !hostedReview && diff.merge !== undefined && diff.files.length === 0;
       let rawOutput: string;
       let result: ReviewAgentResult;
+      let citationSources: CitationSources | undefined;
       if (cleanMerge) {
         if (cycleLease !== undefined) {
           this.deps.concurrencyTracker?.release(cycleLease);
@@ -1017,6 +1020,7 @@ export class ReviewOrchestrator {
         let repositoryHistory: string | undefined;
         // System context is prepared once on the seed workspace; deep-review forks copy it.
         let systemPromptSection = "";
+        let preparedSystemMap: SystemMap | undefined;
         const buildPassPrompt = (instructionsPrompt: string, context: DeepStageRequest["context"]): ReturnType<typeof buildReviewPrompt> =>
           buildReviewPrompt({
             details,
@@ -1168,6 +1172,7 @@ export class ReviewOrchestrator {
             emitReviewEvent("review.context_prepared", prepared.event);
             if (prepared.map.missing.length > 0) log.warn({ missing: prepared.map.missing }, "system context repositories unavailable");
             systemPromptSection = prepared.promptSection;
+            preparedSystemMap = prepared.map;
           }
 
           // Review agents cannot run Git: hand them the recent history instead.
@@ -1259,6 +1264,14 @@ export class ReviewOrchestrator {
               rawOutput = "";
             }
           }
+          if (preparedSystemMap !== undefined && rawOutput !== "") {
+            // The seed is destroyed below, so the cited files are read now.
+            citationSources = await loadCitationSources(rawOutput, preparedSystemMap, handle.hostWorkspacePath)
+              .catch((err: unknown) => {
+                log.warn({ err, taskId }, "failed to read the files cited by the review");
+                return undefined;
+              });
+          }
         } finally {
           if (handle !== undefined) {
             await this.deps.workspaceRunner.destroyWorkspace(handle).catch((err: unknown) =>
@@ -1305,10 +1318,27 @@ export class ReviewOrchestrator {
       // folded-summary appendix even though postReview filters them before
       // posting them inline.
       const allowedReviewFiles = allowedCommentFiles(diff);
-      const inDiffComments = filterCommentsByAllowedFiles(result.comments, allowedReviewFiles, {
+      let inDiffComments = filterCommentsByAllowedFiles(result.comments, allowedReviewFiles, {
         changeId,
         phase: "pre-dedup",
       });
+      if (citationSources !== undefined) {
+        const checked = verifySystemCitations(inDiffComments, citationSources);
+        inDiffComments = checked.comments;
+        emitReviewEvent("review.citations_checked", {
+          verified: checked.verified,
+          broken: checked.broken,
+          annotated: checked.annotated,
+          dropped: checked.dropped.length,
+          droppedComments: checked.dropped.map((comment) => ({ file: comment.file, line: comment.line, message: comment.message })),
+        });
+        if (checked.dropped.length > 0) {
+          log.warn(
+            { changeId, droppedCount: checked.dropped.length, droppedFiles: checked.dropped.map((comment) => comment.file) },
+            "dropped review comments whose system citations do not resolve",
+          );
+        }
+      }
 
       // The result is valid only for the exact patchset used to build its diff,
       // checkout and prompt. If a newer patchset arrived while the agent was
