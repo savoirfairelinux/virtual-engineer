@@ -972,6 +972,8 @@ describe("OpenShell deployment contract", () => {
       ]);
     }
     expect(stages.get("base")?.join("\n")).not.toContain("agent-worker");
+    expect(stages.get("base")).toContain("COPY --from=code-tools /ve-tools/ /app/ve-tools/");
+    expect(stages.get("code-tools")?.join("\n")).toContain("sha256sum -c -");
   });
 
   it("pulls instead of building in release-image mode", () => {

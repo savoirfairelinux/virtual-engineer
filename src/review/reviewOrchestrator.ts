@@ -184,6 +184,10 @@ export interface ReviewOrchestratorDeps {
     reviewStrategy: import("../interfaces.js").ReviewStrategy;
     /** `deep` runs the staged pipeline; absent means a standard single run. */
     reviewDepth?: import("../interfaces.js").ReviewDepth | undefined;
+    /** Resolve current MCP permissions and headers just before each sandbox launch. */
+    resolveMcpServers?: (() => Promise<import("../domain/mcpServers.js").ResolvedMcpServer[]>) | undefined;
+    /** Code-intelligence tools prepared in each review sandbox; absent means none. */
+    reviewCodeTools?: readonly import("../interfaces.js").ReviewCodeTool[] | undefined;
     model: string | undefined;
     token: string;
     systemPrompt: string;
@@ -1043,18 +1047,24 @@ export class ReviewOrchestrator {
         const prepareProjectWorkspace = this.deps.workspaceRunner.prepareProjectWorkspace.bind(this.deps.workspaceRunner);
         const runReviewInDocker = this.deps.workspaceRunner.runReviewInDocker.bind(this.deps.workspaceRunner);
 
+        const reviewCodeTools = projectAgentRuntime.reviewCodeTools ?? [];
         const runAgentIn = async (
           reviewHandle: WorkspaceHandle,
           { prompt, attachments: promptAttachments }: ReturnType<typeof buildReviewPrompt>,
           eventTags?: Record<string, unknown>,
         ): Promise<string> => {
           const stderrLineBuffer = { partial: "" };
+          const mcpServers = projectAgentRuntime.resolveMcpServers === undefined
+            ? []
+            : await withinDeadline(projectAgentRuntime.resolveMcpServers());
+          deadlineController.signal.throwIfAborted();
           const reviewResult = await this.awaitSignalAware(runReviewInDocker(reviewHandle, {
             projectId: project.id,
             reviewStrategy: projectAgentRuntime.reviewStrategy,
             changeId,
             revisionNumber: details.changeNumber,
             patchset: details.currentPatchset,
+            targetBranch: details.targetBranch,
             repositoryName: details.project,
             prompt,
             ...(promptAttachments.length > 0 ? { attachments: promptAttachments } : {}),
@@ -1077,6 +1087,8 @@ export class ReviewOrchestrator {
             ...(project.skillSourcesJson !== "[]"
               ? { skillSourcesJson: project.skillSourcesJson }
               : {}),
+            ...(mcpServers.length > 0 ? { mcpServers } : {}),
+            ...(reviewCodeTools.length > 0 ? { reviewCodeTools } : {}),
           }, {
             onStderrChunk: (chunk: string) => {
               stderrLineBuffer.partial += chunk;

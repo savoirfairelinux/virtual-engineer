@@ -43,6 +43,8 @@ import {
   assertSuccessfulSubmissionToolCall,
   readSubmission,
 } from './mcpSubmission.js';
+import { loadAgentMcpServers, mcpServersPromptSection, type AgentMcpServer } from './mcpServers.js';
+import { parseReviewCodeTools, prepareReviewCodeTools } from './reviewCodeTools.js';
 
 // ── Environment ────────────────────────────────────────────────────────────────
 const AGENT_PROVIDER = process.env['AGENT_PROVIDER'] ?? 'copilot';
@@ -165,6 +167,43 @@ try {
 
 const PROMPTS = loadPromptsOrExit();
 
+let MCP_SERVERS: AgentMcpServer[] = [];
+try {
+  MCP_SERVERS = loadAgentMcpServers();
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`FATAL: invalid VE_MCP_SERVERS: ${message}\n`);
+  process.exit(1);
+}
+if (MCP_SERVERS.length > 0 && ACTIVE_PROVIDER.supportsMcpServers !== true) {
+  emitEvent('session.warning', {
+    message: `${ADAPTER_LABEL} cannot use MCP servers; running without ${MCP_SERVERS.map(({ name }) => name).join(', ')}.`,
+  });
+  MCP_SERVERS = [];
+}
+
+/** The user prompt plus the section naming the MCP servers the session may use. */
+function withMcpServerSection(prompt: string): string {
+  const section = mcpServersPromptSection(MCP_SERVERS);
+  return section === '' ? prompt : `${prompt}\n\n${section}`;
+}
+let REVIEW_CODE_TOOLS: ReturnType<typeof parseReviewCodeTools> = [];
+try {
+  REVIEW_CODE_TOOLS = REVIEW_MODE ? parseReviewCodeTools(process.env['REVIEW_CODE_TOOLS']) : [];
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`FATAL: invalid review code tools: ${message}\n`);
+  process.exit(1);
+}
+const REVIEW_TARGET_BRANCH = process.env['REVIEW_TARGET_BRANCH'];
+if (
+  REVIEW_CODE_TOOLS.includes('git_history') &&
+  (REVIEW_TARGET_BRANCH === undefined || REVIEW_TARGET_BRANCH.trim() === '')
+) {
+  process.stderr.write('FATAL: REVIEW_TARGET_BRANCH is required for git history tools.\n');
+  process.exit(1);
+}
+
 // ── Structured event emitter is imported from ./providers/events.js ──────────
 
 // ── Multi-repository context ──────────────────────────────────────────────────
@@ -202,7 +241,9 @@ async function runAgent(
   prompt: string,
   timeoutMs: number,
   mode: 'codegen' | 'review',
+  codeToolServers: AgentMcpServer[] = [],
 ): Promise<AgentRun> {
+  const mcpServers = [...MCP_SERVERS, ...codeToolServers];
   const run = await ACTIVE_PROVIDER.runner(prompt, {
     model: ACTIVE_MODEL,
     agentInstructions: PROMPTS.systemPrompt,
@@ -215,6 +256,7 @@ async function runAgent(
       : {}),
     ...(BLOCKED_TOOLS.length > 0 ? { blockedTools: BLOCKED_TOOLS } : {}),
     ...(TOOL_AUTHORIZATION !== undefined ? { toolAuthorization: TOOL_AUTHORIZATION } : {}),
+    ...(mcpServers.length > 0 ? { mcpServers } : {}),
   });
   ACTIVE_MODEL_LABEL = run.model ?? ACTIVE_MODEL_LABEL;
   return run;
@@ -240,7 +282,23 @@ async function runReviewMode(): Promise<ReviewWorkerResult> {
     systemPromptSource: PROMPTS.systemPromptSource,
   });
 
-  const agent = await runAgent(PROMPTS.userPrompt, 15 * 60 * 1000, 'review');
+  let userPrompt = withMcpServerSection(PROMPTS.userPrompt);
+  let codeToolServers: AgentMcpServer[] = [];
+  if (REVIEW_CODE_TOOLS.length > 0) {
+    const prepared = await prepareReviewCodeTools(REVIEW_CODE_TOOLS, REPO_PATH, emitEvent, {
+      registerServers: ACTIVE_PROVIDER.supportsMcpServers === true,
+      targetBranch: REVIEW_TARGET_BRANCH ?? '',
+    });
+    codeToolServers = prepared.servers;
+    if (prepared.promptSection !== '') userPrompt = `${userPrompt}\n\n${prepared.promptSection}`;
+    emitEvent('review.code_tools_prepared', {
+      requested: REVIEW_CODE_TOOLS,
+      servers: codeToolServers.map(({ name }) => name),
+      promptSectionLength: prepared.promptSection.length,
+    });
+  }
+
+  const agent = await runAgent(userPrompt, 15 * 60 * 1000, 'review', codeToolServers);
   try {
     let rawOutput = agent.content ?? '';
     if (ACTIVE_PROVIDER.submissionTransport === 'mcp') {
@@ -328,7 +386,7 @@ async function main(): Promise<AgentResult> {
 
   process.stderr.write(`starting agent (provider=${AGENT_PROVIDER}, model=${ACTIVE_MODEL_LABEL})\n`);
 
-  const agent = await runAgent(PROMPTS.userPrompt, 3_540_000, 'codegen');
+  const agent = await runAgent(withMcpServerSection(PROMPTS.userPrompt), 3_540_000, 'codegen');
   const handlerState = { toolCallCount: agent.toolCallCount, toolsByKind: agent.toolsByKind };
   const rawContent = agent.content ?? 'Task completed';
   let summary = rawContent.trim().slice(0, 1000);

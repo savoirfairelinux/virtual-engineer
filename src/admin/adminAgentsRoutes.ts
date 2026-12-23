@@ -4,6 +4,12 @@ import { getLogger } from "../logger.js";
 import { writeJson, readBody, asRecord, SECRET_MASK, parseConfig, zodErrorBody, requireStore } from "./adminRouteUtils.js";
 import { recordAudit, type AuditCapableStore } from "./adminAudit.js";
 import {
+  McpServerConfigError,
+  validateAgentMcpServers,
+  type AgentMcpServerBinding,
+} from "../domain/mcpServers.js";
+import type { McpServerStoreApi } from "../state/stores/mcpServerStore.js";
+import {
   makeAgentId,
   type AgentId,
   type AgentRecord,
@@ -13,6 +19,7 @@ import {
   type PromptStore,
   type ProviderId,
   type ProjectRecord,
+  type ReviewCodeTool,
   type ReviewDepth,
   type ReviewStrategy,
 } from "../interfaces.js";
@@ -29,7 +36,9 @@ import type { ProjectAccessStore, ProjectsRouteStore } from "./adminProjectsShar
 import { syncProjectLinkedRules } from "./adminProjectsRoutes.js";
 import {
   normalizeReviewStrategyConfig,
+  REVIEW_CODE_TOOL_PROVIDERS,
   ReviewStrategyConfigError,
+  resolveReviewCodeTools,
   resolveReviewDepth,
   resolveReviewStrategy,
   type ReviewStrategyConfigResult,
@@ -81,6 +90,7 @@ export interface AgentsRouteDeps {
   auditStore?: AuditCapableStore | undefined;
   adminAuthSecret?: string | undefined;
   providerAuthService?: ProviderAuthService | undefined;
+  mcpServerStore?: Pick<McpServerStoreApi, "getMcpServerById" | "getAgentMcpServers" | "setAgentMcpServers"> | undefined;
 }
 
 async function syncLinkedProjectRulesForAgent(
@@ -233,6 +243,9 @@ export interface AgentSummary {
   model: string | null;
   reviewStrategy: ReviewStrategy;
   reviewDepth: ReviewDepth;
+  /** MCP servers the agent selected; `allowWrite` unlocks write tools up to the server ceiling. */
+  mcpServers: Array<{ id: string; allowWrite: boolean }>;
+  reviewCodeTools: ReviewCodeTool[];
   integrationId: string | null;
   systemPromptId: string | null;
   instructionsPromptId: string | null;
@@ -251,7 +264,8 @@ export interface AgentDetail extends AgentSummary {
 function toAgentSummary(
   agent: AgentRecord,
   projectCount: number,
-  integrationId: string | null = agent.integrationId
+  integrationId: string | null = agent.integrationId,
+  mcpServers: readonly AgentMcpServerBinding[] = [],
 ): AgentSummary {
   const config = parseConfig(agent.modelConfigJson);
   const model = typeof config["model"] === "string" ? (config["model"]) : null;
@@ -264,6 +278,8 @@ function toAgentSummary(
     model,
     reviewStrategy: resolveReviewStrategy(config),
     reviewDepth: resolveReviewDepth(config),
+    mcpServers: mcpServers.map((binding) => ({ id: binding.mcpServerId, allowWrite: binding.allowWrite })),
+    reviewCodeTools: safeReviewCodeTools(config),
     integrationId,
     systemPromptId: agent.systemPromptId,
     instructionsPromptId: agent.instructionsPromptId,
@@ -279,11 +295,12 @@ function toAgentSummary(
 function toAgentDetail(
   agent: AgentRecord,
   projectCount: number,
-  integrationId: string | null = agent.integrationId
+  integrationId: string | null = agent.integrationId,
+  mcpServers: readonly AgentMcpServerBinding[] = [],
 ): AgentDetail {
   const config = parseConfig(agent.modelConfigJson);
   return {
-    ...toAgentSummary(agent, projectCount, integrationId),
+    ...toAgentSummary(agent, projectCount, integrationId, mcpServers),
     modelConfig: maskAgentSecrets(config),
   };
 }
@@ -301,6 +318,10 @@ const createSchema = z.object({
   feedbackInstructionsPromptId: z.string().nullable().optional(),
   maxConcurrent: z.number({ error: "Max concurrent must be a number" }).int("Max concurrent must be an integer").min(1, "Max concurrent must be at least 1").optional(),
   enabled: z.boolean().optional(),
+  mcpServers: z.array(z.object({
+    id: z.string().min(1, "MCP server id is required"),
+    allowWrite: z.boolean().default(false),
+  })).max(20, "At most 20 MCP servers per agent").optional(),
 });
 
 const updateSchema = z.object({
@@ -315,9 +336,46 @@ const updateSchema = z.object({
   feedbackInstructionsPromptId: z.string().nullable().optional(),
   maxConcurrent: z.number({ error: "Max concurrent must be a number" }).int("Max concurrent must be an integer").min(1, "Max concurrent must be at least 1").optional(),
   enabled: z.boolean().optional(),
+  mcpServers: z.array(z.object({
+    id: z.string().min(1, "MCP server id is required"),
+    allowWrite: z.boolean().default(false),
+  })).max(20, "At most 20 MCP servers per agent").optional(),
 });
 
+/** Stored configs are validated on save; a malformed legacy value reads as no tools. */
+function safeReviewCodeTools(config: Record<string, unknown>): ReviewCodeTool[] {
+  try {
+    return resolveReviewCodeTools(config);
+  } catch {
+    return [];
+  }
+}
+
 async function normalizeAgentStrategy(
+  deps: AgentsRouteDeps,
+  input: {
+    type: AgentType;
+    modelConfig: Record<string, unknown>;
+    integrationId: string | null;
+    systemPromptId: string;
+    feedbackInstructionsPromptId: string | null;
+  }
+): Promise<ReviewStrategyConfigResult> {
+  const result = await normalizeAgentStrategyConfig(deps, input);
+  if (result.reviewCodeTools.length > 0) {
+    const integration = input.integrationId && deps.integrationStore
+      ? await deps.integrationStore.getIntegration(input.integrationId)
+      : null;
+    if (!integration || !REVIEW_CODE_TOOL_PROVIDERS.includes(integration.provider)) {
+      throw new ReviewStrategyConfigError(
+        `Review code tools require a ${REVIEW_CODE_TOOL_PROVIDERS.join(" or ")} agent integration`,
+      );
+    }
+  }
+  return result;
+}
+
+async function normalizeAgentStrategyConfig(
   deps: AgentsRouteDeps,
   input: {
     type: AgentType;
@@ -355,6 +413,39 @@ async function normalizeAgentStrategy(
     providerName: integration.provider,
     supportedStrategies: capability?.reviewStrategies ?? [],
   });
+}
+
+async function agentMcpSelections(deps: AgentsRouteDeps, agentId: string): Promise<AgentMcpServerBinding[]> {
+  if (!deps.mcpServerStore) return [];
+  return (await deps.mcpServerStore.getAgentMcpServers(agentId)).map(({ binding }) => binding);
+}
+
+/** Validate newly requested selections and persisted selections when their execution context changes. */
+async function normalizeAgentMcpServers(
+  deps: AgentsRouteDeps,
+  input: {
+    agentId: string | null;
+    requested: Array<{ id: string; allowWrite: boolean }> | undefined;
+    revalidateStoredSelections?: boolean | undefined;
+    type: AgentType;
+    provider: string | null;
+    reviewStrategy: ReviewStrategy;
+  },
+): Promise<AgentMcpServerBinding[] | undefined> {
+  if (input.requested === undefined && input.revalidateStoredSelections !== true) return undefined;
+  const store = deps.mcpServerStore;
+  const existingSelections = input.agentId !== null ? await agentMcpSelections(deps, input.agentId) : [];
+  const selections = input.requested !== undefined
+    ? input.requested.map((item) => ({ mcpServerId: item.id, allowWrite: item.allowWrite }))
+    : existingSelections;
+  if (selections.length > 0 && !store) throw new McpServerConfigError("MCP server store not available");
+  const validated = await validateAgentMcpServers(
+    selections,
+    { type: input.type, provider: input.provider, nativeReview: input.type === "review" && input.reviewStrategy !== "ve_direct" },
+    (id) => store?.getMcpServerById(id) ?? Promise.resolve(null),
+    input.revalidateStoredSelections === true ? [] : existingSelections,
+  );
+  return validated;
 }
 
 /** Resolve the provider id for an agent from its linked integration.
@@ -649,7 +740,8 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
     const serialized = await Promise.all(visibleAgents.map(async (agent) => toAgentSummary(
       agent,
       counts.get(agent.id) ?? 0,
-      await readableAgentIntegrationId(req, deps, agent)
+      await readableAgentIntegrationId(req, deps, agent),
+      await agentMcpSelections(deps, agent.id),
     )));
     writeJson(res, 200, { agents: serialized });
   }, { permission: "agent.read", collection: true });
@@ -682,6 +774,13 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
       });
       const provider = await resolveAgentProvider(deps, parsed.data.integrationId ?? null);
       normalizeModelConfigToolAuthorization(provider, parsed.data.type, strategyConfig.modelConfig);
+      const mcpServers = await normalizeAgentMcpServers(deps, {
+        agentId: null,
+        requested: parsed.data.mcpServers,
+        type: parsed.data.type,
+        provider,
+        reviewStrategy: strategyConfig.reviewStrategy,
+      }) ?? [];
       const promptError = await validateRequiredPrompts(
         deps.promptStore,
         parsed.data.systemPromptId,
@@ -704,11 +803,19 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
         ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
         ownerUserId: getAuthContext(req)?.userId ?? null,
       });
+      if (mcpServers.length > 0) await deps.mcpServerStore?.setAgentMcpServers(created.id, mcpServers);
       recordAudit(deps.auditStore, req, {
         action: "agent.create",
         targetType: "agent",
         targetId: created.id,
-        details: { name: created.name, type: created.type, reviewStrategy: strategyConfig.reviewStrategy, reviewDepth: strategyConfig.reviewDepth },
+        details: {
+          name: created.name,
+          type: created.type,
+          reviewStrategy: strategyConfig.reviewStrategy,
+          reviewDepth: strategyConfig.reviewDepth,
+          reviewCodeTools: strategyConfig.reviewCodeTools,
+          mcpServers,
+        },
       });
       log.info(
         {
@@ -719,10 +826,10 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
         },
         "agent created"
       );
-      writeJson(res, 201, { agent: toAgentDetail(created, 0) });
+      writeJson(res, 201, { agent: toAgentDetail(created, 0, created.integrationId, mcpServers) });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (err instanceof ReviewStrategyConfigError || err instanceof ToolAuthorizationConfigError) {
+      if (err instanceof ReviewStrategyConfigError || err instanceof ToolAuthorizationConfigError || err instanceof McpServerConfigError) {
         writeJson(res, 400, { error: msg });
         return;
       }
@@ -823,7 +930,7 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
     if (!existing) { writeJson(res, 404, { error: "Agent not found" }); return; }
     const count = await countProjectsForAgent(req, store, id);
     const integrationId = await readableAgentIntegrationId(req, deps, existing);
-    writeJson(res, 200, { agent: toAgentDetail(existing, count, integrationId) });
+    writeJson(res, 200, { agent: toAgentDetail(existing, count, integrationId, await agentMcpSelections(deps, id)) });
   }, { permission: "agent.read", resourceParam: "id" });
 
   router.add("PUT", "/api/admin/agents/:id", async (req, res, params) => {
@@ -874,6 +981,16 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
       });
       const provider = await resolveAgentProvider(deps, prospectiveIntegrationId);
       normalizeModelConfigToolAuthorization(provider, prospectiveType, strategyConfig.modelConfig);
+      const mcpServers = await normalizeAgentMcpServers(deps, {
+        agentId: id,
+        requested: parsed.data.mcpServers,
+        revalidateStoredSelections: prospectiveType !== existing.type
+          || prospectiveIntegrationId !== existing.integrationId
+          || strategyConfig.reviewStrategy !== resolveReviewStrategy(existingConfig),
+        type: prospectiveType,
+        provider,
+        reviewStrategy: strategyConfig.reviewStrategy,
+      });
       const promptError = await validateRequiredPrompts(
         deps.promptStore,
         systemPromptId,
@@ -893,6 +1010,8 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
       if (parsed.data.maxConcurrent !== undefined) updates.maxConcurrent = parsed.data.maxConcurrent;
       if (parsed.data.enabled !== undefined) updates.enabled = parsed.data.enabled;
       const updated = await store.updateAgent(id, updates);
+      if (mcpServers !== undefined) await deps.mcpServerStore?.setAgentMcpServers(id, mcpServers);
+      const savedMcpServers = mcpServers ?? await agentMcpSelections(deps, id);
       const linkedDependenciesChanged =
         updated.integrationId !== existing.integrationId
         || updated.systemPromptId !== existing.systemPromptId
@@ -917,12 +1036,19 @@ export function registerAgentRoutes(router: Router, deps: AgentsRouteDeps): void
         action: "agent.update",
         targetType: "agent",
         targetId: id,
-        details: { name: updated.name, type: updated.type, reviewStrategy: strategyConfig.reviewStrategy, reviewDepth: strategyConfig.reviewDepth },
+        details: {
+          name: updated.name,
+          type: updated.type,
+          reviewStrategy: strategyConfig.reviewStrategy,
+          reviewDepth: strategyConfig.reviewDepth,
+          reviewCodeTools: strategyConfig.reviewCodeTools,
+          mcpServers: savedMcpServers,
+        },
       });
-      writeJson(res, 200, { agent: toAgentDetail(updated, count, integrationId) });
+      writeJson(res, 200, { agent: toAgentDetail(updated, count, integrationId, savedMcpServers) });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (err instanceof ReviewStrategyConfigError || err instanceof ToolAuthorizationConfigError) {
+      if (err instanceof ReviewStrategyConfigError || err instanceof ToolAuthorizationConfigError || err instanceof McpServerConfigError) {
         writeJson(res, 400, { error: msg });
         return;
       }

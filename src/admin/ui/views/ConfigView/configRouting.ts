@@ -6,6 +6,7 @@ export const CONFIG_SECTIONS = [
   "projects",
   "prompts",
   "runtime-policies",
+  "mcp-servers",
   "denials",
   "auth-sources",
   "users",
