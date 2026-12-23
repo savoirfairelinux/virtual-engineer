@@ -176,7 +176,8 @@ export interface IndexedContract extends ContractSymbol {
   occurrences: ContractOccurrence[];
 }
 
-function definesPattern(name: string): RegExp {
+/** Lines that define `name` rather than use it. */
+export function definesPattern(name: string): RegExp {
   const n = escapeRegExp(name);
   return new RegExp(
     `^\\s*(?:-\\s+)?(?:export\\s+|ENV\\s+|local\\s+|readonly\\s+)?${n}(?::[A-Za-z0-9_\${}.-]+)*\\s*(?::(?!:)|\\?\\?=|\\?=|:=|\\+=|=\\+|\\.=|=\\.|=)` +
@@ -261,7 +262,7 @@ export function contractScore(contract: IndexedContract, reviewedRepo: string): 
   return score;
 }
 
-function describeChange(contract: IndexedContract): string {
+export function describeChange(contract: IndexedContract): string {
   if (contract.change === "removed") return "removed by the change but still referenced";
   if (contract.change === "modified") return "changed";
   return "added";
@@ -295,33 +296,5 @@ export function renderContracts(input: {
     );
   }
   lines.push("");
-  return lines.join("\n");
-}
-
-export function buildContractsPromptSection(input: {
-  reviewedRepo: string;
-  contracts: readonly IndexedContract[];
-  localPathOf: (repo: string) => string;
-  contextDir: string;
-  max?: number;
-}): string {
-  const top = input.contracts.slice(0, input.max ?? 8);
-  if (top.length === 0) return "";
-  const where = (occurrence: ContractOccurrence): string =>
-    `${occurrence.repo === input.reviewedRepo ? "" : `${input.localPathOf(occurrence.repo)}/`}${occurrence.path}:${occurrence.line}`;
-  const lines = [
-    "",
-    `Names the change touches that the system also defines or uses (all of them in \`${input.contextDir}/${CONTRACTS_FILE}\`):`,
-  ];
-  for (const contract of top) {
-    // Other repositories first: the agent searches its own repository anyway.
-    const ordered = [
-      ...contract.occurrences.filter((occurrence) => occurrence.repo !== input.reviewedRepo),
-      ...contract.occurrences.filter((occurrence) => occurrence.repo === input.reviewedRepo),
-    ];
-    const examples = ordered.slice(0, 3).map((occurrence) => `${occurrence.role} ${where(occurrence)}`).join("; ");
-    lines.push(`- \`${contract.name}\` (${contract.kind}, ${describeChange(contract)}): ${examples}`);
-  }
-  lines.push("Open these places to check that producers and consumers still agree with the change.");
   return lines.join("\n");
 }

@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   addedLineKeys,
-  buildContractsPromptSection,
   extractContractSymbols,
   extractLineSymbols,
   indexContracts,
@@ -105,18 +104,11 @@ describe("indexContracts", () => {
       { repo: "s/meta", path: "recipes/libvirtd.conf", line: 1, role: "defines" },
     ]));
 
-    const section = buildContractsPromptSection({
-      reviewedRepo: "s/ansible",
-      contracts,
-      localPathOf: (repo) => `ve-review-context/${repo.split("/")[1]}`,
-      contextDir: "ve-review-context",
-    });
-    expect(section).toContain("`old_socket_group` (config-var, removed by the change but still referenced): uses ve-review-context/docs/admin.md:1; uses templates/libvirtd.conf.j2:1");
   });
 });
 
 describe("prepareSystemContext contracts", () => {
-  it("writes CONTRACTS.md and adds the contracts to the prompt", async () => {
+  it("writes CONTRACTS.md and briefs the contracts in the prompt", async () => {
     const root = await tree({
       "defaults/main.yml": "seapath_admin_group: libvirt\n",
       "ve-review-context/s/meta-seapath/recipes/x.bb": "SEAPATH_ADMIN_GROUP = \"${seapath_admin_group}\"\n",
@@ -136,7 +128,12 @@ describe("prepareSystemContext contracts", () => {
     const prepared = await prepareSystemContext({ handle, details, plan });
 
     expect(prepared.event).toMatchObject({ contracts: 1, crossRepoContracts: 1 });
-    expect(prepared.promptSection).toContain("`seapath_admin_group` (config-var, added): uses ve-review-context/s/meta-seapath/recipes/x.bb:1");
+    expect(prepared.promptSection).toContain([
+      "- `seapath_admin_group` (config-var, added) is used in 1 other repository (change: defaults/main.yml:1)",
+      "  - uses ve-review-context/s/meta-seapath/recipes/x.bb:1",
+      "    ```",
+      "       1> SEAPATH_ADMIN_GROUP = \"${seapath_admin_group}\"",
+    ].join("\n"));
     const written = await readFile(join(root, "ve-review-context/CONTRACTS.md"), "utf8");
     expect(written).toContain("## `seapath_admin_group` (config-var, added)");
   });

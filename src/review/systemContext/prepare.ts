@@ -23,9 +23,9 @@ import {
   type SystemMember,
   type SystemRepoSelection,
 } from "./registry.js";
+import { BRIEF_FILE, buildBrief, buildBriefPromptSection, renderBrief, type BriefItem } from "./brief.js";
 import {
   addedLineKeys,
-  buildContractsPromptSection,
   type ChangedFile,
   CONTRACTS_FILE,
   extractContractSymbols,
@@ -119,6 +119,7 @@ export type ExecGitInWorkspace = (handle: WorkspaceHandle, args: string[], subPa
 export interface PreparedSystemContext {
   map: SystemMap;
   contracts: IndexedContract[];
+  brief: BriefItem[];
   promptSection: string;
   /** Payload of the `review.context_prepared` event. */
   event: Record<string, unknown>;
@@ -213,6 +214,17 @@ export async function prepareSystemContext(input: {
       readText,
     })
     : [];
+  const brief = members.length > 0
+    ? await buildBrief({
+      reviewedRepo: input.details.project,
+      changedFiles: input.plan.changedFiles,
+      contracts,
+      edges,
+      repos,
+      members,
+      readText,
+    })
+    : [];
   const map: SystemMap = {
     reviewed: { key: input.details.project, targetBranch: input.details.targetBranch },
     members,
@@ -232,15 +244,17 @@ export async function prepareSystemContext(input: {
         renderContracts({ reviewedRepo: input.details.project, contracts, localPathOf }),
         "utf8",
       );
+      await writeFile(join(root, SYSTEM_CONTEXT_DIR, BRIEF_FILE), renderBrief({ reviewedRepo: input.details.project, items: brief, localPathOf }), "utf8");
     } catch {
-      // The prompt section still lists the most-linked repositories and contracts.
+      // The prompt section still lists the most-linked repositories and the top of the brief.
     }
   }
   return {
     map,
     contracts,
+    brief,
     promptSection: buildSystemPromptSection(map) +
-      buildContractsPromptSection({ reviewedRepo: input.details.project, contracts, localPathOf, contextDir: SYSTEM_CONTEXT_DIR }),
+      buildBriefPromptSection({ reviewedRepo: input.details.project, items: brief, localPathOf, contextDir: SYSTEM_CONTEXT_DIR }),
     event: {
       selected: input.plan.targets.length,
       cloned: members.map((member) => ({ repo: member.key, ...(member.commit !== undefined ? { commit: member.commit } : {}) })),
@@ -251,6 +265,8 @@ export async function prepareSystemContext(input: {
       sameBranch: members.filter((member) => member.revisionSource === "same branch as the change").length,
       contracts: contracts.length,
       crossRepoContracts: contracts.filter((contract) => contract.repos.some((repo) => repo !== input.details.project)).length,
+      brief: Object.fromEntries(["missing-path", "templated-path", "contract", "path-reference"]
+        .map((kind) => [kind, brief.filter((item) => item.kind === kind).length])),
     },
   };
 }
