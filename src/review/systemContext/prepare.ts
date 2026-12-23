@@ -23,6 +23,16 @@ import {
   type SystemMember,
   type SystemRepoSelection,
 } from "./registry.js";
+import {
+  addedLineKeys,
+  buildContractsPromptSection,
+  type ChangedFile,
+  CONTRACTS_FILE,
+  extractContractSymbols,
+  indexContracts,
+  type IndexedContract,
+  renderContracts,
+} from "./contracts.js";
 
 type CloneTargetBuilder = (details: ReviewChangeDetails) => {
   cloneUrl: string;
@@ -35,6 +45,8 @@ export interface SystemContextPlan {
   selection: SystemRepoSelection;
   /** Secondary clone targets, one per selected repository, cloned at their default branch. */
   targets: ProjectPushTargetRecord[];
+  /** The change's files, from which the contracts it touches are read. */
+  changedFiles: ChangedFile[];
 }
 
 export function planSystemContext(input: {
@@ -42,6 +54,7 @@ export function planSystemContext(input: {
   discovered: readonly string[];
   details: ReviewChangeDetails;
   changeText: string;
+  changedFiles?: readonly ChangedFile[];
   projectId: ProjectRecord["id"];
   integrationId: string;
   buildCloneTarget: CloneTargetBuilder;
@@ -74,13 +87,14 @@ export function planSystemContext(input: {
       updatedAt: now,
     };
   });
-  return { selection, targets };
+  return { selection, targets, changedFiles: [...(input.changedFiles ?? [])] };
 }
 
 export type ExecGitInWorkspace = (handle: WorkspaceHandle, args: string[], subPath?: string, signal?: AbortSignal) => Promise<string>;
 
 export interface PreparedSystemContext {
   map: SystemMap;
+  contracts: IndexedContract[];
   promptSection: string;
   /** Payload of the `review.context_prepared` event. */
   event: Record<string, unknown>;
@@ -135,10 +149,19 @@ export async function prepareSystemContext(input: {
   }
 
   const root = input.handle.hostWorkspacePath;
-  const edges = await scanSystemEdges(
-    [{ key: input.details.project, dir: root }, ...members.map((member) => ({ key: member.key, dir: join(root, member.localPath) }))],
-    (path) => readFile(path, "utf8"),
-  );
+  const repos = [{ key: input.details.project, dir: root }, ...members.map((member) => ({ key: member.key, dir: join(root, member.localPath) }))];
+  const readText = (path: string): Promise<string> => readFile(path, "utf8");
+  const edges = await scanSystemEdges(repos, readText);
+  const contracts = members.length > 0
+    ? await indexContracts({
+      repos,
+      reviewedRepo: input.details.project,
+      symbols: extractContractSymbols(input.plan.changedFiles),
+      addedLines: addedLineKeys(input.plan.changedFiles),
+      readText,
+    })
+    : [];
+  const localPathOf = (repo: string): string => members.find((member) => member.key === repo)?.localPath ?? repo;
   const map: SystemMap = {
     reviewed: { key: input.details.project, targetBranch: input.details.targetBranch },
     members,
@@ -149,19 +172,28 @@ export async function prepareSystemContext(input: {
   if (members.length > 0) {
     try {
       await writeFile(join(root, SYSTEM_CONTEXT_DIR, SYSTEM_MAP_FILE), renderSystemMap(map), "utf8");
+      await writeFile(
+        join(root, SYSTEM_CONTEXT_DIR, CONTRACTS_FILE),
+        renderContracts({ reviewedRepo: input.details.project, contracts, localPathOf }),
+        "utf8",
+      );
     } catch {
-      // The prompt section still lists the most-linked repositories.
+      // The prompt section still lists the most-linked repositories and contracts.
     }
   }
   return {
     map,
-    promptSection: buildSystemPromptSection(map),
+    contracts,
+    promptSection: buildSystemPromptSection(map) +
+      buildContractsPromptSection({ reviewedRepo: input.details.project, contracts, localPathOf, contextDir: SYSTEM_CONTEXT_DIR }),
     event: {
       selected: input.plan.targets.length,
       cloned: members.map((member) => ({ repo: member.key, ...(member.commit !== undefined ? { commit: member.commit } : {}) })),
       missing,
       truncated: input.plan.selection.truncated,
       links: edges.length,
+      contracts: contracts.length,
+      crossRepoContracts: contracts.filter((contract) => contract.repos.some((repo) => repo !== input.details.project)).length,
     },
   };
 }

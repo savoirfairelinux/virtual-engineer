@@ -1785,6 +1785,7 @@ export class ReviewOrchestrator {
       discovered,
       details,
       changeText: [details.subject, details.description, ...diff.files.map((file) => file.patch ?? "")].join("\n"),
+      changedFiles: diff.files.map((file) => ({ path: file.path, patch: file.patch ?? "" })),
       projectId,
       integrationId: this.deps.integrationId,
       buildCloneTarget: this.deps.buildCloneTarget,
