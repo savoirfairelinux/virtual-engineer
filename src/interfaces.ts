@@ -217,6 +217,16 @@ export interface ProjectReviewConfig {
   assignmentMode?: ReviewAssignmentMode | undefined;
   /** Exact target branch names to review; an empty or absent list selects every branch. */
   branches?: string[] | undefined;
+  /** Review with read-only clones of the other repositories of the reviewed repository's system. */
+  systemContext?: ReviewSystemContextConfig | undefined;
+}
+
+export interface ReviewSystemContextConfig {
+  enabled: boolean;
+  /** Repositories added to the discovered system, e.g. ones outside the reviewed repository's namespace. */
+  include: string[];
+  /** Discovered repositories left out of the system. */
+  exclude: string[];
 }
 
 // ─── Admin RBAC / audit types ─────────────────────────────────────────────────

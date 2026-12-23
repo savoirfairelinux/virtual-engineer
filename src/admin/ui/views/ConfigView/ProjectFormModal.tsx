@@ -61,6 +61,7 @@ interface ProjectFormProject {
     repos: string[];
     assignmentMode?: ReviewAssignmentMode;
     branches?: string[];
+    systemContext?: { enabled: boolean; include: string[]; exclude: string[] };
   } | null;
   pushTargets?: Array<{
     integrationId: string | null;
@@ -151,6 +152,9 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
   const [reviewAssignmentMode, setReviewAssignmentMode] = useState<ReviewAssignmentMode>("manual");
   // Kept as typed text so separators survive while editing; parsed on save.
   const [reviewBranchesText, setReviewBranchesText] = useState("");
+  const [systemContextEnabled, setSystemContextEnabled] = useState(false);
+  const [systemContextInclude, setSystemContextInclude] = useState<string[]>([]);
+  const [systemContextExclude, setSystemContextExclude] = useState<string[]>([]);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -225,6 +229,9 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
       setReviewRepoKeys(project.reviewConfig?.repos ?? []);
       setReviewAssignmentMode(project.reviewConfig?.assignmentMode ?? "manual");
       setReviewBranchesText((project.reviewConfig?.branches ?? []).join(", "));
+      setSystemContextEnabled(project.reviewConfig?.systemContext?.enabled ?? false);
+      setSystemContextInclude(project.reviewConfig?.systemContext?.include ?? []);
+      setSystemContextExclude(project.reviewConfig?.systemContext?.exclude ?? []);
     }
   }, [project]);
 
@@ -537,6 +544,7 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
             repoKeys: reviewRepoKeys,
             assignmentMode: reviewAssignmentMode,
             branches: reviewBranchesText.split(",").map((branch) => branch.trim()).filter(Boolean),
+            systemContext: { enabled: systemContextEnabled, include: systemContextInclude, exclude: systemContextExclude },
           },
         };
         if (isEditMode && project) {
@@ -921,6 +929,8 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
                 onChange={(e) => {
                   setReviewIntegrationId(e.target.value);
                   setReviewRepoKeys([]);
+                  setSystemContextInclude([]);
+                  setSystemContextExclude([]);
                   setReviewAssignmentMode("manual");
                 }}
               >
@@ -960,6 +970,40 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
                     onChange={(event) => setReviewBranchesText(event.target.value)}
                   />
                 </Field>
+                <Field
+                  label="System context"
+                  hint="Clone the integration's other repositories in the reviewed repository's namespace read-only, map how they reference each other, and check the change against them."
+                >
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "13px", userSelect: "none" }}>
+                    <input
+                      type="checkbox"
+                      checked={systemContextEnabled}
+                      onChange={(e) => setSystemContextEnabled(e.target.checked)}
+                      style={{ accentColor: "var(--accent)", cursor: "pointer", flexShrink: 0 }}
+                    />
+                    <span>Review against the rest of the system</span>
+                  </label>
+                </Field>
+                {systemContextEnabled && (
+                  <>
+                    <RepositoryKeysField
+                      label="Also include"
+                      integrationId={reviewIntegrationId}
+                      integrations={integrations}
+                      value={systemContextInclude}
+                      onChange={setSystemContextInclude}
+                      hint="Optional. Repositories outside the reviewed repository's namespace that belong to the system."
+                    />
+                    <RepositoryKeysField
+                      label="Exclude"
+                      integrationId={reviewIntegrationId}
+                      integrations={integrations}
+                      value={systemContextExclude}
+                      onChange={setSystemContextExclude}
+                      hint="Optional. Discovered repositories that are not part of the system."
+                    />
+                  </>
+                )}
               </>
             )}
           </div>

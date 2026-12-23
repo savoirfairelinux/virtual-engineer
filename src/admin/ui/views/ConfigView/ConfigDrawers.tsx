@@ -344,6 +344,14 @@ interface ProjectDrawerProps {
   onStatistics?: () => void;
 }
 
+function describeSystemContext(config: { enabled: boolean; include: string[]; exclude: string[] } | undefined): string {
+  if (!config?.enabled) return "Off";
+  const parts = ["Discovered repositories"];
+  if (config.include.length > 0) parts.push(`+ ${config.include.join(", ")}`);
+  if (config.exclude.length > 0) parts.push(`− ${config.exclude.join(", ")}`);
+  return parts.join(" ");
+}
+
 export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle, onDelete, onAccess, onStatistics }: ProjectDrawerProps) {
   const agentName = agents.find((a) => a.id === item.agentId)?.name ?? item.agentId ?? "—";
   const skillSources = detail?.skillSources ?? item.skillSources ?? [];
@@ -413,6 +421,7 @@ export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle,
           <DetailRow k="Repositories" mono>{detail.reviewConfig.repos.join(", ") || "—"}</DetailRow>
           <DetailRow k="Assignment">{detail.reviewConfig.assignmentMode}</DetailRow>
           <DetailRow k="Branches">{detail.reviewConfig.branches?.join(", ") || "All branches"}</DetailRow>
+          <DetailRow k="System context">{describeSystemContext(detail.reviewConfig.systemContext)}</DetailRow>
         </DetailSection>
       )}
 

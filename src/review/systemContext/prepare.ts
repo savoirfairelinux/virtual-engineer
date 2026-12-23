@@ -1,0 +1,167 @@
+/**
+ * Review-time system context: which sibling repositories to clone next to the reviewed one, and,
+ * once cloned, the map of the system given to the review agent.
+ */
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type {
+  ProjectPushTargetRecord,
+  ProjectRecord,
+  ReviewChangeDetails,
+  ReviewSystemContextConfig,
+  WorkspaceHandle,
+} from "../../interfaces.js";
+import {
+  buildSystemPromptSection,
+  renderSystemMap,
+  scanSystemEdges,
+  selectSystemRepos,
+  SYSTEM_CONTEXT_DIR,
+  SYSTEM_MAP_FILE,
+  systemRepoLocalPath,
+  type SystemMap,
+  type SystemMember,
+  type SystemRepoSelection,
+} from "./registry.js";
+
+type CloneTargetBuilder = (details: ReviewChangeDetails) => {
+  cloneUrl: string;
+  sshKeyPath: string | null;
+  sshAgentPubKeyPath?: string | null;
+  sshKnownHostsPath: string | null;
+};
+
+export interface SystemContextPlan {
+  selection: SystemRepoSelection;
+  /** Secondary clone targets, one per selected repository, cloned at their default branch. */
+  targets: ProjectPushTargetRecord[];
+}
+
+export function planSystemContext(input: {
+  config: ReviewSystemContextConfig;
+  discovered: readonly string[];
+  details: ReviewChangeDetails;
+  changeText: string;
+  projectId: ProjectRecord["id"];
+  integrationId: string;
+  buildCloneTarget: CloneTargetBuilder;
+}): SystemContextPlan {
+  const selection = selectSystemRepos({
+    discovered: input.discovered,
+    reviewedRepo: input.details.project,
+    config: input.config,
+    changeText: input.changeText,
+  });
+  const now = new Date();
+  const targets = selection.selected.map((repoKey, index): ProjectPushTargetRecord => {
+    // Siblings reuse the integration's clone credentials.
+    const target = input.buildCloneTarget({ ...input.details, project: repoKey });
+    return {
+      id: -2 - index,
+      projectId: input.projectId,
+      integrationId: input.integrationId,
+      repoKey,
+      cloneUrl: target.cloneUrl,
+      targetBranch: "",
+      role: "related",
+      commitOrder: 2 + index,
+      localPath: systemRepoLocalPath(repoKey),
+      sshKeyPath: target.sshKeyPath,
+      ...(target.sshAgentPubKeyPath != null ? { sshAgentPubKeyPath: target.sshAgentPubKeyPath } : {}),
+      ...(target.sshKnownHostsPath != null ? { sshKnownHostsPath: target.sshKnownHostsPath } : {}),
+      reviewerEmails: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+  return { selection, targets };
+}
+
+export type ExecGitInWorkspace = (handle: WorkspaceHandle, args: string[], subPath?: string, signal?: AbortSignal) => Promise<string>;
+
+export interface PreparedSystemContext {
+  map: SystemMap;
+  promptSection: string;
+  /** Payload of the `review.context_prepared` event. */
+  event: Record<string, unknown>;
+}
+
+async function cloneCommit(
+  handle: WorkspaceHandle,
+  localPath: string,
+  execGit: ExecGitInWorkspace | undefined,
+  signal: AbortSignal | undefined,
+): Promise<string | null | undefined> {
+  if (execGit === undefined) return undefined;
+  try {
+    // `--show-prefix` prints an empty line only at a repository root; a non-empty prefix means the
+    // path resolved inside the reviewed repository, so the clone is absent.
+    const lines = (await execGit(handle, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "HEAD"], localPath, signal))
+      .split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    const commit = lines[1];
+    return lines.length === 2 && lines[0] === "true" && commit !== undefined && /^[0-9a-f]{7,64}$/.test(commit) ? commit : null;
+  } catch (err) {
+    if (signal?.aborted === true) throw err;
+    return null;
+  }
+}
+
+/**
+ * After cloning: find the clones present, map the references between repositories, write
+ * `ve-review-context/SYSTEM.md` into the workspace and build the prompt section.
+ */
+export async function prepareSystemContext(input: {
+  handle: WorkspaceHandle;
+  details: ReviewChangeDetails;
+  plan: SystemContextPlan;
+  execGit?: ExecGitInWorkspace | undefined;
+  signal?: AbortSignal | undefined;
+}): Promise<PreparedSystemContext> {
+  const members: SystemMember[] = [];
+  const missing: string[] = [];
+  for (const target of input.plan.targets) {
+    const commit = await cloneCommit(input.handle, target.localPath, input.execGit, input.signal);
+    if (commit === null) {
+      missing.push(target.repoKey);
+      continue;
+    }
+    members.push({
+      key: target.repoKey,
+      localPath: target.localPath,
+      ...(commit !== undefined ? { commit } : {}),
+      branch: target.targetBranch,
+      revisionSource: "default branch",
+    });
+  }
+
+  const root = input.handle.hostWorkspacePath;
+  const edges = await scanSystemEdges(
+    [{ key: input.details.project, dir: root }, ...members.map((member) => ({ key: member.key, dir: join(root, member.localPath) }))],
+    (path) => readFile(path, "utf8"),
+  );
+  const map: SystemMap = {
+    reviewed: { key: input.details.project, targetBranch: input.details.targetBranch },
+    members,
+    missing,
+    truncated: input.plan.selection.truncated,
+    edges,
+  };
+  if (members.length > 0) {
+    try {
+      await writeFile(join(root, SYSTEM_CONTEXT_DIR, SYSTEM_MAP_FILE), renderSystemMap(map), "utf8");
+    } catch {
+      // The prompt section still lists the most-linked repositories.
+    }
+  }
+  return {
+    map,
+    promptSection: buildSystemPromptSection(map),
+    event: {
+      selected: input.plan.targets.length,
+      cloned: members.map((member) => ({ repo: member.key, ...(member.commit !== undefined ? { commit: member.commit } : {}) })),
+      missing,
+      truncated: input.plan.selection.truncated,
+      links: edges.length,
+    },
+  };
+}

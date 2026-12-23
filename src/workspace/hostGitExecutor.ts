@@ -265,7 +265,8 @@ export class HostGitExecutor {
 
   /**
    * Clone `repoUrl` at `branch` into `dir` (single-branch, `depth` commits of
-   * history). Injects GIT_SSH_COMMAND when SSH params are provided.
+   * history); an empty `branch` clones the remote's default branch.
+   * Injects GIT_SSH_COMMAND when SSH params are provided.
    */
   async cloneRepo(
     dir: string,
@@ -287,7 +288,7 @@ export class HostGitExecutor {
       const attemptSignal = createCloneAttemptSignal(signal, this.cloneTimeoutMs);
       try {
         await this.git(
-          ["clone", "--branch", branch, "--single-branch", "--depth", String(depth), repoUrl, subPath],
+          ["clone", ...(branch ? ["--branch", branch] : []), "--single-branch", "--depth", String(depth), repoUrl, subPath],
           dir,
           env,
           attemptSignal.signal,

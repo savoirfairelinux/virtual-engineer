@@ -46,6 +46,7 @@ import { ConcurrencyDrainError, type ConcurrencyLease, type ConcurrencyTracker }
 import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoordinator.js";
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { isReviewBranchSelected } from "../domain/reviewRepository.js";
+import { planSystemContext, prepareSystemContext, type SystemContextPlan } from "./systemContext/prepare.js";
 
 const log = getLogger("review-orchestrator");
 const MAX_SUPERSEDED_REVIEW_RETRIES = 3;
@@ -166,6 +167,11 @@ export interface ReviewOrchestratorDeps {
   workspaceRunner: WorkspaceRunner;
   /** Build the git clone URL and optional SSH key paths for the change's repository. */
   buildCloneTarget: (details: ReviewChangeDetails) => { cloneUrl: string; sshKeyPath: string | null; sshAgentPubKeyPath?: string | null; sshKnownHostsPath: string | null };
+  /**
+   * Repository keys discovered on the review integration. Review projects with system context
+   * enabled clone the ones sharing the reviewed repository's namespace as read-only context.
+   */
+  listSystemRepositories?: (() => Promise<string[]>) | undefined;
   /** Apply a provider-specific patchset onto the cloned workspace (e.g. Gerrit `refs/changes/…`). Omit for GitLab MR branches. */
   applyPatchset?: (handle: WorkspaceHandle, details: ReviewChangeDetails, signal?: AbortSignal) => Promise<void>;
   /** Source label persisted on review tasks, typically `<provider>:<integrationId>`. */
@@ -855,6 +861,7 @@ export class ReviewOrchestrator {
         createdAt: new Date(),
         updatedAt: new Date(),
       };
+      const systemContext = await withinDeadline(this.planSystemContext(reviewConfig, details, diff, project.id));
 
       // Feed comments VE already posted on this change back into the
       // prompt so the agent does not re-raise points it has already made.
@@ -1006,6 +1013,8 @@ export class ReviewOrchestrator {
         // `finding` context serves deep-review finding stages: no discussion
         // threads and no reassessment. `full` is the standard single pass.
         let repositoryHistory: string | undefined;
+        // System context is prepared once on the seed workspace; deep-review forks copy it.
+        let systemPromptSection = "";
         const buildPassPrompt = (instructionsPrompt: string, context: DeepStageRequest["context"]): ReturnType<typeof buildReviewPrompt> =>
           buildReviewPrompt({
             details,
@@ -1066,7 +1075,7 @@ export class ReviewOrchestrator {
             patchset: details.currentPatchset,
             targetBranch: details.targetBranch,
             repositoryName: details.project,
-            prompt,
+            prompt: prompt + systemPromptSection,
             ...(promptAttachments.length > 0 ? { attachments: promptAttachments } : {}),
             systemPrompt: reviewSystemPrompt,
             reviewOutputSchema: getReviewOutputJsonSchema(this.deps.reviewProvider.kind, eventTags?.["stageId"] === "rank"),
@@ -1121,7 +1130,7 @@ export class ReviewOrchestrator {
           const cloneResult = await this.awaitSignalAware(
             prepareProjectWorkspace(
               handle,
-              [cloneTarget],
+              [cloneTarget, ...(systemContext?.targets ?? [])],
               project.postCloneScript || undefined,
               sshKnownHostsPath ?? undefined,
               deadlineController.signal,
@@ -1140,6 +1149,23 @@ export class ReviewOrchestrator {
               deadlineController.signal,
               timeoutError,
             );
+          }
+
+          if (systemContext !== undefined) {
+            const prepared = await this.awaitSignalAware(
+              prepareSystemContext({
+                handle,
+                details,
+                plan: systemContext,
+                execGit: this.deps.workspaceRunner.execGitInVolume?.bind(this.deps.workspaceRunner),
+                signal: deadlineController.signal,
+              }),
+              deadlineController.signal,
+              timeoutError,
+            );
+            emitReviewEvent("review.context_prepared", prepared.event);
+            if (prepared.map.missing.length > 0) log.warn({ missing: prepared.map.missing }, "system context repositories unavailable");
+            systemPromptSection = prepared.promptSection;
           }
 
           // Review agents cannot run Git: hand them the recent history instead.
@@ -1738,6 +1764,32 @@ export class ReviewOrchestrator {
       emit: input.emit,
       records: input.records,
     });
+  }
+
+  private async planSystemContext(
+    reviewConfig: ProjectReviewConfig,
+    details: ReviewChangeDetails,
+    diff: ReviewChangeDiff,
+    projectId: ProjectRecord["id"],
+  ): Promise<SystemContextPlan | undefined> {
+    const config = reviewConfig.systemContext;
+    if (config?.enabled !== true) return undefined;
+    let discovered: string[] = [];
+    try {
+      discovered = (await this.deps.listSystemRepositories?.()) ?? [];
+    } catch (err) {
+      log.warn({ err }, "system repository discovery unavailable; using explicit includes only");
+    }
+    const plan = planSystemContext({
+      config,
+      discovered,
+      details,
+      changeText: [details.subject, details.description, ...diff.files.map((file) => file.patch ?? "")].join("\n"),
+      projectId,
+      integrationId: this.deps.integrationId,
+      buildCloneTarget: this.deps.buildCloneTarget,
+    });
+    return plan.targets.length > 0 ? plan : undefined;
   }
 
   private withAbortSignal<T>(operation: Promise<T>, signal: AbortSignal, timeoutError: Error): Promise<T> {

@@ -947,6 +947,30 @@ describe("SqliteStateStore — Phase 2: project review config", () => {
     expect((await store.findProjectsByReviewTarget("g1", "repo/a")).map((project) => project.id)).toEqual([p.id]);
   });
 
+  it("persists the normalized system context without counting it as an execution change", async () => {
+    const a = await makeAgent(store, { type: "review" });
+    const p = await store.createProject({ name: "R", type: "review", agentId: a.id, enabled: true });
+    await makeIntegration(store, "g1", "gerrit");
+
+    await store.setProjectReviewConfig(p.id, "g1", ["repo/a"]);
+    expect((await store.getProjectReviewConfig(p.id))?.systemContext).toBeUndefined();
+
+    await store.setProjectReviewConfig(p.id, "g1", ["repo/a"], "manual", [], { enabled: true, include: [" x/b ", "x/b", "../c"], exclude: [] });
+    expect((await store.getProjectReviewConfig(p.id))?.systemContext).toEqual({ enabled: true, include: ["x/b"], exclude: [] });
+
+    await expect(store.updateProjectConfiguration(p.id, {
+      project: {},
+      reviewConfig: { integrationId: "g1", repoKeys: ["repo/a"], assignmentMode: "manual", systemContext: { enabled: false, include: [], exclude: ["repo/d"] } },
+    })).resolves.toMatchObject({ executionChanged: false });
+    expect((await store.getProjectReviewConfig(p.id))?.systemContext).toEqual({ enabled: false, include: [], exclude: ["repo/d"] });
+
+    await store.updateProjectConfiguration(p.id, {
+      project: {},
+      reviewConfig: { integrationId: "g1", repoKeys: ["repo/a"], assignmentMode: "manual" },
+    });
+    expect((await store.getProjectReviewConfig(p.id))?.systemContext).toBeUndefined();
+  });
+
   it("persists automatic review polling activation across configuration saves and restarts", async () => {
     const agent = await makeAgent(store, { type: "review" });
     const project = await store.createProject({ name: "R", type: "review", agentId: agent.id });

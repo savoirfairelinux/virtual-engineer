@@ -45,6 +45,20 @@ describe("HostGitExecutor", () => {
     expect(calls[0]?.cwd).toBe("/tmp/ws");
   });
 
+  it("clones the remote default branch when no branch is given", async () => {
+    const { git, calls } = recordingRunner();
+    const exec = new HostGitExecutor({ baseDir: "/tmp", git });
+    await exec.cloneRepo("/tmp/ws", "https://host/repo.git", "", "ve-review-context/team/repo");
+    expect(calls[0]?.args).toEqual([
+      "clone",
+      "--single-branch",
+      "--depth",
+      "1",
+      "https://host/repo.git",
+      "ve-review-context/team/repo",
+    ]);
+  });
+
   it("removes HTTPS credentials from origin after cloning", async () => {
     const { git, calls } = recordingRunner();
     const exec = new HostGitExecutor({ baseDir: "/tmp", git });
