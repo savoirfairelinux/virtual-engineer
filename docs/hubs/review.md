@@ -30,5 +30,6 @@ webhook / Gerrit stream-event / review-assignment poll
 - Review runs download nothing, so review-time edits are discarded.
 - A follow-up patchset re-enters `REVIEW_RUNNING` from `REVIEW_WATCHING` instead of creating a second task.
 - On Gerrit 3.15 and later, VE's comments, replies, and votes carry Gerrit's AI marker. Gerrit inline discussions use REST side metadata so parent-side and revision-side comments remain separate; if anonymous REST reads are unavailable or the latest timestamps tie, VE avoids inferring inline thread closure from ambiguous ordering. When a human answers a VE thread with the one-click **Disagree**, **Done**, or **Ack** reply, VE treats the thread as closed and does not reply.
+- Review agents run one pass per review by default; an opt-in [deep review](../guides/tune-review.md#deep-review) depth runs six staged passes and posts one consolidated review.
 
 See also [First review project](../start/first-review.md), [Tune review output](../guides/tune-review.md), [prompts](../concepts/prompts.md).

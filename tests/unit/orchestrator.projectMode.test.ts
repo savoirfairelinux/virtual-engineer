@@ -454,8 +454,14 @@ describe("Orchestrator — Phase 4 project mode", () => {
       "",
       "/secrets/root_known_hosts",
     );
-    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-root", { repoKey: "root", targetBranch: "main" });
-    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-core", { repoKey: "core", targetBranch: "release/next" });
+    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-root", {
+      repoKey: "root",
+      targetBranch: "main",
+    });
+    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-core", {
+      repoKey: "core",
+      targetBranch: "release/next",
+    });
     // root: Change-Id comes from agentResult.commits[0] ("Iabc"), commitIndex fixed to 0
     expect(stateStore.saveChangePerRepository).toHaveBeenCalledWith(
       task.taskId,
