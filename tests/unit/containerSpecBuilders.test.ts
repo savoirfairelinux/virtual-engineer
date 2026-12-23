@@ -172,6 +172,13 @@ describe("containerSpecBuilders", () => {
     expect(spec.env["REVIEW_TARGET_BRANCH"]).toBe("main");
   });
 
+  it("rejects Git history review without a target branch", () => {
+    expect(() => buildReviewContainerSpec({
+      ...makeReviewInput(),
+      reviewCodeTools: ["git_history"],
+    }, { providerEnv: {} })).toThrow("targetBranch is required when git_history is enabled");
+  });
+
   it("selects the engine image from AGENT_PROVIDER", () => {
     const codegen = buildCodegenContainerSpec(makeContext(), {
       providerEnv: { AGENT_PROVIDER: "aider" },
