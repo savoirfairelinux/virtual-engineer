@@ -11,6 +11,7 @@ import { SqliteStateStore } from "../../src/state/stateStore.js";
 import type { VcsConnector } from "../../src/vcs/vcsConnector.js";
 import {
   ProjectPushService,
+  StalePushIntegrationError,
   type ProjectPushServiceDependencies,
 } from "../../src/orchestrator/projectPushService.js";
 
@@ -62,6 +63,28 @@ function makeDependencies(
 }
 
 describe("ProjectPushService", () => {
+  it("reports a retryable stale integration when nothing has been pushed yet", async () => {
+    const stateStore = {
+      saveChangePerRepository: vi.fn().mockResolvedValue(undefined),
+      orphanExcessChanges: vi.fn().mockResolvedValue(0),
+    };
+    const connector = {
+      pushDirect: vi.fn(),
+      buildPushSpec: vi.fn().mockReturnValue({ ref: "feature" }),
+      reviewSystemLabel: "github",
+      useChangeIdContinuity: false,
+    } as unknown as VcsConnector;
+    const workspaceRunner = { listTrustedRepoPaths: vi.fn(() => ["."]), execGitInVolume: vi.fn().mockResolvedValue("1\n") };
+    const service = new ProjectPushService(makeDependencies(stateStore, workspaceRunner, connector));
+
+    await expect(service.pushProjectChanges(
+      makeTask(), makeHandle(), [makeTarget()], "feat: fallback", undefined, null,
+      new Map([[1, connector]]), async () => false,
+    )).rejects.toBeInstanceOf(StalePushIntegrationError);
+    expect(connector.pushDirect).not.toHaveBeenCalled();
+    expect(stateStore.saveChangePerRepository).not.toHaveBeenCalled();
+  });
+
   it("refuses to push a target whose integration changed after an earlier target pushed", async () => {
     const stateStore = {
       saveChangePerRepository: vi.fn().mockResolvedValue(undefined),

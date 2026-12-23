@@ -773,6 +773,47 @@ describe("Orchestrator — Phase 4 project mode", () => {
       .not.toMatch(/initial-secret|changed-sensitive-value/);
   });
 
+  it("retries the cycle when credentials rotate after the worker run but before the first push", async () => {
+    let activeConfig: Record<string, unknown> = { token: "initial-secret" };
+    const stateStore = makeStateStore({
+      getIntegration: vi.fn<IntegrationStore["getIntegration"]>(async (id) => ({
+        id, provider: "gerrit", name: id, configJson: JSON.stringify(activeConfig), enabled: true,
+        createdAt: new Date(), updatedAt: new Date(),
+      })),
+      startAgentCycle: vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2),
+    });
+    const ws = makeWorkspaceRunner();
+    vi.mocked(ws.execGitInVolume!).mockImplementationOnce(async () => {
+      activeConfig = { token: "rotated-secret" };
+      return "1\n";
+    });
+    const pushDirect = vi.fn().mockResolvedValue({ changeId: "I1", url: "u", status: "OPEN" });
+    const target = makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs", repoKey: "root" });
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [target]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: vi.fn(async () => ({
+        pushDirect,
+        buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+        useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      } as unknown as VcsConnector)),
+    };
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(ws.runAgent).toHaveBeenCalledTimes(2);
+    expect(pushDirect).toHaveBeenCalledOnce();
+    expect(stateStore.saveAgentCycle).toHaveBeenCalledWith(makeTaskId("t-1"), 1, expect.objectContaining({ status: "failed" }));
+    expect(stateStore.transition).not.toHaveBeenCalledWith(makeTaskId("t-1"), "FAILED", expect.anything());
+  });
+
   it("keeps the agent result when only webhook intake settings change during the worker run", async () => {
     let activeConfig: Record<string, unknown> = { token: "initial-secret", webhookSecret: "old" };
     const stateStore = makeStateStore({

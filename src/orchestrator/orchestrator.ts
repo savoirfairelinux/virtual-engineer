@@ -48,7 +48,7 @@ import {
   type ProjectAgentRuntime,
 } from "./agentContextBuilder.js";
 import { AgentRuntimeResolver } from "./agentRuntimeResolver.js";
-import { ProjectPushService } from "./projectPushService.js";
+import { ProjectPushService, StalePushIntegrationError } from "./projectPushService.js";
 import { enrichPushTargets } from "./pushTargetEnrichment.js";
 import { ProjectConnectorResolver } from "./projectConnectorResolver.js";
 import { type ProjectModeDeps } from "./projectMode.js";
@@ -996,33 +996,55 @@ export class Orchestrator {
 
         // For Gerrit: agent commits[] are pre-validated; each becomes a separate change (topic-grouped).
         // For GitLab: all N commits land in one MR via force-push.
+        let stalePush: StalePushIntegrationError | undefined;
         if (task.projectId && this.projectMode && projectPushTargets.length > 0) {
-          await this.pushProjectChanges(
-            task,
-            activeHandle,
-            projectPushTargets,
-            commitMessage,
-            agentResult.commits,
-            projectRecord.gerritTopicOverride,
-            new Map(targetSettings.map(({ target, connector }) => [target.id, connector])),
-            isIntegrationCurrent,
-          );
+          try {
+            await this.pushProjectChanges(
+              task,
+              activeHandle,
+              projectPushTargets,
+              commitMessage,
+              agentResult.commits,
+              projectRecord.gerritTopicOverride,
+              new Map(targetSettings.map(({ target, connector }) => [target.id, connector])),
+              isIntegrationCurrent,
+            );
+          } catch (err) {
+            if (!(err instanceof StalePushIntegrationError)) throw err;
+            stalePush = err;
+          }
         }
 
-        task = await this.stateStore.transition(task.taskId, "IN_REVIEW");
-        const ticketConn = await this.resolveTicketConnector(task);
-        await ticketConn.transitionToInReview(task.ticketId);
+        if (stalePush !== undefined) {
+          const summary = `${stalePush.message}; discarding the result`;
+          log.warn({ taskId: task.taskId, cycleNumber }, summary);
+          await this.stateStore.saveAgentCycle(task.taskId, cycleNumber, {
+            status: "failed", modifiedFiles: [], summary, agentLogs: "", metadata: {},
+          });
+          if (cycleNumber >= this.config.maxAgentCycles) {
+            await this.handleAbandoned(task, `Agent failed after ${cycleNumber} cycles`);
+            return;
+          }
+          const retryMetadata = isRetryCycle
+            ? pendingRetryMetadata(await this.stateStore.getStateTransitions(task.taskId))
+            : undefined;
+          pendingRetry = await this.stateStore.transition(task.taskId, "RETRY_CYCLE", retryMetadata);
+        } else {
+          task = await this.stateStore.transition(task.taskId, "IN_REVIEW");
+          const ticketConn = await this.resolveTicketConnector(task);
+          await ticketConn.transitionToInReview(task.ticketId);
 
-        // Opt-in (default off): post the review URL(s) as a ticket note. A fix may
-        // land in a different repo than the ticket, so the full URL is unambiguous.
-        // Only on cycle 1 — later cycles add patchsets to the same change/URL.
-        if (projectRecord?.postReviewLinkToTicket && cycleNumber === 1) {
-          const changes = await this.stateStore.getChangesForTask(task.taskId);
-          const links = changes
-            .filter((c) => c.status !== "NO_CHANGE" && c.status !== "ORPHANED" && c.reviewUrl)
-            .map((c) => `${c.repoKey}: ${c.reviewUrl}`);
-          if (links.length > 0) {
-            await this.addTicketNote(task, `Virtual Engineer opened a review:\n\n${links.join("\n")}`, false);
+          // Opt-in (default off): post the review URL(s) as a ticket note. A fix may
+          // land in a different repo than the ticket, so the full URL is unambiguous.
+          // Only on cycle 1 — later cycles add patchsets to the same change/URL.
+          if (projectRecord?.postReviewLinkToTicket && cycleNumber === 1) {
+            const changes = await this.stateStore.getChangesForTask(task.taskId);
+            const links = changes
+              .filter((c) => c.status !== "NO_CHANGE" && c.status !== "ORPHANED" && c.reviewUrl)
+              .map((c) => `${c.repoKey}: ${c.reviewUrl}`);
+            if (links.length > 0) {
+              await this.addTicketNote(task, `Virtual Engineer opened a review:\n\n${links.join("\n")}`, false);
+            }
           }
         }
       }

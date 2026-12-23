@@ -39,6 +39,17 @@ export interface ProjectPushServiceDependencies {
   ) => Promise<string>;
 }
 
+/**
+ * A push integration changed after the checkout was prepared and before any
+ * push was attempted, so the cycle can be safely discarded and retried.
+ */
+export class StalePushIntegrationError extends Error {
+  constructor() {
+    super("Push integration was disabled or reconfigured after the checkout was prepared");
+    this.name = "StalePushIntegrationError";
+  }
+}
+
 function resolveWorkspaceSubPath(workspacePath: string, localPath: string): string {
   if (isAbsolute(localPath)) {
     throw new Error(`Push target path must stay within the workspace: ${localPath}`);
@@ -73,6 +84,7 @@ export class ProjectPushService {
 
     let dirtyCount = 0;
     let successCount = 0;
+    let pushAttempted = false;
     const pushErrors: Array<{ repoKey: string; err: unknown }> = [];
 
     for (const target of sorted) {
@@ -163,8 +175,12 @@ export class ProjectPushService {
           ? true
           : await isIntegrationCurrent(target.integrationId).catch(() => false);
         if (!current) {
-          throw new Error("Push integration was disabled or reconfigured after the checkout was prepared");
+          const stale = new StalePushIntegrationError();
+          // Nothing reached a remote yet, so let the caller retry the cycle.
+          if (!pushAttempted) throw stale;
+          throw new Error(stale.message);
         }
+        pushAttempted = true;
         const pushResult = await vcsConnector.pushDirect(
           repoDir,
           ref,
@@ -242,6 +258,7 @@ export class ProjectPushService {
         }
         successCount++;
       } catch (err) {
+        if (err instanceof StalePushIntegrationError) throw err;
         log.error(
           { taskId: task.taskId, repoKey: target.repoKey, err },
           "project push target push failed; continuing with remaining targets",
