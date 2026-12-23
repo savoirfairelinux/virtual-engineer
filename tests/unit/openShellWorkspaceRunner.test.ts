@@ -914,14 +914,14 @@ describe("OpenShellWorkspaceRunner", () => {
     const created = await runner.createWorkspace("t-clean" as TaskId);
     const r = runner as unknown as {
       sandboxNames: Map<string, string>;
-      providerNames: Map<string, string>;
+      providerNames: Map<string, string[]>;
       removedSandboxes: Set<string>;
       trustedRemotes: Map<string, unknown>;
       postCloneScripts: Map<string, string>;
       denialFingerprints: Map<string, Set<string>>;
     };
     // Seed extra maps so we can verify they are all cleared.
-    r.providerNames.set(created.containerId, "ve-t-clean-agent");
+    r.providerNames.set(created.containerId, ["ve-t-clean-agent"]);
     r.trustedRemotes.set(created.containerId, new Map());
     r.postCloneScripts.set(created.containerId, "npm ci");
     const sandboxRaw = created.containerId.replace("openshell:", "");
@@ -946,19 +946,20 @@ describe("OpenShellWorkspaceRunner", () => {
     const created = await runner.createWorkspace("t-prov-fail" as TaskId);
     const r = runner as unknown as {
       sandboxNames: Map<string, string>;
-      providerNames: Map<string, string>;
+      providerNames: Map<string, string[]>;
       removedSandboxes: Set<string>;
       trustedRemotes: Map<string, unknown>;
       postCloneScripts: Map<string, string>;
       denialFingerprints: Map<string, Set<string>>;
     };
-    r.providerNames.set(created.containerId, "ve-t-prov-fail-agent");
+    r.providerNames.set(created.containerId, ["ve-t-prov-fail-agent"]);
     r.trustedRemotes.set(created.containerId, new Map());
     r.postCloneScripts.set(created.containerId, "npm ci");
     const sandboxRaw = created.containerId.replace("openshell:", "");
     r.denialFingerprints.set(sandboxRaw, new Set(["fp2"]));
 
-    await expect(runner.destroyWorkspace(created)).rejects.toThrow("Failed to clean up managed providers");
+    await expect(runner.destroyWorkspace(created)).rejects.toThrow("provider delete failed");
+    expect(removeProvider).toHaveBeenCalledExactlyOnceWith("ve-t-prov-fail-agent");
 
     expect(r.sandboxNames.has(created.containerId)).toBe(false);
     expect(r.providerNames.has(created.containerId)).toBe(false);
