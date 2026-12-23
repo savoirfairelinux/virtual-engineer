@@ -323,7 +323,7 @@ describe("GitHubVcsConnector", () => {
       fetchMock.mockResolvedValueOnce(jsonResponse([{ ...PR_RESPONSE, body: "Edited by a reviewer" }]));
       const gitRunner = gitRunnerWithHead("Add feature X");
 
-      const result = await makeConnector(undefined, gitRunner).pushDirect(
+      const result = await makeConnector({ targetBranch: "release/next" }, gitRunner).pushDirect(
         "/tmp/repo",
         "feature-x"
       );
@@ -335,6 +335,7 @@ describe("GitHubVcsConnector", () => {
       const [listUrl] = fetchMock.mock.calls[0] as [string];
       expect(listUrl).toContain("/pulls?state=open&head=");
       expect(listUrl).toContain(`${OWNER}%3Afeature-x`);
+      expect(new URL(listUrl).searchParams.get("base")).toBe("release/next");
       expect(gitRunner.run.mock.calls.map(([args]) => args[0])).toEqual(["remote", "remote", "push", "remote"]);
     });
 
@@ -432,6 +433,20 @@ describe("GitHubVcsConnector", () => {
       const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
       expect(JSON.parse(createInit.body as string)).toMatchObject({ body });
     });
+
+    it.each(["", "\nChange-Id: I1234\n  continuation\nGitHub: #42\n"])(
+      "preserves a single-line note with trailer suffix %j",
+      async (suffix) => {
+        fetchMock.mockResolvedValueOnce(jsonResponse([]));
+        fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+        const note = "Original explanation.\n\nNote: retry delay is now configurable.";
+
+        await makeConnector(undefined, gitRunnerWithHead("Subject", note + suffix)).pushDirect("/tmp/repo", "feature-x");
+
+        const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+        expect(JSON.parse(createInit.body as string)).toMatchObject({ body: note });
+      },
+    );
 
     it("posts the template on its own when the commit body contains only trailers", async () => {
       fetchMock.mockResolvedValueOnce(jsonResponse([]));

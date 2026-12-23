@@ -182,10 +182,10 @@ export class GitHubVcsConnector implements VcsConnector {
     head: string,
     base: string
   ): Promise<GitHubPrShape> {
-    // Try to find existing PR for this head branch first
+    // Only reuse a PR targeting the same base branch.
     const listUrl = `${this.repoApiUrl()}/pulls?state=open&head=${encodeURIComponent(
       `${this.config.owner}:${head}`
-    )}`;
+    )}&base=${encodeURIComponent(base)}`;
     const listResponse = await globalThis.fetch(listUrl, { headers: this.authHeaders() });
     if (listResponse.ok) {
       const existing = (await listResponse.json()) as GitHubPrShape[];
@@ -256,17 +256,16 @@ function stripTrailingCommitMetadata(body: string): string {
   const lines = body.split(/\r?\n/);
   while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop();
 
-  // Only treat the final paragraph as a footer, and only if all of it is
-  // trailer-shaped (including folded values). Preserve other Markdown verbatim.
-  let start = lines.length;
-  while (start > 0 && lines[start - 1]?.trim() !== "") start--;
-  const isTrailer = (line: string): boolean => /^(?:[A-Za-z0-9][A-Za-z0-9-]*|BREAKING CHANGE):[ \t]+\S/.test(line);
-  const first = lines[start];
-  if (first !== undefined && isTrailer(first) &&
-      lines.slice(start + 1).every((line) => isTrailer(line) || /^[ \t]/.test(line))) {
-    lines.length = start;
-    while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop();
+  // The worker can append trailers without a paragraph break. Only strip
+  // recognized metadata at the end, not the prose that precedes it.
+  const isMetadata = /^(?:(?:Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Refs):[ \t]+\S|Change-Id:[ \t]+I[a-f0-9]+[ \t]*$|(?:GitHub|GitLab|Redmine):[ \t]+(?:#\S+|https?:\/\/\S+)[ \t]*$)/i;
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!;
+    if (line.trim() === "") break;
+    if (isMetadata.test(line)) lines.length = index;
+    else if (!/^[ \t]/.test(line)) break;
   }
+  while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop();
   return lines.join("\n");
 }
 
