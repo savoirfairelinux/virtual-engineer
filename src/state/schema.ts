@@ -1,6 +1,7 @@
 /** Drizzle ORM table definitions for the Virtual Engineer SQLite database. All timestamps are seconds since epoch (`mode: "timestamp"`). */
 import { sqliteTable, text, integer, real, index, uniqueIndex, unique, check, primaryKey } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
+import type { McpServerAccess, McpServerRecord } from "../domain/mcpServers.js";
 import type { TaskState, ProviderId, TaskType, AgentType, ProjectType, PushTargetRole, DomainCapability, UserRole, PrincipalType, VendorComponentOrigin } from "../interfaces.js";
 
 export const tasks = sqliteTable(
@@ -576,6 +577,50 @@ export const managedOpenShellProviders = sqliteTable(
   (table) => ({
     idxManagedOpenShellProvidersCreated: index("idx_managed_openshell_providers_created").on(table.createdAt),
     idxManagedOpenShellProvidersSandbox: index("idx_managed_openshell_providers_sandbox").on(table.sandboxName),
+  })
+);
+
+// ─── MCP servers (agent tools) ──────────────────────────────────────────────
+
+
+/**
+ * Admin-registered remote MCP servers agents may call from their sandbox.
+ * `headersJson` maps header names to encrypted values; `toolsJson` lists every
+ * tool the server may expose as `{ name, access: "read" | "write", enabled }`.
+ */
+export const mcpServers = sqliteTable(
+  "mcp_servers",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    transport: text("transport").$type<McpServerRecord["transport"]>().notNull().default("http"),
+    url: text("url").notNull(),
+    headersJson: text("headers_json").notNull().default("{}"),
+    toolsJson: text("tools_json").notNull().default("[]"),
+    codingAccess: text("coding_access").$type<McpServerAccess>().notNull().default("read"),
+    reviewAccess: text("review_access").$type<McpServerAccess>().notNull().default("read"),
+    enabled: integer("enabled").notNull().default(1),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+  },
+  (table) => ({
+    uqMcpServersName: unique("uq_mcp_servers_name").on(table.name),
+  })
+);
+
+/** MCP servers selected by an agent; `allowWrite` unlocks write tools up to the server's ceiling. */
+export const agentMcpServers = sqliteTable(
+  "agent_mcp_servers",
+  {
+    agentId: text("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    mcpServerId: text("mcp_server_id").notNull().references(() => mcpServers.id, { onDelete: "cascade" }),
+    allowWrite: integer("allow_write").notNull().default(0),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.agentId, table.mcpServerId] }),
+    idxAgentMcpServersServer: index("idx_agent_mcp_servers_server").on(table.mcpServerId),
   })
 );
 

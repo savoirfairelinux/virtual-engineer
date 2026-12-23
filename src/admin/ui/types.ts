@@ -112,6 +112,32 @@ export interface ApiTransition {
 export type DomainCapability = "issue_tracking" | "code_review" | "source_control" | "agent_execution";
 export type ReviewStrategy = "ve_direct" | "copilot_native";
 export type ReviewDepth = "standard" | "deep";
+export type McpServerAccess = "none" | "read" | "write";
+
+export interface ApiMcpTool {
+  name: string;
+  access: "read" | "write";
+  enabled: boolean;
+}
+
+/** Credential-free MCP server view used by the agent form. */
+export interface ApiMcpServerOption {
+  id: string;
+  name: string;
+  description: string;
+  tools: ApiMcpTool[];
+  codingAccess: McpServerAccess;
+  reviewAccess: McpServerAccess;
+  enabled: boolean;
+}
+
+export interface ApiMcpServer extends ApiMcpServerOption {
+  url: string;
+  /** Header name to masked value. */
+  headers: Record<string, string>;
+  agentCount: number;
+}
+export type ReviewCodeTool = "code_graph" | "git_history";
 
 export interface ReviewStrategyDescriptor {
   id: "copilot_native";
@@ -234,6 +260,8 @@ export interface ApiAgent {
   model: string | null;
   reviewStrategy: ReviewStrategy;
   reviewDepth?: ReviewDepth;
+  mcpServers?: Array<{ id: string; allowWrite: boolean }>;
+  reviewCodeTools?: ReviewCodeTool[];
   systemPromptId: string | null;
   instructionsPromptId: string | null;
   feedbackInstructionsPromptId: string | null;

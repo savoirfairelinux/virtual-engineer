@@ -540,6 +540,7 @@ async function main(): Promise<void> {
       },
       settings: settingsController,
       runtimePolicyStore: stateStore,
+      mcpServerStore: stateStore,
       denialStore: stateStore,
       runtimeGateway: {
         healthy: () => openShellClient.gatewayHealthy(),

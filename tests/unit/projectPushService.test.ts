@@ -63,26 +63,52 @@ function makeDependencies(
 }
 
 describe("ProjectPushService", () => {
-  it("reports a retryable stale integration when nothing has been pushed yet", async () => {
+  it.each([false, true])("retries before any push or review write when a later integration is stale (root has commits: %s)", async (rootHasCommits) => {
     const stateStore = {
       saveChangePerRepository: vi.fn().mockResolvedValue(undefined),
       orphanExcessChanges: vi.fn().mockResolvedValue(0),
     };
     const connector = {
-      pushDirect: vi.fn(),
+      pushDirect: vi.fn().mockResolvedValue({ changeId: "1", url: "https://example.test/1", status: "OPEN" }),
       buildPushSpec: vi.fn().mockReturnValue({ ref: "feature" }),
       reviewSystemLabel: "github",
       useChangeIdContinuity: false,
     } as unknown as VcsConnector;
-    const workspaceRunner = { listTrustedRepoPaths: vi.fn(() => ["."]), execGitInVolume: vi.fn().mockResolvedValue("1\n") };
+    const root = makeTarget();
+    const child = { ...root, id: 2, integrationId: "vcs-2", repoKey: "child", localPath: "child", commitOrder: 2 };
+    const workspaceRunner = {
+      listTrustedRepoPaths: vi.fn(() => [".", "child"]),
+      execGitInVolume: vi.fn().mockResolvedValueOnce(rootHasCommits ? "1\n" : "0\n").mockResolvedValue("1\n"),
+    };
     const service = new ProjectPushService(makeDependencies(stateStore, workspaceRunner, connector));
 
     await expect(service.pushProjectChanges(
-      makeTask(), makeHandle(), [makeTarget()], "feat: fallback", undefined, null,
-      new Map([[1, connector]]), async () => false,
+      makeTask(), makeHandle(), [root, child], "feat: fallback", undefined, null,
+      new Map([[root.id, connector], [child.id, connector]]), async (id) => id !== child.integrationId,
     )).rejects.toBeInstanceOf(StalePushIntegrationError);
     expect(connector.pushDirect).not.toHaveBeenCalled();
     expect(stateStore.saveChangePerRepository).not.toHaveBeenCalled();
+  });
+
+  it("still persists no-change targets when the cycle finishes without a push", async () => {
+    const stateStore = {
+      saveChangePerRepository: vi.fn().mockResolvedValue(undefined),
+      orphanExcessChanges: vi.fn().mockResolvedValue(0),
+    };
+    const connector = { pushDirect: vi.fn() } as unknown as VcsConnector;
+    const workspaceRunner = { execGitInVolume: vi.fn().mockResolvedValue("0\n") };
+    const service = new ProjectPushService(makeDependencies(stateStore, workspaceRunner, connector));
+    const root = makeTarget();
+
+    await service.pushProjectChanges(
+      makeTask(), makeHandle(), [root], "feat: fallback", undefined, null,
+      new Map([[root.id, connector]]), async () => true,
+    );
+
+    expect(connector.pushDirect).not.toHaveBeenCalled();
+    expect(stateStore.saveChangePerRepository).toHaveBeenCalledWith(
+      makeTask().taskId, root.repoKey, "", "", "NO_CHANGE", root.integrationId, expect.any(String), 0, "",
+    );
   });
 
   it("refuses to push a target whose integration changed after an earlier target pushed", async () => {
@@ -154,12 +180,16 @@ describe("ProjectPushService", () => {
       { repoKey: "root", sha: "sha-1", subject: "feat: first", body: "", changeId: "Ione", files: [] },
       { repoKey: "root", sha: "sha-2", subject: "feat: second", body: "", changeId: "Itwo", files: [] },
     ];
-    const service = new ProjectPushService(
-      makeDependencies(stateStore, workspaceRunner, connector),
+    const dependencies = makeDependencies(stateStore, workspaceRunner, connector);
+    const service = new ProjectPushService(dependencies);
+    const target = { ...makeTarget(), targetBranch: "release/next" };
+
+    await service.pushProjectChanges(makeTask(), makeHandle(), [target], "feat: fallback", commits);
+
+    expect(dependencies.resolveVcsConnectorForTarget).toHaveBeenCalledExactlyOnceWith(
+      target.integrationId,
+      { repoKey: target.repoKey, targetBranch: target.targetBranch },
     );
-
-    await service.pushProjectChanges(makeTask(), makeHandle(), [makeTarget()], "feat: fallback", commits);
-
     expect(connector.pushDirect).toHaveBeenCalledWith(
       "/tmp/workspace",
       "refs/for/main",

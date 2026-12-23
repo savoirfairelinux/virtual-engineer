@@ -3,7 +3,7 @@ import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions 
 import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
 import { promptLabel } from "./promptLabel.ts";
-import type { ApiAgent, ApiIntegration, ApiPlugin, ApiPrompt, ReviewDepth, ReviewStrategy } from "../../types.ts";
+import type { ApiAgent, ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt, ReviewCodeTool, ReviewDepth, ReviewStrategy } from "../../types.ts";
 import {
   loadToolAuthorization,
   serializeToolAuthorization,
@@ -12,10 +12,20 @@ import {
 } from "./toolAuthorizationHelpers.ts";
 import { ToolAuthorizationSection } from "./ToolAuthorizationSection.tsx";
 import {
+  availableMcpServers,
   buildAgentModelConfig,
+  mcpSelectionsForSave,
+  mcpServerCeiling,
   normalizeAgentReviewForm,
+  REVIEW_CODE_TOOL_PROVIDERS,
   serializeProviderOptions,
+  type McpServerSelection,
 } from "./agentFormProviderOptions.ts";
+
+const REVIEW_CODE_TOOL_OPTIONS: ReadonlyArray<{ id: ReviewCodeTool; label: string; hint: string }> = [
+  { id: "code_graph", label: "Code graph", hint: "callers, callees and related code (CodeGraph)" },
+  { id: "git_history", label: "Git history", hint: "log, show, blame and history search of the checkout" },
+];
 
 interface AvailableModel {
   id: string;
@@ -32,6 +42,8 @@ interface Props {
   integrations: ApiIntegration[];
   plugins: ApiPlugin[];
   prompts: ApiPrompt[];
+  /** Selectable MCP servers; absent until loaded, in which case the agent's selections are left unchanged. */
+  mcpServerOptions?: ApiMcpServerOption[] | undefined;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -41,6 +53,7 @@ interface AgentForm {
   type: "coding" | "review";
   reviewStrategy: ReviewStrategy;
   reviewDepth: ReviewDepth;
+  reviewCodeTools: ReviewCodeTool[];
   integrationId: string;
   model: string;
   maxConcurrent: string;
@@ -58,7 +71,7 @@ function initialProviderOptions(agent: ApiAgent | undefined): Record<string, str
   );
 }
 
-export function AgentFormModal({ agent, integrations, plugins, prompts, onClose, onSaved }: Props) {
+export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServerOptions, onClose, onSaved }: Props) {
   const isEdit = !!agent;
   const systemPrompts = prompts.filter((prompt) => prompt.promptType === "system");
   const instructionsPrompts = prompts.filter((prompt) => prompt.promptType === "instructions");
@@ -69,6 +82,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, onClose,
     type: agent?.type ?? "coding",
     reviewStrategy: agent?.reviewStrategy ?? "ve_direct",
     reviewDepth: agent?.reviewDepth ?? "standard",
+    reviewCodeTools: agent?.reviewCodeTools ?? [],
     integrationId: agent?.integrationId ?? "",
     model: (agent?.modelConfig as Record<string, string>)?.["model"] ?? "",
     maxConcurrent: agent?.maxConcurrent?.toString() ?? "1",
@@ -115,6 +129,15 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, onClose,
     if (selectedProvider === initialProvider) return;
     setToolAuth(loadToolAuthorization(undefined, selectedProvider));
   }, [selectedProvider, initialProvider]);
+
+  const [mcpSelections, setMcpSelections] = useState<McpServerSelection[]>(agent?.mcpServers ?? []);
+  const offeredMcpServers = availableMcpServers(mcpServerOptions ?? [], {
+    type: form.type,
+    provider: selectedProvider,
+    reviewStrategy: form.reviewStrategy,
+  });
+  const unavailableMcpServers = mcpServerOptions?.filter((server) =>
+    mcpSelections.some(({ id }) => id === server.id) && !offeredMcpServers.includes(server)) ?? [];
 
   const discoverModels = async (integrationId: string): Promise<void> => {
     const requestId = ++modelsRequestId.current;
@@ -249,6 +272,15 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, onClose,
         delete providerOptions["toolAuthorization"];
       }
       const normalizedForm = normalizeAgentReviewForm(form, selectedPlugin);
+      const originalSelections = agent?.mcpServers ?? [];
+      const selectionsChanged = mcpSelections.length !== originalSelections.length
+        || mcpSelections.some((selection) => !originalSelections.some((original) =>
+          original.id === selection.id && original.allowWrite === selection.allowWrite));
+      const contextChanged = agent !== undefined && (
+        normalizedForm.type !== agent.type
+        || normalizedForm.integrationId !== (agent.integrationId ?? "")
+        || normalizedForm.reviewStrategy !== (agent.reviewStrategy ?? "ve_direct")
+      );
       const payload = {
         name: normalizedForm.name,
         type: normalizedForm.type,
@@ -256,11 +288,19 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, onClose,
         modelConfig: buildAgentModelConfig({
           reviewStrategy: normalizedForm.reviewStrategy,
           reviewDepth: normalizedForm.reviewDepth,
+          reviewCodeTools: REVIEW_CODE_TOOL_PROVIDERS.includes(selectedIntegration?.provider ?? "")
+            ? normalizedForm.reviewCodeTools
+            : [],
           model: normalizedForm.model,
           providerOptions,
           isEdit,
         }),
         maxConcurrent: isNaN(maxConcurrent) ? 1 : maxConcurrent,
+        ...(mcpServerOptions !== undefined && (!isEdit || selectionsChanged || contextChanged)
+          ? { mcpServers: isEdit && !contextChanged
+              ? mcpSelections
+              : mcpSelectionsForSave(mcpSelections, offeredMcpServers, normalizedForm.type) }
+          : {}),
         systemPromptId: normalizedForm.systemPromptId,
         instructionsPromptId: normalizedForm.instructionsPromptId,
         feedbackInstructionsPromptId: normalizedForm.feedbackInstructionsPromptId || null,
@@ -330,6 +370,90 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, onClose,
               <option value="standard">Standard</option>
               <option value="deep">Deep — 6 agent runs per review, about 4 to 5 times the cost</option>
             </FieldSelect>
+          </Field>
+        )}
+
+        {(offeredMcpServers.length > 0 || unavailableMcpServers.length > 0) && (
+          <Field label="MCP servers" hint="Tools this agent may call. Write tools stay locked unless allowed here.">
+            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+              {offeredMcpServers.map((server) => {
+                const selection = mcpSelections.find(({ id }) => id === server.id);
+                const canWrite = mcpServerCeiling(server, form.type) === "write";
+                const tools = server.tools.filter((tool) => tool.enabled);
+                return (
+                  <div key={server.id} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Use MCP server ${server.name}`}
+                        checked={selection !== undefined}
+                        onChange={(event) => setMcpSelections((prev) => event.target.checked
+                          ? [...prev, { id: server.id, allowWrite: false }]
+                          : prev.filter(({ id }) => id !== server.id))}
+                      />
+                      <span>
+                        {server.name}
+                        <span style={{ color: "var(--text-faint)" }}>
+                          {` · ${tools.filter((tool) => tool.access === "read").length} read`}
+                          {canWrite ? `, ${tools.filter((tool) => tool.access === "write").length} write` : ""}
+                          {server.description ? ` · ${server.description}` : ""}
+                        </span>
+                      </span>
+                    </label>
+                    {selection !== undefined && canWrite && (
+                      <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12.5px", marginLeft: "24px" }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Allow write tools on ${server.name}`}
+                          checked={selection.allowWrite}
+                          onChange={(event) => setMcpSelections((prev) => prev.map((item) =>
+                            item.id === server.id ? { ...item, allowWrite: event.target.checked } : item))}
+                        />
+                        Allow write tools
+                      </label>
+                    )}
+                  </div>
+                );
+              })}
+              {unavailableMcpServers.map((server) => (
+                <label key={server.id} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                  <input
+                    type="checkbox"
+                    aria-label={`Use MCP server ${server.name}`}
+                    checked
+                    onChange={() => setMcpSelections((prev) => prev.filter(({ id }) => id !== server.id))}
+                  />
+                  <span>{server.name} <span style={{ color: "var(--text-faint)" }}>· Unavailable (uncheck to remove)</span></span>
+                </label>
+              ))}
+            </div>
+          </Field>
+        )}
+
+        {form.type === "review" && form.reviewStrategy === "ve_direct"
+          && REVIEW_CODE_TOOL_PROVIDERS.includes(selectedIntegration?.provider ?? "") && (
+          <Field
+            label="Code tools"
+            hint="Read-only tools the agent can call during a review, prepared in its sandbox"
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              {REVIEW_CODE_TOOL_OPTIONS.map((tool) => (
+                <label key={tool.id} style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                  <input
+                    type="checkbox"
+                    aria-label={tool.label}
+                    checked={form.reviewCodeTools.includes(tool.id)}
+                    onChange={(event) => setForm((prev) => ({
+                      ...prev,
+                      reviewCodeTools: event.target.checked
+                        ? REVIEW_CODE_TOOL_OPTIONS.map(({ id }) => id).filter((id) => id === tool.id || prev.reviewCodeTools.includes(id))
+                        : prev.reviewCodeTools.filter((id) => id !== tool.id),
+                    }))}
+                  />
+                  <span>{tool.label}<span style={{ color: "var(--text-faint)" }}> · {tool.hint}</span></span>
+                </label>
+              ))}
+            </div>
           </Field>
         )}
 
