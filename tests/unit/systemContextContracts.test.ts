@@ -108,7 +108,7 @@ describe("indexContracts", () => {
 });
 
 describe("prepareSystemContext contracts", () => {
-  it("writes CONTRACTS.md and briefs the contracts in the prompt", async () => {
+  it("writes CONTRACTS.md and points the prompt to the brief of the contracts", async () => {
     const root = await tree({
       "defaults/main.yml": "seapath_admin_group: libvirt\n",
       "ve-review-context/s/meta-seapath/recipes/x.bb": "SEAPATH_ADMIN_GROUP = \"${seapath_admin_group}\"\n",
@@ -128,7 +128,10 @@ describe("prepareSystemContext contracts", () => {
     const prepared = await prepareSystemContext({ handle, details, plan });
 
     expect(prepared.event).toMatchObject({ contracts: 1, crossRepoContracts: 1 });
-    expect(prepared.promptSection).toContain([
+    expect(prepared.promptSection).toContain("1 item(s), most relevant first, in `ve-review-context/BRIEF.md`");
+    expect(prepared.promptSection).not.toContain("SEAPATH_ADMIN_GROUP");
+    const brief = await readFile(join(root, "ve-review-context/BRIEF.md"), "utf8");
+    expect(brief).toContain([
       "- `seapath_admin_group` (config-var, added) is used in 1 other repository (change: defaults/main.yml:1)",
       "  - uses ve-review-context/s/meta-seapath/recipes/x.bb:1",
       "    ```",

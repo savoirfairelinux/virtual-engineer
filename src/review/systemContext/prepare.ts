@@ -267,7 +267,7 @@ export async function prepareSystemContext(input: {
     contracts,
     brief,
     promptSection: buildSystemPromptSection(map) +
-      buildBriefPromptSection({ reviewedRepo: input.details.project, items: brief, localPathOf, contextDir: SYSTEM_CONTEXT_DIR }),
+      buildBriefPromptSection({ items: brief, contextDir: SYSTEM_CONTEXT_DIR }),
     event: {
       selected: input.plan.targets.length,
       cloned: members.map((member) => ({ repo: member.key, ...(member.commit !== undefined ? { commit: member.commit } : {}) })),

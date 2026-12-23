@@ -21,7 +21,6 @@ const MAX_SNIPPET_LINE = 160;
 const MAX_PATTERN_FILES = 40;
 const MAX_PATTERN_EXAMPLES_PER_REPO = 3;
 const MAX_SHARED_REPOS = 4;
-export const BRIEF_PROMPT_BUDGET = 7000;
 
 export type BriefItemKind = "missing-path" | "templated-path" | "contract" | "path-reference";
 
@@ -361,32 +360,12 @@ export function renderBrief(input: { reviewedRepo: string; items: readonly Brief
   return `${lines.join("\n")}\n`;
 }
 
-/** The top items with their snippets, within `budget` characters. */
-export function buildBriefPromptSection(input: {
-  reviewedRepo: string;
-  items: readonly BriefItem[];
-  localPathOf: (repo: string) => string;
-  contextDir: string;
-  budget?: number;
-}): string {
+/**
+ * Points the agent to the brief instead of inlining it: in the A/B pilot, inlining the top
+ * items cost recall and comment validity, while the pointer kept both at lower cost.
+ */
+export function buildBriefPromptSection(input: { items: readonly BriefItem[]; contextDir: string }): string {
   if (input.items.length === 0) return "";
-  const budget = input.budget ?? BRIEF_PROMPT_BUDGET;
-  const header = [
-    "",
-    `Cross-repository evidence, most relevant first (all of it in \`${input.contextDir}/${BRIEF_FILE}\`):`,
-  ];
-  const footer = "Verify each item in the files before reporting it; an item is a lead, not a finding.";
-  let size = header.join("\n").length + footer.length + 2;
-  const body: string[] = [];
-  let shown = 0;
-  for (const item of input.items) {
-    let block = renderItem(item, input.reviewedRepo, input.localPathOf, true, 3).join("\n");
-    if (size + block.length + 1 > budget) block = renderItem(item, input.reviewedRepo, input.localPathOf, false, 3).join("\n");
-    if (size + block.length + 1 > budget) break;
-    body.push(block);
-    size += block.length + 1;
-    shown += 1;
-  }
-  if (shown === 0) return "";
-  return [...header, ...body, footer].join("\n");
+  return `\nCross-repository evidence: ${input.items.length} item(s), most relevant first, in \`${input.contextDir}/${BRIEF_FILE}\`. ` +
+    "Read it before concluding; an item is a lead, not a finding.";
 }

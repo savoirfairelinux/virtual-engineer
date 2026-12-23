@@ -29,7 +29,6 @@ afterEach(async () => {
 const added = (path: string, ...lines: string[]): { path: string; patch: string } =>
   ({ path, patch: [`@@ -0,0 +1,${lines.length} @@`, ...lines.map((line) => `+${line}`)].join("\n") });
 const readText = (path: string): Promise<string> => readFile(path, "utf8");
-const localPathOf = (repo: string): string => `ve-review-context/${repo}`;
 
 function contract(name: string, change: IndexedContract["change"], occurrences: IndexedContract["occurrences"]): IndexedContract {
   return {
@@ -141,21 +140,11 @@ describe("buildBrief feedback weighting", () => {
 });
 
 describe("buildBriefPromptSection", () => {
-  it("keeps the most relevant items within the budget, dropping snippets before items", () => {
-    const item = (title: string, score: number): BriefItem => ({
-      kind: "contract",
-      score,
-      title,
-      evidence: [{ repo: "s/meta", path: "a.bb", line: 3, snippet: ["   3> X = \"1\"".padEnd(150, " ")] }],
-    });
-    const items = [item("first", 3), item("second", 2), item("third", 1)];
-    const full = buildBriefPromptSection({ reviewedRepo: "s/ansible", items, localPathOf, contextDir: "ve-review-context" });
-    expect(full).toContain("- third");
-    expect(full.match(/```/g)?.length).toBe(6);
-
-    const tight = buildBriefPromptSection({ reviewedRepo: "s/ansible", items, localPathOf, contextDir: "ve-review-context", budget: 450 });
-    expect(tight).toContain("- first\n  - ve-review-context/s/meta/a.bb:3\n    ```");
-    expect(tight).toContain("- second\n  - ve-review-context/s/meta/a.bb:3\n");
-    expect(tight).not.toContain("- third");
+  it("points to the brief instead of inlining it", () => {
+    const item: BriefItem = { kind: "contract", score: 1, title: "X", evidence: [{ repo: "s/meta", path: "a.bb", line: 3 }] };
+    const section = buildBriefPromptSection({ items: [item, item], contextDir: "ve-review-context" });
+    expect(section).toContain("2 item(s), most relevant first, in `ve-review-context/BRIEF.md`");
+    expect(section).not.toContain("a.bb");
+    expect(buildBriefPromptSection({ items: [], contextDir: "ve-review-context" })).toBe("");
   });
 });
