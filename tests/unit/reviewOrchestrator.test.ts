@@ -1764,6 +1764,38 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     expect(runner.destroyWorkspace).toHaveBeenCalledOnce();
   });
 
+  it("uses the current MCP servers after a queued review acquires its slot", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+    const mocks = makeMocks(initial);
+    const { runner } = makeWorkspaceRunner();
+    const mcpServers = [{ name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search"] }];
+    const resolveMcpServers = vi.fn(async () => mcpServers);
+    const resolveAgentForProject = vi.fn(async () => ({
+      adapter: { name: "copilot" } as AgentAdapter,
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
+      reviewStrategy: "ve_direct" as const,
+      resolveMcpServers,
+      model: undefined,
+      token: "gh_test_token",
+      systemPrompt: "You are a code reviewer.",
+      instructionsPrompt: "Review the code changes.",
+    }));
+
+    const concurrencyTracker = {
+      acquireWhenAvailable: vi.fn(async () => {
+        expect(resolveMcpServers).not.toHaveBeenCalled();
+        resolveMcpServers.mockResolvedValue([]);
+        return {} as import("../../src/orchestrator/concurrencyTracker.js").ConcurrencyLease;
+      }),
+      release: vi.fn(),
+    };
+    await new ReviewOrchestrator(makeDeps(mocks, runner, { resolveAgentForProject, concurrencyTracker })).runReview(initial.taskId);
+
+    expect(resolveMcpServers).toHaveBeenCalledOnce();
+    expect(runner.runReviewInDocker).toHaveBeenCalledOnce();
+    expect(runner.runReviewInDocker.mock.calls[0]?.[1]).not.toHaveProperty("mcpServers");
+  });
+
   it("propagates native review strategy to the Docker workspace input", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
     const mocks = makeMocks(initial);
@@ -3532,13 +3564,14 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     return { runner, handle, forkReviewWorkspace, seen };
   }
 
-  function deepAgent(): ReviewOrchestratorDepsOverride {
+  function deepAgent(reviewCodeTools?: Array<"code_graph" | "git_history">): ReviewOrchestratorDepsOverride {
     return {
       resolveAgentForProject: vi.fn(async () => ({
         adapter: { name: "copilot" } as AgentAdapter,
         concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
         reviewStrategy: "ve_direct" as const,
         reviewDepth: "deep" as const,
+        ...(reviewCodeTools !== undefined ? { reviewCodeTools } : {}),
         model: "test-model",
         token: "gh_test_token",
         systemPrompt: "You are a code reviewer.",
@@ -3653,6 +3686,19 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(runner.runReviewInDocker).toHaveBeenCalledTimes(7);
   });
 
+  it("prepares the agent's code tools in every stage sandbox", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING" });
+    const mocks = makeMocks(initial);
+    const { runner } = deepRunner(async () => rawReview([]));
+
+    await new ReviewOrchestrator(makeDeps(mocks, runner, deepAgent(["git_history"]))).runReview(initial.taskId);
+
+    expect(runner.runReviewInDocker).toHaveBeenCalledTimes(6);
+    for (const [, input] of runner.runReviewInDocker.mock.calls) {
+      expect(input).toEqual(expect.objectContaining({ reviewCodeTools: ["git_history"] }));
+    }
+  });
+
   it("runs six stages from one checkout, one slot at a time, and posts the final stage", async () => {
     const initial = makeTask({ state: "REVIEW_PENDING" });
     const mocks = makeMocks(initial);
@@ -3673,6 +3719,9 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
       return rawReview([]);
     });
     const queue: Array<() => void> = [];
+    const trackerServer = { name: "tracker", description: "", url: "https://tracker.example.com/mcp", headers: {}, tools: ["search", "update"] };
+    const resolveMcpServers = vi.fn(async () => [{ ...trackerServer, tools: ["search"] }])
+      .mockResolvedValueOnce([trackerServer]);
     let held = 0;
     const concurrencyTracker = {
       acquireWhenAvailable: vi.fn(() => {
@@ -3690,8 +3739,12 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
       }),
     };
 
+    const resolveDeepAgent = deepAgent().resolveAgentForProject!;
     await new ReviewOrchestrator(makeDeps(mocks, runner, {
-      ...deepAgent(),
+      resolveAgentForProject: async (project) => {
+        const runtime = await resolveDeepAgent(project);
+        return runtime === null ? null : { ...runtime, resolveMcpServers };
+      },
       concurrencyTracker: concurrencyTracker as never,
     })).runReview(initial.taskId);
 
@@ -3700,6 +3753,12 @@ describe("ReviewOrchestrator.runReview - deep review", () => {
     expect(runner.applyPriorPatchset).toHaveBeenCalledOnce();
     expect(forkReviewWorkspace).toHaveBeenCalledTimes(6);
     expect(runner.runReviewInDocker).toHaveBeenCalledTimes(6);
+    expect(resolveMcpServers).toHaveBeenCalledTimes(6);
+    const [, initialInput] = runner.runReviewInDocker.mock.calls[0]!;
+    expect(initialInput).toMatchObject({ mcpServers: [trackerServer] });
+    for (const [, input] of runner.runReviewInDocker.mock.calls.slice(1)) {
+      expect(input).toMatchObject({ mcpServers: [{ ...trackerServer, tools: ["search"] }] });
+    }
     expect(seen.handles).not.toContain(handle);
     expect(runner.destroyWorkspace).toHaveBeenCalledTimes(7);
     expect(seen.maxActive).toBe(1);

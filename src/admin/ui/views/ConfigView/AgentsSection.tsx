@@ -10,7 +10,7 @@ import { AgentFormModal } from "./AgentFormModal.tsx";
 import { AgentDrawer } from "./ConfigDrawers.tsx";
 import { agentListConfig } from "./configListConfigs.ts";
 import { EMPTY_LIST_FILTER, applyListFilter } from "./listFilters.ts";
-import type { ApiAgent } from "../../types.ts";
+import type { ApiAgent, ApiMcpServerOption } from "../../types.ts";
 import type { ConfigSectionProps } from "./index.tsx";
 
 export function AgentsSection({ agents, integrations, plugins, prompts, onRefresh, route, navigate, markClean, listFilter, onListFilterChange }: ConfigSectionProps) {
@@ -25,6 +25,10 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
   const editingId = route.section === "agents" && route.mode === "edit" ? route.id : null;
   const currentEditingAgent = editingAgent?.id === editingId ? editingAgent : null;
   const detailItem = detailId ? agents.find((agent) => agent.id === detailId) : undefined;
+  const [mcpServerOptionsState, setMcpServerOptionsState] = useState<{
+    key: string;
+    options: ApiMcpServerOption[] | undefined;
+  } | null>(null);
 
   useEffect(() => {
     if (!editingId) {
@@ -43,6 +47,28 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
       .finally(() => { if (!cancelled) setBusy(null); });
     return () => { cancelled = true; };
   }, [editingId, navigate]);
+
+  const formOpen = route.section === "agents" && (route.mode === "create" || route.mode === "edit");
+  const mcpServerOptionsKey = formOpen ? `${route.mode}:${editingId ?? ""}` : null;
+  const mcpServerOptions = mcpServerOptionsState?.key === mcpServerOptionsKey
+    ? mcpServerOptionsState.options
+    : undefined;
+  useEffect(() => {
+    if (mcpServerOptionsKey === null) {
+      setMcpServerOptionsState(null);
+      return;
+    }
+    let cancelled = false;
+    setMcpServerOptionsState(null);
+    void api.get<{ servers: ApiMcpServerOption[] }>("/api/admin/mcp-servers/options")
+      .then((response) => {
+        if (!cancelled) setMcpServerOptionsState({ key: mcpServerOptionsKey, options: response.servers });
+      })
+      .catch(() => {
+        if (!cancelled) setMcpServerOptionsState({ key: mcpServerOptionsKey, options: undefined });
+      });
+    return () => { cancelled = true; };
+  }, [mcpServerOptionsKey]);
 
   async function toggleEnabled(id: string, enabled: boolean) {
     setBusy(id);
@@ -120,6 +146,7 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
         integrations={integrations}
         plugins={plugins}
         prompts={prompts}
+        mcpServerOptions={mcpServerOptions}
         onClose={() => navigate(editingId
           ? { section: "agents", mode: "detail", id: editingId }
           : { section: "agents", mode: "list" })}
@@ -186,6 +213,7 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
               <Tag tone={a.reviewStrategy === "copilot_native" ? "warn" : "muted"}>
                 {a.reviewStrategy === "copilot_native" ? "Copilot native · experimental" : "VE direct"}
                 {a.reviewDepth === "deep" ? " · deep" : ""}
+                {a.reviewCodeTools !== undefined && a.reviewCodeTools.length > 0 ? " · code tools" : ""}
               </Tag>
               <Tag tone="info">System Prompt: {promptLabel(a.systemPromptId)}</Tag>
               <Tag tone="muted">Instructions Prompt: {promptLabel(a.instructionsPromptId)}</Tag>

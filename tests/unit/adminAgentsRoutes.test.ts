@@ -72,6 +72,7 @@ function makeDeps(store: SqliteStateStore): AdminServerDependencies {
     promptStore: store,
     projectStore: store,
     integrationStore: store,
+    mcpServerStore: store,
     pluginManager,
     config: {
       nodeEnv: "test",
@@ -480,6 +481,117 @@ describe("Admin API — Agent routes (/api/admin/agents)", () => {
     const unknown = await post({ modelConfig: { providerOptions: { reviewDepth: "deepest" } } });
     expect(unknown.status).toBe(400);
     expect(unknown.body?.["error"]).toMatch(/unknown review depth 'deepest'/i);
+  });
+
+  it("stores MCP server selections and enforces the server ceilings and the agent provider", async () => {
+    await store.upsertIntegration({ id: "copilot-mcp", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    await store.upsertIntegration({ id: "aider-mcp", provider: "aider", name: "Aider", configJson: "{}", enabled: true });
+    const tracker = await store.createMcpServer({
+      name: "tracker",
+      url: "https://tracker.example.com/mcp",
+      tools: [{ name: "create_issue", access: "write", enabled: true }],
+      codingAccess: "write",
+      reviewAccess: "none",
+    });
+    const post = (body: Record<string, unknown>): ReturnType<typeof rest> => rest(server, "/api/admin/agents", {
+      method: "POST",
+      body: {
+        name: "MCP coder",
+        type: "coding",
+        integrationId: "copilot-mcp",
+        systemPromptId: "system_generic_code",
+        instructionsPromptId: "instructions_generic_code",
+        ...body,
+      },
+    });
+
+    const created = await post({ mcpServers: [{ id: tracker.id, allowWrite: true }] });
+    expect(created.status).toBe(201);
+    const agent = created.body?.["agent"] as Record<string, unknown>;
+    expect(agent["mcpServers"]).toEqual([{ id: tracker.id, allowWrite: true }]);
+    const detail = await rest(server, `/api/admin/agents/${agent["id"] as string}`);
+    expect((detail.body?.["agent"] as Record<string, unknown>)["mcpServers"]).toEqual([{ id: tracker.id, allowWrite: true }]);
+
+    await store.updateMcpServer(tracker.id, { codingAccess: "read" });
+    const unrelatedUpdate = await rest(server, `/api/admin/agents/${agent["id"] as string}`, {
+      method: "PUT",
+      body: { name: "MCP coder renamed" },
+    });
+    expect(unrelatedUpdate.status).toBe(200);
+    expect((unrelatedUpdate.body?.["agent"] as Record<string, unknown>)["mcpServers"])
+      .toEqual([{ id: tracker.id, allowWrite: true }]);
+
+    const asReview = await rest(server, `/api/admin/agents/${agent["id"] as string}`, {
+      method: "PUT",
+      body: { type: "review", systemPromptId: "system_review", instructionsPromptId: "instructions_review" },
+    });
+    expect(asReview.status).toBe(400);
+    expect(asReview.body?.["error"]).toMatch(/not available to review agents/i);
+
+    const aider = await post({ integrationId: "aider-mcp", mcpServers: [{ id: tracker.id }] });
+    expect(aider.status).toBe(400);
+    expect(aider.body?.["error"]).toMatch(/require a copilot or claude agent integration/i);
+
+    await store.updateMcpServer(tracker.id, { codingAccess: "read" });
+    const write = await post({ mcpServers: [{ id: tracker.id, allowWrite: true }] });
+    expect(write.status).toBe(400);
+    expect(write.body?.["error"]).toMatch(/does not allow write tools for coding agents/i);
+
+    const disabled = await store.createMcpServer({
+      name: "disabled", url: "https://disabled.example.com/mcp",
+      codingAccess: "read", reviewAccess: "none", enabled: false,
+    });
+    const newBinding = await post({ mcpServers: [{ id: disabled.id }] });
+    expect(newBinding.status).toBe(400);
+    expect(newBinding.body?.["error"]).toMatch(/disabled/i);
+
+    await store.setAgentMcpServers(agent["id"] as string, [
+      { mcpServerId: tracker.id, allowWrite: true }, { mcpServerId: disabled.id, allowWrite: false },
+    ]);
+    await store.updateMcpServer(tracker.id, { codingAccess: "none" });
+    const removed = await rest(server, `/api/admin/agents/${agent["id"] as string}`, {
+      method: "PUT",
+      body: { mcpServers: [{ id: tracker.id, allowWrite: true }] },
+    });
+    expect(removed.status).toBe(200);
+    expect((removed.body?.["agent"] as Record<string, unknown>)["mcpServers"])
+      .toEqual([{ id: tracker.id, allowWrite: true }]);
+
+    const missing = await post({ mcpServers: [{ id: "missing" }] });
+    expect(missing.status).toBe(400);
+    expect(missing.body?.["error"]).toMatch(/not found/i);
+  });
+
+  it("POST / round-trips review code tools and rejects unsupported configurations", async () => {
+    await store.upsertIntegration({ id: "copilot-tools", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    await store.upsertIntegration({ id: "aider-tools", provider: "aider", name: "Aider", configJson: "{}", enabled: true });
+    const post = (body: Record<string, unknown>): ReturnType<typeof rest> => rest(server, "/api/admin/agents", {
+      method: "POST",
+      body: {
+        name: "Tool Reviewer",
+        type: "review",
+        integrationId: "copilot-tools",
+        systemPromptId: "system_review",
+        instructionsPromptId: "instructions_review",
+        ...body,
+      },
+    });
+
+    const created = await post({ modelConfig: { providerOptions: { reviewCodeTools: ["code_graph", "git_history"] } } });
+    expect(created.status).toBe(201);
+    expect((created.body?.["agent"] as Record<string, unknown>)["reviewCodeTools"]).toEqual(["code_graph", "git_history"]);
+
+    const aider = await post({ integrationId: "aider-tools", modelConfig: { providerOptions: { reviewCodeTools: ["git_history"] } } });
+    expect(aider.status).toBe(400);
+    expect(aider.body?.["error"]).toMatch(/require a copilot or claude agent integration/i);
+
+    const native = await post({ modelConfig: { providerOptions: { reviewStrategy: "copilot_native", reviewCodeTools: ["git_history"] } } });
+    expect(native.status).toBe(400);
+    expect(native.body?.["error"]).toMatch(/code tools require the VE direct/i);
+
+    const unknown = await post({ modelConfig: { providerOptions: { reviewCodeTools: ["shell"] } } });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body?.["error"]).toMatch(/unknown review code tool 'shell'/i);
   });
 
   it("POST / rejects Copilot native review for coding agents", async () => {

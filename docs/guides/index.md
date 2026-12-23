@@ -9,6 +9,7 @@ configure-project
 add-integration
 choose-engine
 tune-review
+mcp-servers
 multi-repo
 push-targets
 author-prompt

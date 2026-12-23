@@ -13,6 +13,7 @@ import type {
   VendorComponentPromptEntry,
   WorkspaceHandle,
 } from "../interfaces.js";
+import type { ResolvedMcpServer } from "../domain/mcpServers.js";
 import { formatTicketFooter } from "../utils/ticketFooterFormatter.js";
 import type { VcsConnector } from "../vcs/vcsConnector.js";
 
@@ -20,6 +21,8 @@ import type { VcsConnector } from "../vcs/vcsConnector.js";
 export interface ProjectAgentRuntime {
   adapter: AgentAdapter;
   config: ResolvedAgentConfig;
+  /** MCP servers the project agent selected, resolved for a coding run. */
+  mcpServers?: ResolvedMcpServer[] | undefined;
 }
 
 /** Extract acceptance-criteria lines (checklist or numbered items) from a ticket description. */
@@ -188,6 +191,9 @@ export async function buildAgentTaskContext(params: BuildAgentTaskContextParams)
         : {}),
       ...(resolvedCopilotModel ? { copilotModel: resolvedCopilotModel } : {}),
       ...(Object.keys(providerOptions).length > 0 ? { providerOptions } : {}),
+      ...(projectAgentRuntime.mcpServers !== undefined && projectAgentRuntime.mcpServers.length > 0
+        ? { mcpServers: projectAgentRuntime.mcpServers }
+        : {}),
       // Aider backend credentials flow through `extra` (set by
       // resolveProjectAgentRuntime from the integration config).
       ...(typeof projectAgentRuntime.config.extra["aiderBackend"] === "string"

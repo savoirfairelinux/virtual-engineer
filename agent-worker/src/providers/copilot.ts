@@ -24,8 +24,10 @@ import {
   createNativeReviewPermissionHandler,
   createReviewPermissionHandler,
   createToolAuthorizingPermissionHandler,
+  restrictMcpTools,
   restrictNetworkPermissionHandler,
 } from '../networkGuard.js';
+import { mcpServerConnection } from '../mcpServers.js';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
 import {
@@ -217,11 +219,14 @@ export function buildCopilotSessionConfig(
   // the user blocked-tool list. Everything is allowed by default; the wrapper
   // rejects blocked tools and cannot relax VE's network floor (the inner
   // handler still rejects network tools).
+  // Native review delegates to a CLI sub-agent; it gets no extra MCP servers.
+  const mcpServers = nativeReview ? [] : options.mcpServers ?? [];
+  const mcpTools = new Map(mcpServers.map(({ name, tools }) => [name, tools]));
   const baseHandler = mode === 'review'
     ? (nativeReview
       ? createNativeReviewPermissionHandler(cwd)
-      : createReviewPermissionHandler(cwd))
-    : restrictNetworkPermissionHandler;
+      : createReviewPermissionHandler(cwd, mcpTools))
+    : restrictMcpTools(restrictNetworkPermissionHandler, mcpTools);
   const onPermissionRequest = createToolAuthorizingPermissionHandler(baseHandler, {
     ...(options.blockedTools !== undefined ? { blockedTools: options.blockedTools } : {}),
   });
@@ -239,13 +244,21 @@ export function buildCopilotSessionConfig(
     onPermissionRequest,
     workingDirectory: cwd,
     enableConfigDiscovery: true,
-    ...(submission !== null
+    ...(submission !== null || mcpServers.length > 0
       ? {
           mcpServers: {
-            've-submission': {
-              ...submission.server,
-              tools: [submission.toolName],
-            },
+            ...Object.fromEntries(mcpServers.map((server) => [server.name, {
+              ...mcpServerConnection(server),
+              tools: [...server.tools],
+            }])),
+            ...(submission !== null
+              ? {
+                  've-submission': {
+                    ...submission.server,
+                    tools: [submission.toolName],
+                  },
+                }
+              : {}),
           },
         }
       : {}),
@@ -730,6 +743,7 @@ export const COPILOT_PROVIDER: AgentProviderDefinition = {
   resolveModel: () => process.env['COPILOT_MODEL'] ?? 'auto',
   defaultModelLabel: 'auto',
   submissionTransport: 'mcp',
+  supportsMcpServers: true,
   validateEnvironment: () => {
     if (!process.env['GITHUB_TOKEN']) throw new Error('GITHUB_TOKEN env var is required');
   },

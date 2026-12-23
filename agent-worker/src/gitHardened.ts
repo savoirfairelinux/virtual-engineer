@@ -26,7 +26,7 @@
  *   const out = hardenedGit(['log', '--oneline'], '/path/to/repo');
  */
 
-import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'child_process';
+import { execFileSync, spawn, type ExecFileSyncOptionsWithStringEncoding } from 'child_process';
 
 /**
  * Hardened -c flags prepended to every git invocation.
@@ -60,6 +60,8 @@ const DIFF_PRODUCING_SUBCOMMANDS = new Set([
 ]);
 
 const DIFF_SAFETY_FLAGS = ['--no-ext-diff', '--no-textconv'];
+const MAX_GIT_STDERR_BYTES = 64 * 1024;
+const DEFAULT_MAX_GIT_OUTPUT_BYTES = 256 * 1024;
 
 /** Insert the diff-safety flags right after the subcommand, before any pathspec. */
 function applyDiffSafety(args: readonly string[]): string[] {
@@ -137,4 +139,63 @@ export function hardenedGit(
   } catch (err) {
     throw decodeGitFailure(err, args);
   }
+}
+
+/** Run Git while retaining only a bounded amount of stdout. */
+export async function hardenedGitBounded(
+  args: string[],
+  cwd: string,
+  maxOutputBytes = DEFAULT_MAX_GIT_OUTPUT_BYTES,
+  extraEnv: Record<string, string> = {},
+): Promise<string> {
+  if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1) {
+    throw new Error('maxOutputBytes must be a positive safe integer');
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn('git', [...GIT_HARDENED_FLAGS, ...applyDiffSafety(args)], {
+      cwd,
+      env: buildHardenedGitEnv(extraEnv),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let truncated = false;
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (truncated) return;
+      const remaining = maxOutputBytes - stdoutBytes;
+      if (remaining > 0) {
+        const kept = chunk.subarray(0, remaining);
+        stdout.push(kept);
+        stdoutBytes += kept.length;
+      }
+      if (chunk.length > remaining) {
+        truncated = true;
+        child.kill('SIGKILL');
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      const remaining = MAX_GIT_STDERR_BYTES - stderrBytes;
+      if (remaining <= 0) return;
+      const kept = chunk.subarray(0, remaining);
+      stderr.push(kept);
+      stderrBytes += kept.length;
+    });
+    child.on('error', (error) => reject(new Error(`git ${args[0] ?? ''}: ${error.message}`)));
+    child.on('close', (code, signal) => {
+      const output = Buffer.concat(stdout).toString('utf8');
+      if (truncated) {
+        resolve(`${output}\n[... git output truncated after ${maxOutputBytes} bytes ...]`);
+        return;
+      }
+      if (code === 0) {
+        resolve(output);
+        return;
+      }
+      const detail = Buffer.concat(stderr).toString('utf8').slice(0, 500);
+      reject(new Error(`git ${args[0] ?? ''}: ${detail || (signal ?? `exited with code ${code}`)}`));
+    });
+  });
 }

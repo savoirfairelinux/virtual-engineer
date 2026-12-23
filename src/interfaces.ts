@@ -14,6 +14,7 @@ import {
   type TaskState,
   type TaskWorkflowBucket,
 } from "./domain/tasks.js";
+import type { ResolvedMcpServer } from "./domain/mcpServers.js";
 import { sanitizeErrorDetail } from "./utils/redactUrl.js";
 
 export {
@@ -56,6 +57,9 @@ export type AgentType = "coding" | "review";
 export type ReviewStrategy = "ve_direct" | "copilot_native" | "goose_native" | "codex_native" | "opencode_native";
 /** How a review agent runs a pass: one agent run, or the staged deep pipeline. */
 export type ReviewDepth = "standard" | "deep";
+/** Read-only code-intelligence tools a review agent can call inside its sandbox. */
+export const REVIEW_CODE_TOOLS = ["code_graph", "git_history"] as const;
+export type ReviewCodeTool = (typeof REVIEW_CODE_TOOLS)[number];
 export type ProjectType = "coding" | "review";
 export type PushTargetRole = "primary" | "submodule" | "dependency" | "related";
 
@@ -501,6 +505,8 @@ export interface AgentSession {
   openCodeApiKey?: string | undefined;
   /** Custom API base URL (required for `openai_compat`; optional override for `ollama`). */
   openCodeApiBase?: string | undefined;
+  /** Admin-registered MCP servers this run may call, limited to their allowed tools. */
+  mcpServers?: ResolvedMcpServer[] | undefined;
 }
 
 export interface TaskContext {
@@ -679,6 +685,8 @@ export interface ReviewWorkspaceInput {
   revisionNumber: number;
   /** Provider-specific patchset/revision version number (e.g. Gerrit patchset, GitHub review round) */
   patchset: number;
+  /** Trusted target branch from the review provider, required by Git history tools. */
+  targetBranch?: string | undefined;
   /** Repository name as understood by the review provider (e.g. Gerrit project, GitHub repo) */
   repositoryName: string;
   /** The user prompt (diff + instructions) to send to the agent */
@@ -701,6 +709,10 @@ export interface ReviewWorkspaceInput {
   skillSourcesJson?: string | undefined;
   /** Cancels the in-flight sandbox lifecycle when the review deadline expires. */
   abortSignal?: AbortSignal | undefined;
+  /** Admin-registered MCP servers this run may call, limited to their allowed tools. */
+  mcpServers?: ResolvedMcpServer[] | undefined;
+  /** Agent-owned code-intelligence tools prepared in the sandbox before the session. */
+  reviewCodeTools?: readonly ReviewCodeTool[] | undefined;
 
   // ── Aider (agent_execution) ────────────────────────────────────────────────
   /** Aider LLM backend selector (openai | anthropic | ollama | openrouter | deepseek | openai_compat). */

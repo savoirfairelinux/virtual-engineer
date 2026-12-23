@@ -137,6 +137,48 @@ describe("containerSpecBuilders", () => {
     expect(second.command).toEqual(first.command);
   });
 
+  it("describes MCP servers without their secrets and opens their hosts to the provider binaries", () => {
+    const spec = buildReviewContainerSpec({
+      ...makeReviewInput(),
+      mcpServers: [{
+        name: "tracker",
+        description: "Issue tracker",
+        url: "https://tracker.example.com:8443/mcp",
+        headers: { Authorization: "Bearer tracker-secret" },
+        tools: ["search"],
+      }],
+    }, { providerEnv: {}, egress: { hosts: ["api.example.com"], binaries: ["/usr/local/bin/node"] } });
+
+    expect(JSON.parse(spec.env["VE_MCP_SERVERS"] ?? "")).toEqual([{
+      name: "tracker",
+      description: "Issue tracker",
+      url: "https://tracker.example.com:8443/mcp",
+      tools: ["search"],
+      headers: { Authorization: "VE_MCP_0_HEADER_0_TOKEN" },
+    }]);
+    expect(spec.env["VE_MCP_SERVERS"]).not.toContain("tracker-secret");
+    expect(spec.env["VE_MCP_0_HEADER_0_TOKEN"]).toBe("Bearer tracker-secret");
+    expect(spec.egress).toEqual({ hosts: ["api.example.com", "tracker.example.com:8443"], binaries: ["/usr/local/bin/node"] });
+  });
+
+  it("passes the review code tools to the worker", () => {
+    const spec = buildReviewContainerSpec({
+      ...makeReviewInput(),
+      reviewCodeTools: ["code_graph", "git_history"],
+      targetBranch: "main",
+    }, { providerEnv: {} });
+
+    expect(spec.env["REVIEW_CODE_TOOLS"]).toBe("code_graph,git_history");
+    expect(spec.env["REVIEW_TARGET_BRANCH"]).toBe("main");
+  });
+
+  it("rejects Git history review without a target branch", () => {
+    expect(() => buildReviewContainerSpec({
+      ...makeReviewInput(),
+      reviewCodeTools: ["git_history"],
+    }, { providerEnv: {} })).toThrow("targetBranch is required when git_history is enabled");
+  });
+
   it("selects the engine image from AGENT_PROVIDER", () => {
     const codegen = buildCodegenContainerSpec(makeContext(), {
       providerEnv: { AGENT_PROVIDER: "aider" },
