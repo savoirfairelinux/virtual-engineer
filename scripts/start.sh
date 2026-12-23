@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # start.sh — One-shot setup + launch for Virtual Engineer.
-#   Builds the agent + orchestrator images, starts an OpenShell gateway using
+#   Builds the agent + orchestrator images (or pulls published release images
+#   when VE_IMAGE_TAG is set), starts an OpenShell gateway using
 #   its Docker compute driver by default, and runs the orchestrator. The
 #   experimental Kubernetes driver remains available as an explicit opt-in.
 #
@@ -10,11 +11,17 @@
 #
 # Optional environment variables:
 #   DATA_DIR       (default: ./data)
+#   UPDATER_STATE_DIR (default: $XDG_STATE_HOME/virtual-engineer/updater or
+#                      $HOME/.local/state/virtual-engineer/updater)
 #   OPENSHELL_STATE_DIR (default: $XDG_STATE_HOME/virtual-engineer or
 #                        $HOME/.local/state/virtual-engineer) persistent local
 #                        OpenShell/Keycloak bootstrap state
 #   OPENSHELL_COMPUTE_DRIVER (default: docker; kubernetes is experimental)
 #   AGENT_ENGINES  extra agent engine images to build (e.g. "claude,aider" or "all")
+#   VE_IMAGE_TAG   release version (e.g. 0.4.0): pull published images instead
+#                  of building from this checkout (set by scripts/update.sh)
+#   VE_IMAGE_REPO / VE_AGENT_IMAGE_REPO  published image repositories
+#                  (default: docker.io/sflinux/virtual-engineer[-workspace])
 #   K3S_KUBECONFIG (default: /etc/rancher/k3s/k3s.yaml)  k3s admin kubeconfig path
 #   OPENSHELL_OIDC_ISSUER external Keycloak realm issuer URL; omit with the
 #     client secret to use the managed local Keycloak
@@ -82,6 +89,13 @@ ORCH_STOP_TIMEOUT=$(orchestrator_stop_timeout "$SHUTDOWN_DRAIN_TIMEOUT_MS") \
   || error "Invalid shutdown drain timeout."
 REVIEW_DIFF_TMPFS_SIZE=$(normalize_review_diff_tmpfs_size "${REVIEW_DIFF_TMPFS_SIZE:-}") \
   || error "Invalid review diff tmpfs size."
+VE_IMAGE_TAG="${VE_IMAGE_TAG:-}"
+if [[ -n "$VE_IMAGE_TAG" ]]; then
+  VE_IMAGE_TAG=$(normalize_release_version "$VE_IMAGE_TAG") || error "Invalid VE_IMAGE_TAG."
+  VE_IMAGE_REPO="${VE_IMAGE_REPO:-$DEFAULT_VE_IMAGE_REPO}"
+  VE_AGENT_IMAGE_REPO="${VE_AGENT_IMAGE_REPO:-$DEFAULT_VE_AGENT_IMAGE_REPO}"
+  info "Using published release images ${VE_IMAGE_TAG} instead of local builds."
+fi
 
 # ─── Ensure a directory exists and is owned by the current user ───────────────
 ensure_dir() {
@@ -110,6 +124,21 @@ reclaim_root_owned_tree() {
 
 ensure_dir "$DATA_DIR"    755
 DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+UPDATER_STATE_DIR=$(resolve_updater_state_dir \
+  "${UPDATER_STATE_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:-}") \
+  || error "Cannot resolve the host updater state directory."
+[[ "$UPDATER_STATE_DIR" == /* ]] || UPDATER_STATE_DIR="$ROOT_DIR/$UPDATER_STATE_DIR"
+UPDATER_STATE_DIR=$(realpath -m -- "$UPDATER_STATE_DIR") \
+  || error "Cannot resolve the host updater state directory."
+CANONICAL_DATA_DIR=$(realpath -e -- "$DATA_DIR") \
+  || error "Cannot resolve DATA_DIR."
+if [[ "$UPDATER_STATE_DIR" == "$CANONICAL_DATA_DIR" \
+    || "$UPDATER_STATE_DIR/" == "$CANONICAL_DATA_DIR/"* ]]; then
+  error "UPDATER_STATE_DIR must be outside the container-writable data directory."
+fi
+ensure_dir "$UPDATER_STATE_DIR" 700
+ensure_dir "$UPDATER_STATE_DIR/shared" 755
+ensure_dir "$UPDATER_STATE_DIR/logs" 700
 OPENSHELL_PORT_FORWARD_PID="${DATA_DIR}/.openshell-port-forward.pid"
 OPENSHELL_CONFIG_DIR="${DATA_DIR}/openshell-cli-config"
 ensure_dir "$OPENSHELL_CONFIG_DIR" 700
@@ -447,22 +476,47 @@ for engine in "${AGENT_ENGINES_TO_BUILD[@]}"; do
     marker="${DATA_DIR}/.agent-image-hash-${engine}"
   fi
   image=$(agent_engine_image "$AGENT_BASE_IMAGE" "$engine")
-  if [[ "$(cat "$marker" 2>/dev/null || true)" == "$AGENT_HASH" ]] \
+  # The marker records what the runtime holds: build inputs for local builds,
+  # the image id for published images.
+  if [[ -n "$VE_IMAGE_TAG" ]]; then
+    use_published_image \
+      "$(published_agent_image "$VE_AGENT_IMAGE_REPO" "$VE_IMAGE_TAG" "$engine")" "$image" \
+      || error "Could not pull the ${engine} agent image for release ${VE_IMAGE_TAG}."
+    expected_marker="image:$(docker image inspect "$image" --format '{{.Id}}')"
+  else
+    expected_marker="$AGENT_HASH"
+  fi
+  if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+    docker image inspect "$image" >/dev/null 2>&1 \
+      || error "Saved rollback agent image ${image} is unavailable."
+    if [[ "$OPENSHELL_COMPUTE_DRIVER" != "docker" ]] \
+       && ! agent_image_present_in_k3s "$image"; then
+      info "Importing saved rollback image ${image} into k3s containerd..."
+      if ! docker save "$image" | sudo k3s ctr -n k8s.io images import - >/dev/null; then
+        error "Could not import saved rollback agent image ${image} into k3s."
+      fi
+    fi
+    info "Reusing saved rollback agent image ${image}."
+    continue
+  fi
+  if [[ "$(cat "$marker" 2>/dev/null || true)" == "$expected_marker" ]] \
      && agent_image_present_in_runtime "$image"; then
     info "Agent image ${image} up to date — skipping build."
     continue
   fi
-  info "Building agent image ${image}..."
-  docker build -f Dockerfile.agent --target "$target" -t "$image" .
+  if [[ -z "$VE_IMAGE_TAG" ]]; then
+    info "Building agent image ${image}..."
+    docker build -f Dockerfile.agent --target "$target" -t "$image" .
+  fi
   if [[ "$OPENSHELL_COMPUTE_DRIVER" == "docker" ]]; then
-    echo "$AGENT_HASH" > "$marker"
+    echo "$expected_marker" > "$marker"
   elif agent_image_present_in_k3s "$image"; then
     info "The exact agent image ${image} is already present in k3s; skipping import."
-    echo "$AGENT_HASH" > "$marker"
+    echo "$expected_marker" > "$marker"
   else
     info "Importing ${image} into k3s containerd (k8s.io namespace)..."
     if docker save "$image" | sudo k3s ctr -n k8s.io images import - >/dev/null; then
-      echo "$AGENT_HASH" > "$marker"
+      echo "$expected_marker" > "$marker"
     else
       error "Could not import agent image ${image} into k3s."
     fi
@@ -506,7 +560,17 @@ ORCH_HASH=$(printf '%s\n%s\n%s\n%s\n' "$OPENSHELL_VERSION" "$OPENSHELL_INSTALLER
   tsconfig.json tsconfig.admin-ui.json tsconfig.admin-ui-tests.json vite.admin.config.ts)" \
   | sha256sum | cut -d' ' -f1)
 ORCH_MARKER="${DATA_DIR}/.orchestrator-image-hash"
-if [[ "$(cat "$ORCH_MARKER" 2>/dev/null || true)" == "$ORCH_HASH" ]] \
+if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+  docker image inspect virtual-engineer:latest >/dev/null 2>&1 \
+    || error "Saved rollback orchestrator image virtual-engineer:latest is unavailable."
+  info "Reusing saved rollback orchestrator image."
+elif [[ -n "$VE_IMAGE_TAG" ]]; then
+  use_published_image "${VE_IMAGE_REPO}:${VE_IMAGE_TAG}" virtual-engineer:latest \
+    || error "Could not pull the orchestrator image for release ${VE_IMAGE_TAG}."
+  # A non-hash marker forces a rebuild if this checkout later returns to local builds.
+  echo "image:$(docker image inspect virtual-engineer:latest --format '{{.Id}}')" > "$ORCH_MARKER"
+  info "Orchestrator image: ${VE_IMAGE_REPO}:${VE_IMAGE_TAG}"
+elif [[ "$(cat "$ORCH_MARKER" 2>/dev/null || true)" == "$ORCH_HASH" ]] \
    && docker image inspect virtual-engineer:latest >/dev/null 2>&1; then
   info "Orchestrator image up to date (inputs unchanged) — skipping build."
 else
@@ -862,11 +926,13 @@ DOCKER_RUN_ARGS=(
   "${OIDC_DOCKER_HOST_ARGS[@]}"
   --env-file "$ROOT_DIR/.env"
   -e DATABASE_PATH=/app/data/virtual-engineer.db
+  -e VE_UPDATER_SHARED_DIR=/app/updater-state
   -e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"
   -e GH_CONFIG_DIR=/ve-gh
   --security-opt label:disable
   -v /etc/localtime:/etc/localtime:ro
   -v "$DATA_DIR:/app/data:Z"
+  -v "$UPDATER_STATE_DIR/shared:/app/updater-state:ro,Z"
   -v "$HOME/.config/gh:/ve-gh:ro"
   --tmpfs "/tmp/ve-review-diffs:rw,size=${REVIEW_DIFF_TMPFS_SIZE}"
   "${SSH_AGENT_ARGS[@]}"
