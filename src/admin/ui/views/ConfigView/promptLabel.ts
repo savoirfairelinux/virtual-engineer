@@ -6,3 +6,13 @@ export function promptLabel(prompt: ApiPrompt, prompts: readonly ApiPrompt[]): s
   }
   return `${prompt.label} (${prompt.builtin ? "built-in" : prompt.id})`;
 }
+
+export function promptCopyLabel(source: ApiPrompt, prompts: readonly ApiPrompt[]): string {
+  const labels = new Set(prompts.map((prompt) => prompt.label.trim().toLowerCase()));
+  const base = source.label.trim();
+  let label = `${base} (copy)`;
+  for (let index = 2; labels.has(label.toLowerCase()); index++) {
+    label = `${base} (copy ${index})`;
+  }
+  return label;
+}

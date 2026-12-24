@@ -1,9 +1,9 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { RowCard } from "../../components/RowCard.tsx";
 import { ListToolbar, NoListMatches } from "../../components/ListToolbar.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
-import { useCurrentUser } from "../../authContext.tsx";
+import { makeHasPermission, useCurrentUser } from "../../authContext.tsx";
 import { PromptFormModal } from "./PromptFormModal.tsx";
 import { promptLabel } from "./promptLabel.ts";
 import { promptListConfig } from "./configListConfigs.ts";
@@ -15,9 +15,13 @@ function formatPromptType(promptType: ApiPrompt["promptType"]): string {
   return promptType === "system" ? "System Prompt" : "Instructions Prompt";
 }
 
-export function PromptsSection({ prompts, onRefresh, route, navigate, markClean, listFilter, onListFilterChange }: ConfigSectionProps) {
-  const { can } = useCurrentUser();
+export function PromptsSection({ prompts, agents, onRefresh, route, navigate, markClean, listFilter, onListFilterChange }: ConfigSectionProps): React.JSX.Element {
+  const { user, can } = useCurrentUser();
+  const [savedPromptId, setSavedPromptId] = useState<string | null>(null);
   const canCreate = can("prompt.create");
+  const canConfigureAgents = makeHasPermission(user)("agent.read") && (
+    can("agent.create") || agents.some((agent) => can("agent.write", agent.id, agent.ownerUserId ?? null))
+  );
   const routeId = route.section === "prompts" && (route.mode === "detail" || route.mode === "edit" || route.mode === "copy") ? route.id : null;
   const routePrompt = routeId ? prompts.find((prompt) => prompt.id === routeId) : undefined;
   const listConfig = useMemo(() => promptListConfig(prompts), [prompts]);
@@ -33,24 +37,50 @@ export function PromptsSection({ prompts, onRefresh, route, navigate, markClean,
     }
   }
 
-  function handleSaved() {
+  function handleSaved(createdPrompt?: ApiPrompt): void {
     markClean();
+    setSavedPromptId(createdPrompt?.id ?? null);
     onRefresh();
-    navigate(route.mode === "edit" && routeId
-      ? { section: "prompts", mode: "detail", id: routeId }
-      : { section: "prompts", mode: "list" });
+    const detailId = createdPrompt
+      ? (can("prompt.read", createdPrompt.id, createdPrompt.ownerUserId ?? null) ? createdPrompt.id : null)
+      : routeId;
+    navigate(detailId ? { section: "prompts", mode: "detail", id: detailId } : { section: "prompts", mode: "list" });
   }
 
+  function backToPrompts(): void {
+    setSavedPromptId(null);
+    navigate({ section: "prompts", mode: "list" });
+  }
+
+  const saveNotice = savedPromptId !== null && (route.mode === "list" || routeId === savedPromptId) ? (
+    <div style={{ marginBottom: "16px" }}>
+      <p role="status">Prompt saved to the library. No agents were changed.</p>
+      {canConfigureAgents && (
+        <p>
+          To apply this prompt, select it when configuring an agent.{" "}
+          <button className="btn" onClick={() => navigate({ section: "agents", mode: "list" })}>Go to agents</button>
+        </p>
+      )}
+    </div>
+  ) : null;
+
   if (route.mode === "detail") {
-    if (!routePrompt) return <PromptMissing onBack={() => navigate({ section: "prompts", mode: "list" })} />;
+    if (!routePrompt) return saveNotice ? (
+      <div className="config-missing">
+        {saveNotice}
+        <button className="btn" onClick={backToPrompts}>Back to prompts</button>
+      </div>
+    ) : <PromptMissing onBack={backToPrompts} />;
     return (
       <PromptFormModal
         key={`detail:${routePrompt.id}`}
         prompt={routePrompt}
+        prompts={prompts}
+        saveNotice={saveNotice}
         readOnly
         onEdit={!routePrompt.builtin && can("prompt.write", routePrompt.id, routePrompt.ownerUserId ?? null) ? () => navigate({ section: "prompts", mode: "edit", id: routePrompt.id }) : undefined}
         onCopy={canCreate ? () => navigate({ section: "prompts", mode: "copy", id: routePrompt.id }) : undefined}
-        onClose={() => navigate({ section: "prompts", mode: "list" })}
+        onClose={backToPrompts}
         onSaved={handleSaved}
       />
     );
@@ -66,6 +96,7 @@ export function PromptsSection({ prompts, onRefresh, route, navigate, markClean,
         key={`${route.mode}:${routeId ?? "new"}`}
         prompt={route.mode === "edit" ? routePrompt : undefined}
         sourcePrompt={route.mode === "copy" ? routePrompt : undefined}
+        prompts={prompts}
         onCopy={route.mode === "edit" && routePrompt && canCreate ? () => navigate({ section: "prompts", mode: "copy", id: routePrompt.id }) : undefined}
         readOnly={!canUseForm}
         onClose={() => navigate(route.mode !== "create" && routeId
@@ -83,7 +114,7 @@ export function PromptsSection({ prompts, onRefresh, route, navigate, markClean,
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px" }}>
           <div>
             <h1 style={{ margin: 0, fontSize: "22px", fontWeight: 600, letterSpacing: "-0.01em" }}>Prompts</h1>
-            <p style={{ margin: "6px 0 0", color: "var(--text-faint)", fontSize: "13.5px" }}>System and instruction prompts bound to agents.</p>
+            <p style={{ margin: "6px 0 0", color: "var(--text-faint)", fontSize: "13.5px" }}>Reusable system and instruction prompts. Apply them separately in an agent’s configuration.</p>
           </div>
           {canCreate && (
             <button className="btn primary" data-tour="prompts-new" onClick={() => { onListFilterChange(EMPTY_LIST_FILTER); navigate({ section: "prompts", mode: "create" }); }}>
@@ -92,6 +123,8 @@ export function PromptsSection({ prompts, onRefresh, route, navigate, markClean,
           )}
         </div>
       </div>
+
+      {saveNotice}
 
       {prompts.length > 0 && (
         <ListToolbar

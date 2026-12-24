@@ -5,20 +5,26 @@ import { Tag } from "../../components/Tag.tsx";
 import { Toggle } from "../../components/Toggle.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
-import { useCurrentUser } from "../../authContext.tsx";
+import { makeHasPermission, useCurrentUser } from "../../authContext.tsx";
 import { AgentFormModal } from "./AgentFormModal.tsx";
 import { AgentDrawer } from "./ConfigDrawers.tsx";
 import { agentListConfig } from "./configListConfigs.ts";
 import { EMPTY_LIST_FILTER, applyListFilter } from "./listFilters.ts";
+import { promptLabel } from "./promptLabel.ts";
 import type { ApiAgent, ApiMcpServerOption } from "../../types.ts";
 import type { ConfigSectionProps } from "./index.tsx";
 
-export function AgentsSection({ agents, integrations, plugins, prompts, onRefresh, route, navigate, markClean, listFilter, onListFilterChange }: ConfigSectionProps) {
-  const { can } = useCurrentUser();
+export function AgentsSection({ agents, integrations, plugins, projects, prompts, onRefresh, route, navigate, markClean, listFilter, onListFilterChange }: ConfigSectionProps): React.JSX.Element {
+  const { user, can } = useCurrentUser();
   const canCreate = can("agent.create");
+  const canConfigureProjects = makeHasPermission(user)("project.read") && (
+    can("project.create") || projects.some((p) => can("project.write", p.id, p.ownerUserId ?? null))
+  );
   const [busy, setBusy] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
   const [editingAgent, setEditingAgent] = useState<ApiAgent | null>(null);
+  const [saved, setSaved] = useState<{ readonly id: string | undefined } | null>(null);
+  const savedAgent = saved?.id ? agents.find((agent) => agent.id === saved.id) : undefined;
   const listConfig = useMemo(() => agentListConfig(agents, integrations, plugins), [agents, integrations, plugins]);
   const visibleAgents = useMemo(() => applyListFilter(agents, listFilter, listConfig), [agents, listFilter, listConfig]);
   const detailId = route.section === "agents" && route.mode === "detail" ? route.id : null;
@@ -36,15 +42,13 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
       return;
     }
     let cancelled = false;
-    setBusy(editingId);
     void api.get<{ agent: ApiAgent }>(`/api/admin/agents/${editingId}`)
       .then((response) => { if (!cancelled) setEditingAgent(response.agent); })
       .catch((error: unknown) => {
         if (cancelled) return;
         alert(error instanceof Error ? error.message : "Failed to load agent");
         navigate({ section: "agents", mode: "list" });
-      })
-      .finally(() => { if (!cancelled) setBusy(null); });
+      });
     return () => { cancelled = true; };
   }, [editingId, navigate]);
 
@@ -98,17 +102,19 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
     }
   }
 
-  function handleSaved() {
+  function handleSaved(createdAgentId?: string): void {
     markClean();
+    if (!editingId) setSaved({ id: createdAgentId });
     onRefresh();
     navigate(editingId
       ? { section: "agents", mode: "detail", id: editingId }
       : { section: "agents", mode: "list" });
   }
 
-  function promptLabel(id: string | null | undefined): string {
+  function boundPromptLabel(id: string | null | undefined): string {
     if (!id) return "—";
-    return prompts.find((p) => p.id === id)?.label ?? id.slice(0, 12);
+    const prompt = prompts.find((p) => p.id === id);
+    return prompt ? promptLabel(prompt, prompts) : id.slice(0, 12);
   }
 
   if (route.mode === "detail") {
@@ -134,7 +140,7 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
       return <AgentMissing onBack={() => navigate({ section: "agents", mode: "list" })} />;
     }
     if (route.mode === "edit" && !currentEditingAgent) {
-      return <div className="placeholder config-page-loading">{busy ? "Loading agent…" : "Agent unavailable."}</div>;
+      return <div className="placeholder config-page-loading">Loading agent…</div>;
     }
     if (route.mode === "edit" && currentEditingAgent && !can("agent.write", currentEditingAgent.id, currentEditingAgent.ownerUserId ?? null)) {
       return <AgentMissing onBack={() => navigate({ section: "agents", mode: "list" })} />;
@@ -166,12 +172,27 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
             <p style={{ margin: "6px 0 0", color: "var(--text-faint)", fontSize: "13.5px" }}>Reusable agent definitions — model config, concurrency, and bound prompts.</p>
           </div>
           {canCreate && (
-            <button className="btn primary" data-tour="agents-new" onClick={() => navigate({ section: "agents", mode: "create" })}>
+            <button className="btn primary" data-tour="agents-new" onClick={() => { setSaved(null); navigate({ section: "agents", mode: "create" }); }}>
               <Icon name="plus" size={14} /> New agent
             </button>
           )}
         </div>
       </div>
+
+      {saved && (
+        <div style={{ marginBottom: "16px" }}>
+          <p role="status">Agent saved to the library. No projects were changed.</p>
+          {savedAgent && can("agent.read", savedAgent.id, savedAgent.ownerUserId ?? null) && (
+            <button className="btn" onClick={() => navigate({ section: "agents", mode: "detail", id: savedAgent.id })}>Open saved agent</button>
+          )}
+          {canConfigureProjects && (
+            <p>
+              To use this agent, select it when configuring a project.{" "}
+              <button className="btn" onClick={() => navigate({ section: "projects", mode: "list" })}>Go to projects</button>
+            </p>
+          )}
+        </div>
+      )}
 
       {agents.length > 0 && (
         <ListToolbar
@@ -208,6 +229,11 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
               <div className="mono" style={{ fontSize: "11.5px", color: "var(--text-faint)", marginTop: "3px" }}>
                 {a.type} · {a.reviewStrategy === "copilot_native" ? "CLI-managed models" : a.model ?? "auto"}
               </div>
+              {a.projectCount !== undefined && (
+                <div style={{ fontSize: "11.5px", color: "var(--text-faint)", marginTop: "3px" }}>
+                  {`Used by ${a.projectCount} visible project${a.projectCount === 1 ? "" : "s"}`}
+                </div>
+              )}
             </div>
             <div className="row-card-tags" style={{ display: "flex", gap: "8px" }}>
               <Tag tone={a.reviewStrategy === "copilot_native" ? "warn" : "muted"}>
@@ -215,8 +241,8 @@ export function AgentsSection({ agents, integrations, plugins, prompts, onRefres
                 {a.reviewDepth === "deep" ? " · deep" : ""}
                 {a.reviewCodeTools !== undefined && a.reviewCodeTools.length > 0 ? " · code tools" : ""}
               </Tag>
-              <Tag tone="info">System Prompt: {promptLabel(a.systemPromptId)}</Tag>
-              <Tag tone="muted">Instructions Prompt: {promptLabel(a.instructionsPromptId)}</Tag>
+              <Tag tone="info">System Prompt: {boundPromptLabel(a.systemPromptId)}</Tag>
+              <Tag tone="muted">Instructions Prompt: {boundPromptLabel(a.instructionsPromptId)}</Tag>
             </div>
             <div style={{ textAlign: "right", minWidth: "70px" }}>
               <div className="eyebrow" style={{ fontSize: "9px" }}>Concurrency</div>

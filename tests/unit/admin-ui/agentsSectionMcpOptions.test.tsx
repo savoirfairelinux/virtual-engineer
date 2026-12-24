@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CurrentUserProvider, makeCan } from "../../../src/admin/ui/authContext.js";
 import { AgentsSection } from "../../../src/admin/ui/views/ConfigView/AgentsSection.js";
 import { EMPTY_LIST_FILTER } from "../../../src/admin/ui/views/ConfigView/listFilters.js";
-import type { ConfigSectionProps } from "../../../src/admin/ui/views/ConfigView/index.js";
+import { ConfigView, type ConfigSectionProps } from "../../../src/admin/ui/views/ConfigView/index.js";
 import type { ApiAgent, ApiIntegration, ApiMe, ApiMcpServerOption, ApiPlugin, ApiPrompt } from "../../../src/admin/ui/types.js";
 
 const admin: ApiMe = {
@@ -89,9 +89,65 @@ function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 }
 
-describe("AgentsSection MCP options", () => {
+describe("AgentsSection", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  describe("Agents library", () => {
+    it("displays permission-scoped project counts from the agents collection", () => {
+      const props = sectionProps("agent-1");
+      const agents = [
+        { ...agent("agent-1", "Agent One", "old-server"), projectCount: 0 },
+        { ...agent("agent-2", "Agent Two", "new-server"), projectCount: 1 },
+        { ...agent("agent-3", "Agent Three", "new-server"), projectCount: 2 },
+        agent("agent-4", "Agent Four", "new-server"),
+      ];
+      render(<AgentsSection {...props} agents={agents} route={{ section: "agents", mode: "list" }} />);
+      expect(screen.getByText("Used by 0 visible projects")).toBeDefined();
+      expect(screen.getByText("Used by 1 visible project")).toBeDefined();
+      expect(screen.getByText("Used by 2 visible projects")).toBeDefined();
+      expect(screen.getAllByText(/Used by/)).toHaveLength(3);
+    });
+
+    it.each([true, false])("confirms an agent is saved without attaching it (project access: %s)", async (projectAccess) => {
+      const user: ApiMe = {
+        ...admin,
+        capabilities: { superuser: false, grants: {
+          "agent.read": "*", "agent.create": "*",
+          ...(projectAccess ? { "project.read": "*", "project.create": "*" } : {}),
+        } },
+      };
+      const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        if (String(input) === "/api/admin/agents" && init?.method === "POST") {
+          return Promise.resolve(json({ agent: agent("new", "New agent", "new-server") }));
+        }
+        return Promise.resolve(json({ servers: [], models: [] }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const props = sectionProps("new");
+      window.history.replaceState({}, "", "#config/agents/new");
+      render(
+        <CurrentUserProvider value={{ user, isAdmin: false, canOperate: true, can: makeCan(user) }}>
+          <ConfigView {...props} />
+        </CurrentUserProvider>,
+      );
+      fireEvent.change(screen.getByRole("textbox", { name: /Name/ }), { target: { value: "New agent" } });
+      fireEvent.change(screen.getByRole("combobox", { name: /Agent Integration/ }), { target: { value: integration.id } });
+      fireEvent.change(screen.getByRole("combobox", { name: /^System Prompt/ }), { target: { value: "system" } });
+      fireEvent.change(screen.getByRole("combobox", { name: /^Instructions Prompt/ }), { target: { value: "instructions" } });
+      fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
+      await waitFor(() => expect(window.location.hash).toBe("#config/agents"));
+      expect((await screen.findByRole("status")).textContent).toBe("Agent saved to the library. No projects were changed.");
+      if (projectAccess) {
+        fireEvent.click(screen.getByRole("button", { name: "Go to projects" }));
+        expect(window.location.hash).toBe("#config/projects");
+      } else {
+        expect(screen.queryByRole("button", { name: "Go to projects" })).toBeNull();
+      }
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([path]) => path)).toEqual(["/api/admin/agents"]);
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT" || init?.method === "PATCH")).toBe(false);
+    });
   });
 
   it("omits stale MCP options while a switched edit form reloads them", async () => {
