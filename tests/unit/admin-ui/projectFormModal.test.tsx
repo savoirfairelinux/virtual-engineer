@@ -47,6 +47,42 @@ describe("ProjectFormModal repository integration resolution", () => {
     vi.restoreAllMocks();
   });
 
+  it("offers only enabled agents of the selected type and shows a disabled existing binding", () => {
+    const bound = { ...codingAgent, id: "bound", name: "Bound agent", enabled: false };
+    const disabled = { ...bound, id: "disabled", name: "Other disabled agent" };
+    const review = { ...codingAgent, id: "review", name: "Review agent", type: "review" as const };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ components: [] }))));
+    render(<ProjectFormModal
+      agents={[bound, disabled, review, codingAgent]}
+      integrations={[]}
+      project={{ id: "project-1", name: "Platform", type: "coding", agentId: bound.id }}
+      onClose={vi.fn()}
+      onSaved={vi.fn()}
+    />);
+
+    const agent = screen.getByRole("combobox", { name: /^Agent/ });
+    expect(agent).toHaveProperty("value", bound.id);
+    expect(within(agent).getByRole("option", { name: "Bound agent (current, disabled)" })).toHaveProperty("disabled", true);
+    expect(within(agent).queryByRole("option", { name: "Other disabled agent" })).toBeNull();
+    expect(within(agent).queryByRole("option", { name: "Review agent" })).toBeNull();
+    expect(within(agent).getByRole("option", { name: "Coding agent" })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(screen.getByRole("alert").textContent).toContain("Select an enabled coding agent");
+  });
+
+  it("preserves the ID of an existing agent that is not available in the list", () => {
+    render(<ProjectFormModal
+      agents={[]}
+      integrations={[]}
+      project={{ id: "project-1", name: "Platform", type: "review", agentId: "hidden-agent" }}
+      onClose={vi.fn()}
+      onSaved={vi.fn()}
+    />);
+    const agent = screen.getByRole("combobox", { name: /^Agent/ });
+    expect(agent).toHaveProperty("value", "hidden-agent");
+    expect(within(agent).getByRole("option", { name: "hidden-agent (current, unavailable)" })).toHaveProperty("disabled", true);
+  });
+
   it("submits SSH skill sources with or without an optional known_hosts path", () => {
     const row = { ...emptySkillSourceRow(), source: "skills.example.com:team/repo", installAll: true };
     expect(buildSkillSourcesPayload([row])).toEqual([{ source: row.source, skills: [], installAll: true }]);
@@ -212,6 +248,9 @@ describe("ProjectFormModal repository integration resolution", () => {
 
     await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
     expect(confirm).toHaveBeenCalledTimes(2);
+    expect(confirm).toHaveBeenNthCalledWith(1, expect.stringContaining(
+      "Active tasks will continue their current cycle and may fail if a later step is incompatible.",
+    ));
     expect(confirm).toHaveBeenNthCalledWith(1, expect.stringContaining("Build firmware (task-1, IN_REVIEW)"));
     expect(confirm).toHaveBeenNthCalledWith(2, expect.stringContaining("Build bootloader (task-2, IN_REVIEW)"));
     expect(putBodies).toHaveLength(3);
@@ -276,11 +315,14 @@ describe("ProjectFormModal repository integration resolution", () => {
       />,
     );
 
+    fireEvent.change(screen.getByRole("textbox", { name: /^Name/ }), { target: { value: "Draft project name" } });
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
-    await waitFor(() => expect(projectPutCount).toBe(1));
+    await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    expect(projectPutCount).toBe(1);
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Build firmware"));
     expect(onSaved).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: /^Name/ })).toHaveProperty("value", "Draft project name");
     expect(screen.queryByText("Project update was not saved.")).toBeNull();
   });
 
@@ -1362,6 +1404,12 @@ describe("ProjectFormModal repository integration resolution", () => {
       fireEvent.change(agent, { target: { value: "claude-agent" } });
       expect(screen.getByText("Additional Skills")).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "Add source" }));
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+      fireEvent.change(agent, { target: { value: "aider-agent" } });
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("clear all additional skill sources"));
+      expect(agent).toHaveProperty("value", "claude-agent");
+      expect(screen.getByText("Source", { selector: "label" })).toBeTruthy();
+      confirm.mockReturnValue(true);
       fireEvent.change(agent, { target: { value: "aider-agent" } });
       expect(screen.queryByText("Additional Skills")).toBeNull();
       fireEvent.change(agent, { target: { value: "claude-agent" } });

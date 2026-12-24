@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions, FieldTextarea } from "../../components/Modal.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Tag } from "../../components/Tag.tsx";
@@ -39,6 +39,9 @@ interface Props {
   project?: ProjectFormProject;
   onClose: () => void;
   onSaved: () => void;
+  onOpenAgents?: () => void;
+  onOpenIntegrations?: () => void;
+  onDraftChange?: () => void;
 }
 
 interface ProjectFormProject {
@@ -112,16 +115,20 @@ async function putProjectConfiguration(
       );
       return true;
     } catch (error: unknown) {
+      if (signal.aborted) return false;
       if (!(error instanceof ApiError) || error.code !== "ACTIVE_TASKS_CONFIRMATION_REQUIRED") throw error;
       const tasks = activeTaskSummaries(error.details);
+      if (tasks.length === 0) throw error;
       const taskList = tasks.map((task) =>
         `- ${task.ticketTitle || task.ticketId || task.taskId} (${task.taskId}, ${task.state})`
       ).join("\n");
       const message = [
-        "La configuration d’exécution va changer. Les tâches restent actives et poursuivent leur cycle actuel; elles échoueront avec une raison seulement si une étape devient incompatible.",
-        ...(taskList ? ["", "Tâches concernées :", taskList] : []),
+        "This changes the project's execution configuration. Active tasks will continue their current cycle and may fail if a later step is incompatible.",
         "",
-        "Enregistrer cette configuration ?",
+        "Affected tasks:",
+        taskList,
+        "",
+        "Save this configuration?",
       ].join("\n");
       if (!window.confirm(message)) return false;
       confirmedActiveTaskIds = tasks.map((task) => task.taskId);
@@ -129,7 +136,9 @@ async function putProjectConfiguration(
   }
 }
 
-export function ProjectFormModal({ agents, integrations, project, onClose, onSaved }: Props) {
+export function ProjectFormModal({
+  agents, integrations, project, onClose, onSaved, onOpenAgents, onOpenIntegrations, onDraftChange,
+}: Props): JSX.Element {
   const isEditMode = project !== undefined;
   const [projectType, setProjectType] = useState<"coding" | "review">(project?.type ?? "coding");
   const [name, setName] = useState("");
@@ -238,13 +247,19 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
     return () => saveAbortRef.current?.abort();
   }, []);
 
-  const codingAgents = agents.filter((a) => a.type === "coding");
-  const reviewAgents = agents.filter((a) => a.type === "review");
-  const currentAgents = projectType === "coding" ? codingAgents : reviewAgents;
+  const currentAgents = agents.filter((a) => a.type === projectType && a.enabled);
+  const selectedAgent = agents.find((agent) => agent.id === agentId);
+  const unavailableBinding = agentId !== "" && agentId === project?.agentId && !currentAgents.some((a) => a.id === agentId);
 
   const ticketingIntegrations = integrations.filter((i) => i.domainCapabilities.includes("issue_tracking"));
   const vcsIntegrations = integrations.filter((i) => i.domainCapabilities.includes("source_control"));
   const reviewIntegrations = integrations.filter((i) => i.domainCapabilities.includes("code_review") && i.enabled);
+  const missingIntegrations = projectType === "coding"
+    ? [
+        ...(!ticketingIntegrations.some((i) => i.enabled) ? ["No enabled ticketing integrations are available for the ticket source."] : []),
+        ...(!vcsIntegrations.some((i) => i.enabled) ? ["No enabled source control integrations are available for push targets."] : []),
+      ]
+    : reviewIntegrations.length === 0 ? ["No enabled code review integrations are available for review repositories."] : [];
   const selectedReviewIntegration = integrations.find((integration) => integration.id === reviewIntegrationId);
   const reviewAssignmentModes = selectedReviewIntegration?.reviewAssignmentModes ?? ["manual"];
 
@@ -260,13 +275,20 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
     return provider === "gerrit" || provider === "gitlab";
   };
 
-  const selectedAgent = agents.find((agent) => agent.id === agentId);
   const selectedAgentProvider = selectedAgent?.integrationId ? integrationProvider(selectedAgent.integrationId) : undefined;
   const showSkillSources = (isEditMode && agentId === (project.agentId ?? "") && skillSourceRows.length > 0)
     || (selectedAgentProvider !== undefined && supportsSkillSources(selectedAgentProvider));
   const showGerritTopic = (isEditMode && gerritTopicOverride.trim() !== "")
     || pushTargets.some((target) => integrationProvider(target.integrationId) === "gerrit");
   const hasTicketSource = ticketSource.integrationId !== "";
+
+  const clearSkillSourcesForAgentChange = (): boolean => {
+    if (skillSourceRows.length === 0) return true;
+    if (!window.confirm("Changing the agent will clear all additional skill sources from this draft. Continue?")) return false;
+    setSkillSourceRows([]);
+    setSaveCheckSources([]);
+    return true;
+  };
 
   const updatePushTargetIntegration = (idx: number, integrationId: string) => {
     if (!pushTargets.some((target, targetIndex) =>
@@ -472,6 +494,10 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
     }
     if (!name.trim()) { setError("Project name is required"); return; }
     if (!agentId) { setError("Select an agent"); return; }
+    if (!currentAgents.some((agent) => agent.id === agentId)) {
+      setError(`Select an enabled ${projectType} agent before saving`);
+      return;
+    }
     const abort = new AbortController();
     saveAbortRef.current = abort;
     setSaving(true);
@@ -514,7 +540,7 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
         const vendorComponentsPayload = vendorComponents;
         if (isEditMode && project) {
           const saved = await putProjectConfiguration(`/api/admin/projects/${project.id}`, payload, abort.signal);
-          if (!saved) return;
+          if (!saved) { setSaveCheckSources([]); return; }
           if (vendorComponentsDirtyRef.current) {
             await api.put(`/api/admin/projects/${project.id}/vendor-components`, { components: vendorComponentsPayload }, { signal: abort.signal });
           }
@@ -541,7 +567,7 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
         };
         if (isEditMode && project) {
           const saved = await putProjectConfiguration(`/api/admin/projects/${project.id}`, payload, abort.signal);
-          if (!saved) return;
+          if (!saved) { setSaveCheckSources([]); return; }
         } else {
           await api.post("/api/admin/projects", payload, { signal: abort.signal });
         }
@@ -570,9 +596,17 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
         <Field label="Type" required hint={isEditMode ? "Project type cannot be changed after creation" : undefined}>
           <FieldSelect
             data-tour="project-form-type"
+            data-config-ignore-dirty
             value={projectType}
             disabled={isEditMode}
-            onChange={(e) => { setProjectType(e.target.value as "coding" | "review"); setAgentId(""); }}
+            onChange={(e) => {
+              const nextType = e.target.value;
+              if ((nextType !== "coding" && nextType !== "review") || nextType === projectType) return;
+              if (!clearSkillSourcesForAgentChange()) return;
+              setProjectType(nextType);
+              setAgentId("");
+              onDraftChange?.();
+            }}
           >
             <option value="coding">Coding — ticket-driven code generation</option>
             <option value="review">Review — automated code review</option>
@@ -580,17 +614,38 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
         </Field>
 
         <Field label="Agent" required hint={`Select an enabled ${projectType} agent`}>
-          <FieldSelect data-tour="project-form-agent" value={agentId} onChange={(e) => {
-            if (e.target.value !== agentId) setSkillSourceRows([]);
-            setAgentId(e.target.value);
+          <FieldSelect data-tour="project-form-agent" data-config-ignore-dirty value={agentId} onChange={(e) => {
+            const nextAgentId = e.target.value;
+            if (nextAgentId === agentId || (nextAgentId !== "" && !currentAgents.some((a) => a.id === nextAgentId))) return;
+            if (!clearSkillSourcesForAgentChange()) return;
+            setAgentId(nextAgentId);
+            onDraftChange?.();
           }}>
-            {currentAgents.length === 0 && <option value="">— no {projectType} agents —</option>}
-            {currentAgents.length > 0 && <option value="">— select —</option>}
+            <option value="">— select —</option>
+            {unavailableBinding && (
+              <option value={agentId} disabled>
+                {selectedAgent?.name ?? agentId} (current, {selectedAgent?.enabled === false ? "disabled" : "unavailable"})
+              </option>
+            )}
             {currentAgents.map((a) => (
               <option key={a.id} value={a.id}>{a.name}</option>
             ))}
           </FieldSelect>
         </Field>
+        {(currentAgents.length === 0 || unavailableBinding) && (
+          <div>
+            {currentAgents.length === 0 && <p>No enabled {projectType} agents are available. Create or enable one in Agents Library.</p>}
+            {unavailableBinding && <p>The current agent cannot be selected again. Enable it or select another enabled {projectType} agent before saving.</p>}
+            {onOpenAgents && <button type="button" className="btn ghost" onClick={onOpenAgents}>Open Agents Library</button>}
+          </div>
+        )}
+        {missingIntegrations.length > 0 && (
+          <div>
+            {missingIntegrations.map((message) => <p key={message}>{message}</p>)}
+            <p>Add or enable an integration with the required capability in Integrations.</p>
+            {onOpenIntegrations && <button type="button" className="btn ghost" onClick={onOpenIntegrations}>Open Integrations</button>}
+          </div>
+        )}
 
         {projectType === "coding" && (
           <>

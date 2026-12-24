@@ -344,7 +344,7 @@ interface ProjectDrawerProps {
   onStatistics?: () => void;
 }
 
-export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle, onDelete, onAccess, onStatistics }: ProjectDrawerProps) {
+export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle, onDelete, onAccess, onStatistics }: ProjectDrawerProps): React.JSX.Element {
   const agentName = agents.find((a) => a.id === item.agentId)?.name ?? item.agentId ?? "—";
   const skillSources = detail?.skillSources ?? item.skillSources ?? [];
   const skillCount = skillSources.reduce((total, source) => total + source.skills.length, 0);
@@ -355,9 +355,18 @@ export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle,
         tone: item.type === "review" ? ("warn" as const) : ("active" as const),
         icon: "play",
         title: "Active",
-        sub: "Polling ticket source · processing tasks",
+        sub: item.type === "review"
+          ? "Accepts new review tasks for its configured repositories."
+          : "Polls its ticket source for new coding tasks.",
       }
-    : { tone: "muted" as const, icon: "pause", title: "Paused", sub: "Not polling — execution paused" };
+    : {
+        tone: "muted" as const,
+        icon: "pause",
+        title: "Paused",
+        sub: item.type === "review"
+          ? "Does not accept new review tasks."
+          : "Does not poll its ticket source for new coding tasks.",
+      };
 
   return (
     <Drawer
