@@ -13,6 +13,7 @@ import { EMPTY_LIST_FILTER, type ListFilterState } from "./listFilters.ts";
 
 /* ─── Local sub-component imports ─────────────────────────────────────── */
 import { ConfigOverview }       from "./ConfigOverview.tsx";
+import { SettingsSearch }       from "./SettingsSearch.tsx";
 import { IntegrationsSection }  from "./IntegrationsSection.tsx";
 import { AgentsSection }        from "./AgentsSection.tsx";
 import { ProjectsSection }      from "./ProjectsSection.tsx";
@@ -254,7 +255,7 @@ export function ConfigView(props: ConfigViewData) {
   }, [effectiveSec, onSectionChange]);
 
   const navigate = useCallback((nextRoute: ConfigRoute) => {
-    if (!confirmDiscard()) return;
+    if (!confirmDiscard()) return false;
     commitRoute(nextRoute);
     const nextHash = formatConfigHash(nextRoute);
     if (window.location.hash !== nextHash) {
@@ -265,6 +266,7 @@ export function ConfigView(props: ConfigViewData) {
         nextHash,
       );
     }
+    return true;
   }, [commitRoute, confirmDiscard]);
 
   const markClean = useCallback(() => {
@@ -377,14 +379,12 @@ export function ConfigView(props: ConfigViewData) {
 
       {/* main content */}
       <main className="config-main">
+        <SettingsSearch sections={visibleNav} can={can} navigate={navigate}
+          projects={props.projects} agents={props.agents} prompts={props.prompts} integrations={props.integrations} />
         <div
           key={isLibrary ? effectiveSec : `${effectiveSec}:${effectiveRoute.mode}`}
           className="config-content fade-up"
           onChangeCapture={(event) => {
-            if (event.target instanceof Element && event.target.closest("[data-config-ignore-dirty]")) return;
-            if (isFormRoute) setDirty(true);
-          }}
-          onInputCapture={(event) => {
             if (event.target instanceof Element && event.target.closest("[data-config-ignore-dirty]")) return;
             if (isFormRoute) setDirty(true);
           }}

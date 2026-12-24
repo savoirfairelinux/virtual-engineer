@@ -1,4 +1,5 @@
 import type { ProviderId, ReviewDepth, ReviewStrategy } from "../interfaces.js";
+import type { ProjectConfigurationDiagnostic } from "./projectConfigurationDiagnostics.js";
 
 type Unavailable = { readonly status: "unavailable" };
 type Resolved<T, Source> = { readonly status: "resolved"; readonly source: Source; readonly value: T };
@@ -38,6 +39,7 @@ export type EffectiveProjectConfiguration = EffectiveAgentConfiguration & { read
 
 export interface EffectiveProjectConfigurationResponse {
   readonly effectiveConfiguration: EffectiveProjectConfiguration;
+  readonly diagnostics: readonly ProjectConfigurationDiagnostic[];
 }
 
 export interface ProjectTaskInstructionsEditor {

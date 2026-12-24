@@ -76,13 +76,15 @@ interface DrawerActionsProps {
   onEdit?: (() => void) | undefined;
   onAccess?: (() => void) | undefined;
   onStatistics?: (() => void) | undefined;
+  readonly onDuplicate?: (() => void) | undefined;
 }
 
-function DrawerActions({ enabled, onClose, onToggle, onDelete, onEdit, onAccess, onStatistics }: DrawerActionsProps) {
+function DrawerActions({ enabled, onClose, onToggle, onDelete, onEdit, onAccess, onStatistics, onDuplicate }: DrawerActionsProps) {
   return (
     <>
       <button className="btn" onClick={onClose}>Close</button>
       <span className="spacer" />
+      {onDuplicate && <button className="btn" onClick={onDuplicate}>Duplicate project</button>}
             {onAccess && (
               <button className="btn" onClick={onAccess}>
                 <Icon name="user" size={13} /> Access
@@ -346,9 +348,10 @@ interface ProjectDrawerProps {
   onDelete?: () => void;
   onAccess?: () => void;
   onStatistics?: () => void;
+  readonly onDuplicate?: () => void;
 }
 
-export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onToggle, onDelete, onAccess, onStatistics, onConfigurationChanged }: ProjectDrawerProps): React.JSX.Element {
+export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onToggle, onDelete, onAccess, onStatistics, onConfigurationChanged, onDuplicate }: ProjectDrawerProps): React.JSX.Element {
   const skillSources = detail?.skillSources ?? item.skillSources ?? [];
   const skillCount = skillSources.reduce((total, source) => total + source.skills.length, 0);
   const pushTargets = [...(detail?.pushTargets ?? [])].sort((a, b) => a.commitOrder - b.commitOrder);
@@ -413,6 +416,7 @@ export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onTog
           onDelete={onDelete}
           onAccess={onAccess}
           onStatistics={onStatistics}
+          onDuplicate={onDuplicate}
         />
       }
     >
@@ -470,7 +474,8 @@ export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onTog
         </DetailSection>
       )}
 
-      <EffectiveProjectConfiguration key={item.id} projectId={item.id} updatedAt={item.updatedAt} onChanged={onConfigurationChanged} />
+      <EffectiveProjectConfiguration key={item.id} projectId={item.id} updatedAt={item.updatedAt}
+        onChanged={onConfigurationChanged} editSetting={editSetting} onNavigate={onNavigate} />
 
       <details className="project-advanced-settings" open={hasAdvancedSettings || undefined}>
         <summary>Advanced settings</summary>

@@ -481,6 +481,7 @@ describe("Configuration PBAC", () => {
   it("shows masked preview fields but no edit links to a scoped project reader", async () => {
     const unavailable = { status: "unavailable" } as const;
     const preview: EffectiveProjectConfigurationResponse = {
+      diagnostics: [{ target: "agent", issue: "unavailable" }, { target: "ticket-source", issue: "missing" }],
       effectiveConfiguration: {
         projectId: project.id, projectType: "coding", agent: unavailable, provider: unavailable,
         model: unavailable, standingRules: unavailable, taskInstructions: unavailable, review: null,
@@ -497,6 +498,9 @@ describe("Configuration PBAC", () => {
     renderWithGrants(`#config/projects/${project.id}`, { "project.read": [project.id], "project.write": ["other-project"] });
     const content = within(screen.getByRole("region", { name: "What will run" }));
     expect(await content.findAllByText("Unavailable")).toHaveLength(6);
+    const diagnostics = within(screen.getByRole("region", { name: "Configuration diagnostics" }));
+    expect(diagnostics.getByText("Ticket source is not configured.")).toBeTruthy();
+    expect(diagnostics.queryByRole("link")).toBeNull();
     expect(screen.queryByText(agent.name)).toBeNull();
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
     expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();

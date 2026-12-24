@@ -32,6 +32,7 @@ export type ConfigRoute =
   | { section: Exclude<ConfigStandardEntitySection, "projects">; mode: "edit"; id: string }
   | { section: "projects"; mode: "edit"; id: string; focus?: ProjectSettingFocus }
   | { section: "projects"; mode: "statistics"; id: string }
+  | { section: "projects"; mode: "copy"; id: string }
   | { section: "prompts"; mode: "copy"; id: string }
   | { section: "users"; mode: "password" | "link"; id: string }
   | { section: "oauth"; mode: "detail"; provider: string; baseUrl: string };
@@ -98,8 +99,8 @@ export function parseConfigHash(hash: string): ConfigRoute {
     return { section: rawSection as ConfigStandardEntitySection, mode: "detail", id };
   }
   if (segments.length !== 4) return DEFAULT_ROUTE;
-  if (rawSection === "prompts" && segments[3] === "copy") {
-    return { section: "prompts", mode: "copy", id };
+  if ((rawSection === "prompts" || rawSection === "projects") && segments[3] === "copy") {
+    return { section: rawSection, mode: "copy", id };
   }
   if (rawSection === "projects") {
     const suffix = segments[3] ?? "";

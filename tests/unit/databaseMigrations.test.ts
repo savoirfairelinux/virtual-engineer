@@ -58,6 +58,7 @@ function openMemoryDatabase(): Database.Database {
 /** Strip every tracked migration after the frozen bridge so the fixture looks ledgerless-legacy. */
 function removePostBridgeSchema(raw: Database.Database): void {
   raw.exec(`
+    DROP TABLE IF EXISTS prompt_versions;
     DROP TABLE agent_mcp_servers;
     DROP TABLE mcp_servers;
     DROP TABLE user_identity_groups;
@@ -100,7 +101,34 @@ async function trackedLedgerRows(): Promise<MigrationLedgerRow[]> {
   );
 }
 
+async function applyMigrationPrefix(raw: Database.Database, count: number): Promise<void> {
+  const journal = JSON.parse(await readFile("drizzle/meta/_journal.json", "utf8")) as Journal;
+  for (const { tag } of journal.entries.slice(0, count)) {
+    raw.exec(await readFile(`drizzle/${tag}.sql`, "utf8"));
+  }
+}
+
 describe("runDatabaseMigrations", () => {
+  it.each(["tracked", "adopted"])("backfills current custom prompt content once on a %s database", async (kind) => {
+    const raw = openMemoryDatabase();
+    try {
+      await applyMigrationPrefix(raw, kind === "tracked" ? 11 : 2);
+      if (kind === "tracked") createMigrationLedger(raw, (await trackedLedgerRows()).slice(0, 11));
+      raw.exec(`
+        INSERT INTO prompts (id, label, prompt_type, content, created_at, updated_at) VALUES
+          ('custom', 'Custom', 'instructions', 'current custom text', 123, 456),
+          ('system_review', 'Built-in', 'system', 'built-in text', 123, 456)
+      `);
+      runDatabaseMigrations(raw);
+      runDatabaseMigrations(raw);
+      expect(raw.prepare("SELECT prompt_id, version, source, content, created_at FROM prompt_versions").all()).toEqual([
+        { prompt_id: "custom", version: 1, source: "baseline", content: "current custom text", created_at: 456 },
+      ]);
+    } finally {
+      raw.close();
+    }
+  });
+
   it("applies the tracked baseline to an empty database", async () => {
     const raw = openMemoryDatabase();
     try {
@@ -688,9 +716,9 @@ describe("runDatabaseMigrations", () => {
     const raw = openMemoryDatabase();
     const canonical = openMemoryDatabase();
     try {
-      runDatabaseMigrations(raw);
-      raw.exec("DROP TABLE __drizzle_migrations");
-      runDatabaseMigrations(canonical);
+      await applyMigrationPrefix(raw, 2);
+      await applyMigrationPrefix(canonical, 2);
+      createMigrationLedger(canonical, []);
       canonical.exec(`
         CREATE TRIGGER validate_migration_ledger
         BEFORE INSERT ON __drizzle_migrations
@@ -701,7 +729,7 @@ describe("runDatabaseMigrations", () => {
       `);
 
       const migrationModule = await import("../../src/state/databaseMigrations.js");
-      const ledgerRows = await trackedLedgerRows();
+      const ledgerRows = (await trackedLedgerRows()).slice(0, 2);
       migrationModule.adoptLegacyDatabaseForTest(
         raw,
         canonical,

@@ -1,0 +1,60 @@
+.settings-search {
+  width: min(100%, 1280px);
+  margin: 0 auto;
+  padding: 20px clamp(18px, 4vw, 32px) 0;
+}
+
+.settings-search label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+
+.settings-search input {
+  width: min(100%, 480px);
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+
+.settings-search-status:not(:empty) {
+  margin-top: 6px;
+  color: var(--text-dim);
+}
+
+.settings-search-results {
+  width: min(100%, 480px);
+  max-height: min(40vh, 20rem);
+  overflow-y: auto;
+  margin: 6px 0 0;
+  padding: 3px;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.settings-search-results a {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.settings-search-results a:is(:hover, :focus-visible) {
+  background: var(--panel);
+}
+
+.settings-search-results a span {
+  color: var(--text-dim);
+}

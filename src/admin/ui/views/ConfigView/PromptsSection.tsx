@@ -5,6 +5,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
 import { makeHasPermission, useCurrentUser } from "../../authContext.tsx";
 import { PromptFormModal } from "./PromptFormModal.tsx";
+import { PromptHistory } from "./PromptHistory.tsx";
 import { promptLabel } from "./promptLabel.ts";
 import { promptListConfig } from "./configListConfigs.ts";
 import { EMPTY_LIST_FILTER, applyListFilter } from "./listFilters.ts";
@@ -71,6 +72,7 @@ export function PromptsSection({ prompts, agents, onRefresh, route, navigate, ma
         <button className="btn" onClick={backToPrompts}>Back to prompts</button>
       </div>
     ) : <PromptMissing onBack={backToPrompts} />;
+    const canEdit = !routePrompt.builtin && can("prompt.write", routePrompt.id, routePrompt.ownerUserId ?? null);
     return (
       <PromptFormModal
         key={`detail:${routePrompt.id}`}
@@ -78,8 +80,11 @@ export function PromptsSection({ prompts, agents, onRefresh, route, navigate, ma
         prompts={prompts}
         saveNotice={saveNotice}
         readOnly
-        onEdit={!routePrompt.builtin && can("prompt.write", routePrompt.id, routePrompt.ownerUserId ?? null) ? () => navigate({ section: "prompts", mode: "edit", id: routePrompt.id }) : undefined}
+        onEdit={canEdit ? () => navigate({ section: "prompts", mode: "edit", id: routePrompt.id }) : undefined}
         onCopy={canCreate ? () => navigate({ section: "prompts", mode: "copy", id: routePrompt.id }) : undefined}
+        history={!routePrompt.builtin && (
+          <PromptHistory promptId={routePrompt.id} canRollback={canEdit} onRestored={onRefresh} />
+        )}
         onClose={backToPrompts}
         onSaved={handleSaved}
       />

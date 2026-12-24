@@ -32,6 +32,42 @@ describe("SqliteStateStore — PromptStore", () => {
     store.close();
   });
 
+  it("appends snapshots on create, changed content and rollback, but not on a no-op save", async () => {
+    const prompt = await store.createPrompt("History", "first", "system");
+    await store.upsertPrompt(prompt.id, "second");
+    await store.upsertPrompt(prompt.id, "second");
+
+    expect(await store.history.rollback(prompt.id, 1, 2)).toMatchObject({ status: "restored", version: 3 });
+    expect(await store.history.rollback(prompt.id, 2, 2)).toEqual({ status: "stale" });
+    expect(await store.getPrompt(prompt.id)).toMatchObject({ content: "first", promptType: "system" });
+    expect(await store.history.listVersions(prompt.id)).toMatchObject([
+      { version: 3, source: "rollback", restoredFromVersion: 1 },
+      { version: 2, source: "update", restoredFromVersion: null },
+      { version: 1, source: "create", restoredFromVersion: null },
+    ]);
+    expect(await store.history.getVersion(prompt.id, 2)).toMatchObject({ content: "second" });
+    expect(await store.history.listVersions("system_review")).toEqual([]);
+  });
+
+  it("rolls back live content when the snapshot insert fails and protects existing snapshots", async () => {
+    const prompt = await store.createPrompt("History", "first", "instructions");
+    await store.upsertPrompt(prompt.id, "second");
+    const raw = new Database(dbPath);
+    try {
+      expect(() => raw.prepare("UPDATE prompt_versions SET content = 'rewritten'").run()).toThrow(/immutable/);
+      expect(() => raw.prepare("DELETE FROM prompt_versions").run()).toThrow(/immutable/);
+      expect(() => raw.prepare("INSERT OR REPLACE INTO prompt_versions SELECT * FROM prompt_versions").run()).toThrow(/immutable/);
+      raw.exec(`CREATE TRIGGER test_reject_snapshot BEFORE INSERT ON prompt_versions
+        BEGIN SELECT RAISE(ABORT, 'test snapshot failure'); END;`);
+      await expect(store.upsertPrompt(prompt.id, "third")).rejects.toThrow(/test snapshot failure/);
+      await expect(store.history.rollback(prompt.id, 1, 2)).rejects.toThrow(/test snapshot failure/);
+      expect(await store.getPrompt(prompt.id)).toMatchObject({ content: "second" });
+      expect(await store.history.listVersions(prompt.id)).toHaveLength(2);
+    } finally {
+      raw.close();
+    }
+  });
+
   // ── getPrompts ─────────────────────────────────────────────────────────────
 
   describe("getPrompts", () => {

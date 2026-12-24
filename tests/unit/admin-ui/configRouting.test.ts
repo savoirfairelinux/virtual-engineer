@@ -62,6 +62,7 @@ describe("Configuration routing", () => {
     { section: "projects", mode: "detail", id: "project/with spaces" },
     { section: "projects", mode: "edit", id: "project/with spaces" },
     { section: "projects", mode: "edit", id: "project/with spaces", focus: "ticket-source" },
+    { section: "projects", mode: "copy", id: "project/with spaces" },
     { section: "projects", mode: "statistics", id: "project/with spaces" },
     { section: "users", mode: "password", id: "user/équipe" },
     { section: "users", mode: "link", id: "user/équipe" },

@@ -29,7 +29,7 @@ The admin server is a small HTTP service (default `127.0.0.1:3100`) that serves 
 | `authContext.ts` | Per-request identity/effective-permission storage plus fail-closed `requestCanAccessResource()` for owner-aware handlers. |
 | `adminRouteUtils.ts` | Shared HTTP primitives (`writeJson`, `writeHtml`, `readBody`, `toIsoTimestamp`, `asRecord`, `SECRET_MASK`). |
 | `adminTaskRoutes.ts` | `/api/admin/tasks/*` list, detail, cycles, transitions, pause/resume/retry/abandon/delete. Lists and details include live `waitingForAgentSlot` and effective `permissions.operate` / `permissions.delete` after task-read filtering. Production abandonment delegates to the orchestrator's per-task lifecycle queue so it cannot race a host push. |
-| `adminPromptRoutes.ts` | `/api/admin/prompts/*` CRUD + usage lookup. |
+| `adminPromptRoutes.ts` | `/api/admin/prompts/*` CRUD, usage, version reads and rollback. |
 | `adminStreamRoutes.ts` | SSE endpoints: `/api/admin/logs/stream` (live agent logs) and `/api/admin/events/stream` (task polling with live `waitingForAgentSlot`). `taskId` is optional on the log stream: with one the stream is task-scoped, without one it opens a global stream that authorizes every event against the caller's `task.read` scope. Both install idempotent teardown before their first awaited store read; task logs cap pre-history live buffering and never attach a listener after an early disconnect. Task-scoped streams replay bounded history through `logStreamReplay.ts`, report the replay in the `stream.connected` entry's `data`, and tag history and live entries with SSE `id`s. |
 | `logStreamReplay.ts` | Bounded replay for task log streams: walks the live buffer and persisted cycles newest-first and normalizes at most the 500 replayed entries (scanning at most 1,000 candidates while skipping duplicates, keeping the newest copy's position), counts the older records it omits, derives 16-character SSE ids from each entry's dedup key, and resumes directly after a `Last-Event-ID` that names exactly one record in the live buffer. The buffer (at most 500 events) is serialized whole; persisted history stays lazy. A running review persists the same events it buffers; such a persisted copy can only sit among the newest cycle's last buffered-length events, so only those are compared, by cycle, timestamp, and type before any payload is serialized. A copy is skipped and counted once, and the omitted count reads no payload. The buffer is the only source that keeps the streamed order: a completed coding cycle stores plain stderr output apart from its events, so a cursor found only in persisted cycles gets a fresh bounded replay, as does a cursor shared by identical buffered records, since it cannot say which one the client received. |
 | `adminIntegrationRoutes.ts` | `/api/admin/integrations/*` CRUD, enable/disable, test, discover, models, bounded workspace-manifest scans + `/api/admin/plugins` + `/api/admin/oauth-apps/*`. Integration config normalization/masking/merging/validation helpers; legacy GitHub author placeholders are removed before editing. |
@@ -100,6 +100,7 @@ All `/api/admin/*` routes are declared in `buildApiRouter()` and its per-area ro
 | Streams | `adminStreamRoutes.ts` | SSE `/logs/stream` (optional `taskId`; without it the global stream authorizes each event against the caller's scope; task streams replay at most 500 history entries and resume after a `Last-Event-ID` still in the live buffer), `/events/stream` | `task.read` |
 | Tasks | `adminTaskRoutes.ts` | list/detail/`cycles`/`transitions`, `pause`/`resume` (metadata rows), `retry`/`abandon`, `DELETE /tasks/:id` | `task.read` / `task.operate` / `task.delete` (scoped to owning project) |
 | Prompts | `adminPromptRoutes.ts` | CRUD `/prompts` (`system` / `instructions`; owned list/detail, usage agents filtered) | `prompt.create` / scoped `prompt.read|write|delete` |
+| Prompt history | `adminPromptRoutes.ts` | `GET /prompts/:id/versions`, `GET /prompts/:id/versions/:version`, `POST /prompts/:id/versions/:version/rollback` | Scoped `prompt.read` on both reads; scoped `prompt.read` and `prompt.write` on rollback |
 | Integrations | `adminIntegrationRoutes.ts` | CRUD, `/test`, `/:id/test`, `/:id/discover`, `/by-category`, `/:id/workspace-scan` | `integration.create` / scoped `integration.read|write|delete|operate` |
 | Integration branches / models | `adminIntegrationRoutes.ts` | `GET /:id/branches?repoKey=…` (descriptor `discoverBranches`; 400/404/502; uncached), `GET /:id/models`, `POST /:id/models/discover` (refreshes provider models without resource discovery) | `integration.read` |
 | Webhooks | `adminWebhookRoutes.ts` | `/:id/webhook-info`, `/:id/webhook-secret/rotate`, `/:id/webhook-allowed-ips` | `integration.read` for reads; `integration.write` for secret/IP updates |
@@ -171,7 +172,7 @@ project. These changes do not start, restart, or transition tasks.
 
 `GET /api/admin/projects/:id/effective-configuration` responds with
 `{ effectiveConfiguration: { projectId, projectType, agent, provider, model,
-standingRules, taskInstructions, retry, review } }`. The public TypeScript
+standingRules, taskInstructions, retry, review }, diagnostics }`. The public TypeScript
 contract is `EffectiveProjectConfigurationResponse` in
 `src/admin/effectiveProjectConfiguration.ts`. The normal scoped project gate
 applies (401/403 as appropriate, 404 for an authorized lookup of a missing
@@ -204,12 +205,26 @@ requires read access to that exact prompt and the appropriate role. A missing
 or unreadable selected prompt does not fall back to another prompt. No prompt
 body, raw configuration JSON, or credential field is serialized.
 
+`diagnostics` is an array of typed `{ target, issue }` entries, with `source`
+only on confirmed prompt issues. Diagnostics identify saved execution blockers
+and check coding ticket sources and push targets or review sources and their
+repository selections. Workflow bindings are checked even when execution
+settings cannot be resolved; checks downstream of an unavailable agent or
+execution integration are skipped. Integration capability checks use static
+provider descriptors only. Unreadable dependencies and failed dependency reads
+produce generic `unavailable` entries, with no IDs, names, or error details.
+An empty array means no issue was found in the saved records checked, not that
+connectivity or runtime readiness was verified. No tasks, polls, probes, or
+clones are triggered.
+
 The Configuration project detail renders this endpoint as **What will run**.
 It shows field provenance, retries transient request failures on demand, and
-does not infer hidden values from other data loaded by the SPA. Grouped project
-settings use permission-gated links to the same edit route with an allowlisted
+does not infer hidden values from other data loaded by the SPA. Adjacent
+**Configuration diagnostics** uses the same response. Its project fixes and
+grouped project settings use permission-gated links to the edit route with an allowlisted
 `?focus=` hint; the client focuses the existing control after navigation passes
-the unsaved-changes guard.
+the unsaved-changes guard. Agent fixes link to details only for a readable,
+resolved agent.
 
 ### Shared-change impact previews
 
@@ -319,7 +334,7 @@ Recorded actions:
 | Webhooks | `webhook.secret_rotate`, `webhook.allowed_ips_update` |
 | Agents | `agent.create`, `agent.update`, `agent.delete`, `agent.enable`, `agent.disable` |
 | Projects | `project.create`, `project.update`, `project.delete`, `project.enable`, `project.disable`, `project.ticket_source_set`, `project.push_targets_set`, `project.vendor_components_update`, `project.agent_assign`, `project.access_set`, `project.access_remove` |
-| Prompts | `prompt.create`, `prompt.update`, `prompt.delete` |
+| Prompts | `prompt.create`, `prompt.update`, `prompt.delete`, `prompt.rollback` |
 | Tasks | `task.delete`, `task.pause`, `task.resume`, `task.retry`, `task.abandon` |
 | Groups / Policies (PBAC) | `group.create`, `group.update`, `group.delete`, `group.member_add`, `group.member_remove`, `policy.create`, `policy.update`, `policy.delete`, `policy.rules_set`, `policy.binding_add`, `policy.binding_remove` |
 
@@ -352,6 +367,8 @@ The task-detail live-log feed keeps each SSE event in one row. Structured payloa
 The Overview activity feed opens the selected task rather than just the Tasks tab. Period-specific totals remain unavailable until their endpoint loads; cost and model cards do not show values from another selected period while reloading. The integration count is omitted when integration data is unavailable, and provider management is hidden without Configuration access. Initial data-load failures show a retry action instead of silently presenting stale or empty data; expected 403 responses are not reported as retryable failures. Login fields retain visible labels, and modal/drawer dialogs trap keyboard focus and restore it to the invoking control on close.
 
 Project forms offer enabled agents of the matching workflow type and keep an unavailable current binding visible but unselectable. Missing setup actions respect both Configuration read permissions and the dirty-form navigation guard. Changing the agent asks before clearing additional skill sources from the draft. When a save receives `ACTIVE_TASKS_CONFIRMATION_REQUIRED`, it retries with the task IDs from the latest accepted prompt; cancel leaves the draft unsaved. Project details distinguish coding ticket polling from review intake rather than implying paused projects stop tasks already in progress. See the [project configuration guide](../../../docs/guides/configure-project.md).
+
+Project creation offers coding and review starters in guided setup. The project detail's **Duplicate project** action (`#config/projects/:id/copy`) uses scoped source read access and project create permission, reuses the guided draft and preview, and posts `enabled: false` only after confirmation. Scope is selected again; no credentials, grants, scripts, or private overrides are carried over. Both flows use the existing project APIs.
 
 ### Centralized exports
 
@@ -396,7 +413,11 @@ The dashboard includes a portal-rendered spotlight tutorial for the top-level Ov
 
 Configuration forms, including private prompt copies and edited runtime-policy YAML, register unsaved state with the parent app. Internal section navigation, top-level navigation, logout, browser Back/Forward, reload, and tab close warn before discarding changes. Accepted navigation clears the guard; successful saves return to the relevant detail/list page. The history controller uses indexed `pushState`/`popstate` entries so rejecting Back/Forward restores the current entry without overwriting history. System Settings participates in the same guard despite remaining an inline section form; a background refresh does not replace fields being edited. Changing the selected agent while editing loads the new agent instead of silently retaining the old edit target. Project-access lookup, enable/disable actions, audit pages, and statistics show errors or discard stale responses instead of silently showing outdated results.
 
+**Search settings** is available above the Configuration workspace on every page. It searches visible sections and curated terms such as `retry` (System Settings), `branch` (Projects), and `instructions` (Agents Library and Prompts), plus the names of readable projects, agents, prompts, and connections. It uses the already-loaded collections and checks both section and resource permissions, including ownership. It does not search prompt bodies, integration configuration, or other setting values. Results open existing section or detail URLs through the unsaved-changes guard without changing the navigation rail or per-section filters. Results are announced as you type; use Enter to open the first match, Tab to reach individual links, or Escape to clear the search. The search and results stay inline on narrow screens.
+
 Prompt lists and all three agent prompt selectors disambiguate duplicate labels with a built-in marker or the custom prompt's full id. Unique labels remain unchanged; option values always remain prompt ids. The private-copy action uses the existing layers icon.
+
+Custom prompt details expose `PromptHistory` for read-scoped version metadata and on-demand snapshot text. Read access to a prompt includes its history. The rollback request names the target version in the path and sends `{ expectedVersion, confirmed: true }`; a stale expectation returns 409 and must be reviewed again. The UI requires a fresh shared-change impact preview before each rollback confirmation; if the preview fails, the user can retry but cannot confirm. There is no release workflow: the saved or restored content is immediately current for existing references on subsequent runs. Rollback audit details record source, previous and resulting version numbers, not content; changed saves include the resulting version number.
 
 On desktop, the 248px Configuration rail stays visible and the central workspace expands to 1280px, and lists, detail pages, and forms all share that same width. Detail pages may use two columns and form actions remain visible near the viewport edge. At widths up to 900px, the grouped rail becomes a sticky horizontal selector with compact group labels, details collapse to one column, entity rows wrap, and actions remain reachable without an overlay.
 
@@ -488,6 +509,7 @@ The supported server-side model is `projects` / `project_*`. There are no `/api/
 - `tests/unit/admin-ui/configNavigation.test.tsx`
 - `tests/unit/admin-ui/configListFilters.test.ts`
 - `tests/unit/admin-ui/configListSearch.test.tsx`
+- `tests/unit/admin-ui/settingsSearch.test.tsx`
 - `tests/unit/admin-ui/guidedTour.test.tsx`
 - `tests/unit/admin-ui/topBar.test.tsx`
 - `tests/unit/admin-ui/taskQueueIndicator.test.tsx`

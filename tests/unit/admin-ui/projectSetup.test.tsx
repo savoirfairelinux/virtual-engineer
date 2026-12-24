@@ -21,8 +21,8 @@ const created: ApiProjectDetail = {
   ownerUserId: "operator", createdAt: "", updatedAt: "",
 };
 
-function setup(grants: Record<string, "*" | string[]>, data: Partial<ConfigViewData> = {}): void {
-  window.history.replaceState({}, "", "#config/projects/new");
+function setup(grants: Record<string, "*" | string[]>, data: Partial<ConfigViewData> = {}, hash = "#config/projects/new"): void {
+  window.history.replaceState({}, "", hash);
   const user: ApiMe = { id: "operator", username: "operator", role: "viewer", capabilities: { superuser: false, grants } };
   render(<CurrentUserProvider value={{ user, isAdmin: false, canOperate: false, can: makeCan(user) }}>
     <ConfigView integrations={[]} plugins={[]} agents={[]} projects={[]} prompts={[]} oauthApps={[]}
@@ -36,6 +36,132 @@ function chooseReview(): void {
 
 describe("Project-first setup", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ["Coding starter", "coding", /CI.+off/],
+    ["Review starter", "review", /manual assignment/i],
+  ])("opens %s in guided setup and explains its defaults without writing", (label, type, defaults) => {
+    const post = vi.spyOn(api, "post");
+    setup({ "project.read": "*", "project.create": "*" });
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(screen.getByRole("combobox", { name: /^Type/ })).toHaveProperty("value", type);
+    expect(screen.getByText(defaults)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Preview behavior" })).toBeTruthy();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("uses a disabled create for a duplicate and requires a new review repository before confirmation", async () => {
+    const source: ApiProjectDetail = {
+      ...created, id: "source", name: "Original",
+      reviewConfig: {
+        integration: { id: reviewConnection.id, name: reviewConnection.name, provider: reviewConnection.provider },
+        repos: ["old/repo"], assignmentMode: "automatic", branches: ["release"],
+      },
+      postCloneScript: "do-not-copy",
+      skillSources: [{ source: "private/skills", skills: ["secret"] }],
+    };
+    const duplicate = { ...created, name: "Original (copy)", enabled: false };
+    const post = vi.spyOn(api, "post").mockResolvedValue({ project: duplicate });
+    const get = vi.spyOn(api, "get").mockImplementation(async (path) =>
+      path.endsWith("/source") ? { project: source } :
+        path.endsWith("/created") ? { project: duplicate } : { repositories: [] });
+    const put = vi.spyOn(api, "put");
+    const patch = vi.spyOn(api, "patch");
+    setup({ "project.read": "*", "project.create": "*", "agent.read": "*" },
+      { projects: [source], agents: [agent], integrations: [reviewConnection] }, "#config/projects/source");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Duplicate project" }));
+    expect(window.location.hash).toBe("#config/projects/source/copy");
+    expect(await screen.findByRole("textbox", { name: /^Name/ })).toHaveProperty("value", duplicate.name);
+    expect(screen.getByText(/scripts.+not copied/i)).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: /^Agent/ })).toHaveProperty("value", agent.id);
+    expect(screen.getByRole("combobox", { name: /^Type/ })).toHaveProperty("disabled", true);
+    const connection = screen.getByRole("combobox", { name: /Review Integration/ });
+    expect(connection).toHaveProperty("value", "");
+    fireEvent.change(connection, { target: { value: reviewConnection.id } });
+    expect(screen.getByLabelText("Reviewer assignment")).toHaveProperty("value", "manual");
+    expect(screen.getByLabelText("Branches to review")).toHaveProperty("value", "");
+    const repo = await screen.findByPlaceholderText("repo-a, repo-b");
+    expect(repo).toHaveProperty("value", "");
+    fireEvent.click(screen.getByRole("button", { name: "Preview behavior" }));
+    expect(screen.getByText("Add at least one review repository")).toBeTruthy();
+    await userEvent.type(repo, "old/repo, new/repo");
+    fireEvent.click(screen.getByRole("button", { name: "Preview behavior" }));
+    expect(screen.getByText(/not used by the source project/)).toBeTruthy();
+    await userEvent.clear(repo);
+    await userEvent.type(repo, "new/repo");
+    fireEvent.click(screen.getByRole("button", { name: "Preview behavior" }));
+    expect(screen.getByText(/starts disabled/i)).toBeTruthy();
+    expect(post.mock.calls.filter(([path]) => path === "/api/admin/projects")).toHaveLength(0);
+    expect(get.mock.calls.map(([path]) => path).some((path) => path.endsWith("/access") || path.endsWith("/vendor-components"))).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Create disabled project" }));
+    await waitFor(() => expect(window.location.hash).toBe("#config/projects/created"));
+    expect(post.mock.calls.filter(([path]) => path === "/api/admin/projects")).toEqual([["/api/admin/projects", {
+      type: "review", name: duplicate.name, agentId: agent.id, enabled: false, postCloneScript: undefined, skillSources: [],
+      reviewConfig: { integrationId: reviewConnection.id, repoKeys: ["new/repo"], assignmentMode: "manual", branches: [] },
+    }, expect.objectContaining({ signal: expect.any(AbortSignal) })]]);
+    expect(put).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { "project.read": ["source"] },
+    { "project.read": ["other"], "project.create": "*" },
+  ] satisfies Array<Record<string, "*" | string[]>>)("does not open a duplicate without create and source read access", async (grants) => {
+    const get = vi.spyOn(api, "get").mockResolvedValue({ project: { ...created, id: "source" } });
+    setup(grants, {}, "#config/projects/source/copy");
+    expect(screen.queryByRole("heading", { name: "Duplicate Project" })).toBeNull();
+    if ("project.create" in grants) {
+      expect(await screen.findByText(/project is unavailable or you do not have access/)).toBeTruthy();
+    } else {
+      expect(get).not.toHaveBeenCalled();
+    }
+  });
+
+  it("opens a direct coding duplicate link with no bound ticket or repository and rejects the old ticket scope", async () => {
+    const tickets = { ...reviewConnection, id: "tickets", domainCapabilities: ["issue_tracking"] } satisfies ApiIntegration;
+    const vcs = { ...reviewConnection, id: "vcs", domainCapabilities: ["source_control"] } satisfies ApiIntegration;
+    const source: ApiProjectDetail = {
+      ...created, id: "coding", type: "coding", name: "Coding project", reactToCiFailures: true,
+      ticketSource: { integration: tickets, ticketProjectKey: "old-tickets" },
+      pushTargets: [{ integrationId: vcs.id, repoKey: "old/repo", cloneUrl: "https://example.test/old.git",
+        targetBranch: "release", role: "primary", commitOrder: 1, localPath: "." }],
+    };
+    const post = vi.spyOn(api, "post").mockResolvedValue({ project: { ...source, id: "created", enabled: false } });
+    vi.spyOn(api, "get").mockImplementation(async (path) =>
+      path.endsWith("/coding") ? { project: source } :
+        path.endsWith("/created") ? { project: { ...source, id: "created" } } : {});
+    setup({ "project.read": ["coding", "created"], "project.create": "*" }, {
+      agents: [{ ...agent, type: "coding", enabled: false }, { ...agent, id: "coder", type: "coding" }],
+      integrations: [tickets, vcs],
+    }, "#config/projects/coding/copy");
+    const ticketing = await screen.findByRole("combobox", { name: /Ticketing Integration/ });
+    const repository = screen.getByRole("combobox", { name: /VCS Integration/ });
+    const agentField = screen.getByRole("combobox", { name: /^Agent/ });
+    expect(ticketing).toHaveProperty("value", "");
+    expect(repository).toHaveProperty("value", "");
+    expect(agentField).toHaveProperty("value", "");
+    expect(screen.getByLabelText(/Clone URL/)).toHaveProperty("value", "");
+    fireEvent.change(ticketing, { target: { value: tickets.id } });
+    const ticketKey = await screen.findByPlaceholderText("PROJECT_KEY");
+    fireEvent.change(ticketKey, { target: { value: "old-tickets" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview behavior" }));
+    expect(screen.getByText(/different ticket source/i)).toBeTruthy();
+    fireEvent.change(ticketKey, { target: { value: "new-tickets" } });
+    fireEvent.change(repository, { target: { value: vcs.id } });
+    fireEvent.change(await screen.findByPlaceholderText("repo-name"), { target: { value: "new/repo" } });
+    fireEvent.change(screen.getByLabelText(/Clone URL/), { target: { value: "https://example.test/new.git" } });
+    fireEvent.change(agentField, { target: { value: "coder" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview behavior" }));
+    expect(post.mock.calls.filter(([path]) => path === "/api/admin/projects")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Create disabled project" }));
+    await waitFor(() => expect(post.mock.calls.filter(([path]) => path === "/api/admin/projects")).toEqual([["/api/admin/projects", expect.objectContaining({
+      type: "coding", enabled: false, reactToCiFailures: false, agentId: "coder",
+      ticketSource: { integrationId: tickets.id, ticketProjectKey: "new-tickets" },
+      pushTargets: [expect.objectContaining({ repoKey: "new/repo", targetBranch: "main" })],
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) })]]));
+  });
 
   it.each([true, false])("previews the review behavior, then posts once (readable: %s)", async (readable) => {
     const post = vi.spyOn(api, "post").mockResolvedValue({ project: created });

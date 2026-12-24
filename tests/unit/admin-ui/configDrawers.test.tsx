@@ -147,8 +147,16 @@ describe("Config drawers", () => {
       review: null,
     };
     const get = vi.spyOn(api, "get").mockRejectedValueOnce(new ApiError(500, "private-token"))
-      .mockResolvedValueOnce({ effectiveConfiguration: { ...effectiveConfiguration, credentials: "private-token" } });
-    render(<ProjectDrawer item={previewProject} onClose={vi.fn()} />);
+      .mockResolvedValueOnce({
+        effectiveConfiguration: { ...effectiveConfiguration, credentials: "private-token" },
+        diagnostics: [
+          { target: "ticket-source", issue: "missing" },
+          { target: "task-instructions", issue: "wrong-type", source: "agent" },
+          { target: "standing-rules", issue: "unavailable", id: "hidden-prompt" },
+        ],
+      });
+    const navigate = vi.fn();
+    render(<ProjectDrawer item={previewProject} onClose={vi.fn()} onEdit={vi.fn()} onNavigate={navigate} />);
 
     const preview = within(screen.getByRole("region", { name: "What will run" }));
     expect(preview.getByRole("status").textContent).toMatch(/loading/i);
@@ -164,6 +172,19 @@ describe("Config drawers", () => {
     expect(preview.getAllByText("Workflow settings")).toHaveLength(2);
     expect(preview.getByText("Unavailable")).toBeTruthy();
     expect(screen.queryByText("private-token")).toBeNull();
+    const diagnostics = within(screen.getByRole("region", { name: "Configuration diagnostics" }));
+    expect(diagnostics.getByText(/does not test provider connectivity/i)).toBeTruthy();
+    expect(diagnostics.getByText(/standing rules could not be checked/i)).toBeTruthy();
+    const fix = diagnostics.getByRole("link", { name: "Edit ticket source" });
+    expect(fix.getAttribute("href")).toBe("#config/projects/project%2Fpreview/edit?focus=ticket-source");
+    fireEvent.click(fix);
+    expect(navigate).toHaveBeenCalledWith({ section: "projects", mode: "edit", id: previewProject.id, focus: "ticket-source" });
+    const openAgent = diagnostics.getByRole("link", { name: "Open agent settings" });
+    expect(openAgent.getAttribute("href")).toBe("#config/agents/agent");
+    fireEvent.click(openAgent);
+    expect(navigate).toHaveBeenCalledWith({ section: "agents", mode: "detail", id: "agent" });
+    expect(diagnostics.getAllByRole("link")).toHaveLength(2);
+    expect(diagnostics.queryByText(/hidden-prompt/)).toBeNull();
   });
 
   it("shows native review without a model override or coding retry controls", async () => {
@@ -177,7 +198,9 @@ describe("Config drawers", () => {
         depth: { status: "default", source: "built_in", value: "standard" },
       },
     };
-    vi.spyOn(api, "get").mockResolvedValueOnce({ effectiveConfiguration });
+    vi.spyOn(api, "get").mockResolvedValueOnce({
+      effectiveConfiguration, diagnostics: [{ target: "review-source", issue: "missing" }],
+    });
     render(<ProjectDrawer item={project} onClose={vi.fn()} />);
 
     const preview = within(screen.getByRole("region", { name: "What will run" }));
@@ -187,6 +210,9 @@ describe("Config drawers", () => {
     expect(preview.queryByText(/Retry instructions/)).toBeNull();
     expect(screen.queryByText("hidden-agent")).toBeNull();
     expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
+    const diagnostics = within(screen.getByRole("region", { name: "Configuration diagnostics" }));
+    expect(diagnostics.getByText(/review source is not configured/i)).toBeTruthy();
+    expect(diagnostics.queryByRole("link")).toBeNull();
   });
 
   it("does not retry a denied preview or expose the denial details", async () => {

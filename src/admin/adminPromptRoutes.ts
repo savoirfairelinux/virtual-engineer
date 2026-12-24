@@ -101,6 +101,72 @@ export function registerPromptRoutes(router: Router, deps: PromptRouteDeps): voi
     writeJson(res, 200, { prompt: serializePrompt(prompt) });
   }, { permission: "prompt.read", resourceParam: "id" });
 
+  router.add("GET", "/api/admin/prompts/:id/versions", async (_req, res, params) => {
+    const store = deps.promptStore;
+    if (!requireStore(store, res, "Prompt store not available")
+      || !requireStore(store.history, res, "Prompt history not available")) return;
+    const id = params["id"] ?? "";
+    if (BUILT_IN_PROMPT_IDS.has(id) || !await store.getPrompt(id)) {
+      writeJson(res, 404, { error: "Custom prompt not found" });
+      return;
+    }
+    writeJson(res, 200, { versions: await store.history.listVersions(id) });
+  }, { permission: "prompt.read", resourceParam: "id" });
+
+  router.add("GET", "/api/admin/prompts/:id/versions/:version", async (_req, res, params) => {
+    const store = deps.promptStore;
+    if (!requireStore(store, res, "Prompt store not available")
+      || !requireStore(store.history, res, "Prompt history not available")) return;
+    const id = params["id"] ?? "";
+    const version = parseVersion(params["version"]);
+    const snapshot = version !== null && !BUILT_IN_PROMPT_IDS.has(id) && await store.getPrompt(id)
+      ? await store.history.getVersion(id, version)
+      : null;
+    if (!snapshot) { writeJson(res, 404, { error: "Prompt version not found" }); return; }
+    writeJson(res, 200, { version: snapshot });
+  }, { permission: "prompt.read", resourceParam: "id" });
+
+  router.add("POST", "/api/admin/prompts/:id/versions/:version/rollback", async (req, res, params) => {
+    const store = deps.promptStore;
+    if (!requireStore(store, res, "Prompt store not available")
+      || !requireStore(store.history, res, "Prompt history not available")) return;
+    const id = params["id"] ?? "";
+    const prompt = await store.getPrompt(id);
+    if (!prompt) { writeJson(res, 404, { error: "Prompt not found" }); return; }
+    if (getEffectivePermissions(req) && !requestCanAccessResource(req, "prompt.read", {
+      type: "prompt", id, ownerUserId: prompt.ownerUserId ?? null,
+    })) {
+      writeJson(res, 403, { error: "forbidden", permission: "prompt.read" });
+      return;
+    }
+    if (BUILT_IN_PROMPT_IDS.has(id)) {
+      writeJson(res, 409, { error: "Built-in prompts are read-only" });
+      return;
+    }
+    const version = parseVersion(params["version"]);
+    if (version === null) { writeJson(res, 404, { error: "Prompt version not found" }); return; }
+    const body = await readBody(req);
+    const expectedVersion = body?.["expectedVersion"];
+    if (body?.["confirmed"] !== true || !isVersion(expectedVersion)) {
+      writeJson(res, 400, { error: "Rollback requires explicit confirmation and the current version number" });
+      return;
+    }
+    const result = await store.history.rollback(id, version, expectedVersion);
+    if (result.status === "restored") {
+      recordAudit(deps.auditStore, req, {
+        action: "prompt.rollback", targetType: "prompt", targetId: id,
+        details: { restoredFromVersion: version, previousVersion: expectedVersion, version: result.version },
+      });
+      writeJson(res, 200, { prompt: serializePrompt(result.prompt), version: result.version });
+    } else if (result.status === "stale") {
+      writeJson(res, 409, { error: "The current prompt version changed. Reload history and review the rollback again." });
+    } else if (result.status === "not-historical") {
+      writeJson(res, 409, { error: "Choose an older prompt version to restore" });
+    } else {
+      writeJson(res, 404, { error: "Prompt version not found" });
+    }
+  }, { permission: "prompt.write", resourceParam: "id" });
+
   router.add("PUT", "/api/admin/prompts/:id", async (req, res, params) => {
     if (!requireStore(deps.promptStore, res, "Prompt store not available")) return;
     const promptId = params["id"] ?? "";
@@ -120,13 +186,21 @@ export function registerPromptRoutes(router: Router, deps: PromptRouteDeps): voi
       return;
     }
     const newContent = body["content"];
-    const prompt = await deps.promptStore.upsertPrompt(promptId, newContent);
-    log.warn(
-      { promptId, prevLength: existing.content.length, newLength: newContent.length },
-      "prompt updated via admin API"
-    );
-    recordAudit(deps.auditStore, req, { action: "prompt.update", targetType: "prompt", targetId: promptId, details: { label: existing.label } });
-    writeJson(res, 200, { prompt: serializePrompt(prompt) });
+    const history = deps.promptStore.history;
+    if (!requireStore(history, res, "Prompt history not available")) return;
+    const saved = await history.updateContent(promptId, newContent);
+    if (!saved) { writeJson(res, 404, { error: "Prompt not found" }); return; }
+    if (saved.changed) {
+      log.warn(
+        { promptId, prevLength: existing.content.length, newLength: newContent.length },
+        "prompt updated via admin API"
+      );
+      recordAudit(deps.auditStore, req, {
+        action: "prompt.update", targetType: "prompt", targetId: promptId,
+        details: { label: saved.prompt.label, version: saved.version },
+      });
+    }
+    writeJson(res, 200, { prompt: serializePrompt(saved.prompt) });
   }, { permission: "prompt.write", resourceParam: "id" });
 
   router.add("DELETE", "/api/admin/prompts/:id", async (req, res, params) => {
@@ -151,6 +225,16 @@ export function registerPromptRoutes(router: Router, deps: PromptRouteDeps): voi
 
 function isPromptType(value: unknown): value is PromptType {
   return value === "system" || value === "instructions";
+}
+
+function isVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function parseVersion(value: string | undefined): number | null {
+  if (!value || !/^[1-9]\d*$/.test(value)) return null;
+  const version = Number(value);
+  return isVersion(version) ? version : null;
 }
 
 /** Serialize a Prompt to the admin API response shape. */

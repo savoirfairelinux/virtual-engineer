@@ -1557,7 +1557,29 @@ export interface Prompt {
   updatedAt: Date;
 }
 
+export interface PromptVersionSummary {
+  readonly version: number;
+  readonly source: "baseline" | "create" | "update" | "rollback";
+  readonly createdAt: Date;
+  readonly restoredFromVersion: number | null;
+}
+
+export interface PromptVersion extends PromptVersionSummary {
+  readonly content: string;
+}
+
+export interface PromptHistoryStore {
+  listVersions(id: string): Promise<PromptVersionSummary[]>;
+  getVersion(id: string, version: number): Promise<PromptVersion | null>;
+  updateContent(id: string, content: string): Promise<{ readonly prompt: Prompt; readonly version: number; readonly changed: boolean } | null>;
+  rollback(id: string, version: number, expectedVersion: number): Promise<
+    | { readonly status: "restored"; readonly prompt: Prompt; readonly version: number }
+    | { readonly status: "not-found" | "stale" | "not-historical" }
+  >;
+}
+
 export interface PromptStore {
+  readonly history?: PromptHistoryStore;
   getPrompts(): Promise<Prompt[]>;
   getPrompt(id: string): Promise<Prompt | null>;
   upsertPrompt(id: string, content: string): Promise<Prompt>;

@@ -6,6 +6,9 @@ import type {
 import { ApiError, api } from "../../api.ts";
 import { DetailRow, DetailSection } from "../../components/Drawer.tsx";
 import { ProjectTaskInstructions } from "./ProjectTaskInstructions.tsx";
+import { ProjectConfigurationDiagnostics } from "./ProjectConfigurationDiagnostics.tsx";
+import type { ConfigRoute } from "./configRouting.ts";
+import type { ProjectSettingFocus } from "./projectSettingFocus.ts";
 
 const SOURCE_LABELS = {
   agent: "Agent",
@@ -76,12 +79,14 @@ function PreviewRows({ config }: { readonly config: Configuration }): JSX.Elemen
 
 type PreviewState =
   | { readonly status: "loading" | "unavailable" | "error" }
-  | { readonly status: "ready"; readonly config: Configuration };
+  | { readonly status: "ready"; readonly config: Configuration; readonly diagnostics: EffectiveProjectConfigurationResponse["diagnostics"] };
 
-export function EffectiveProjectConfiguration({ projectId, updatedAt, onChanged }: {
+export function EffectiveProjectConfiguration({ projectId, updatedAt, onChanged, editSetting, onNavigate }: {
   readonly projectId: string;
   readonly updatedAt?: string | undefined;
   readonly onChanged?: (() => void) | undefined;
+  readonly editSetting: (setting: ProjectSettingFocus, label: string) => JSX.Element | null;
+  readonly onNavigate: ((route: ConfigRoute) => void) | undefined;
 }): JSX.Element {
   const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -92,10 +97,10 @@ export function EffectiveProjectConfiguration({ projectId, updatedAt, onChanged 
     const request = new AbortController();
     void api.get<EffectiveProjectConfigurationResponse>(
       `/api/admin/projects/${encodeURIComponent(projectId)}/effective-configuration`, { signal: request.signal },
-    ).then(({ effectiveConfiguration }) => {
+    ).then(({ effectiveConfiguration, diagnostics }) => {
       if (request.signal.aborted) return;
       setPreview(effectiveConfiguration?.projectId === projectId
-        ? { status: "ready", config: effectiveConfiguration }
+        ? { status: "ready", config: effectiveConfiguration, diagnostics }
         : { status: "error" });
     }).catch((error: unknown) => {
       if (request.signal.aborted) return;
@@ -106,30 +111,40 @@ export function EffectiveProjectConfiguration({ projectId, updatedAt, onChanged 
   }, [projectId, updatedAt, attempt]);
 
   return (
-    <section className="project-effective-preview" aria-labelledby={headingId}>
-      <h2 id={headingId} ref={headingRef} tabIndex={-1}>What will run</h2>
-      <p>Based on saved settings. Dependencies that can’t be resolved or viewed are marked unavailable.</p>
-      {preview.status === "loading" && <p role="status">Loading execution preview…</p>}
-      {preview.status === "unavailable" && <p role="status" aria-label="Preview unavailable">Execution preview unavailable.</p>}
-      {preview.status === "error" && (
-        <>
-          <p role="alert">Could not load the execution preview.</p>
-          <button type="button" className="btn ghost" onClick={() => {
-            headingRef.current?.focus();
-            setPreview({ status: "loading" });
-            setAttempt((current) => current + 1);
-          }}>Retry preview</button>
-        </>
+    <>
+      <section className="project-effective-preview" aria-labelledby={headingId}>
+        <h2 id={headingId} ref={headingRef} tabIndex={-1}>What will run</h2>
+        <p>Based on saved settings. Dependencies that can’t be resolved or viewed are marked unavailable.</p>
+        {preview.status === "loading" && <p role="status">Loading execution preview…</p>}
+        {preview.status === "unavailable" && <p role="status" aria-label="Preview unavailable">Execution preview unavailable.</p>}
+        {preview.status === "error" && (
+          <>
+            <p role="alert">Could not load the execution preview.</p>
+            <button type="button" className="btn ghost" onClick={() => {
+              headingRef.current?.focus();
+              setPreview({ status: "loading" });
+              setAttempt((current) => current + 1);
+            }}>Retry preview</button>
+          </>
+        )}
+        {preview.status === "ready" && (
+          <>
+            <PreviewRows config={preview.config} />
+            <ProjectTaskInstructions projectId={projectId} onChanged={() => {
+              setAttempt((current) => current + 1);
+              onChanged?.();
+            }} />
+          </>
+        )}
+      </section>
+      {preview.status === "ready" && Array.isArray(preview.diagnostics) && (
+        <ProjectConfigurationDiagnostics
+          diagnostics={preview.diagnostics}
+          agentId={preview.config.agent.status === "resolved" ? preview.config.agent.value.id : undefined}
+          editSetting={editSetting}
+          onNavigate={onNavigate}
+        />
       )}
-      {preview.status === "ready" && (
-        <>
-          <PreviewRows config={preview.config} />
-          <ProjectTaskInstructions projectId={projectId} onChanged={() => {
-            setAttempt((current) => current + 1);
-            onChanged?.();
-          }} />
-        </>
-      )}
-    </section>
+    </>
   );
 }

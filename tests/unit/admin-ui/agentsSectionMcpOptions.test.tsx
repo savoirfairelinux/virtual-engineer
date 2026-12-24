@@ -139,7 +139,7 @@ describe("AgentsSection", () => {
       fireEvent.change(screen.getByRole("combobox", { name: /^Instructions Prompt/ }), { target: { value: "instructions" } });
       fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
       await waitFor(() => expect(window.location.hash).toBe("#config/agents"));
-      expect((await screen.findByRole("status")).textContent).toBe("Agent saved to the library. No projects were changed.");
+      expect((await screen.findByText("Agent saved to the library. No projects were changed.")).getAttribute("role")).toBe("status");
       if (projectAccess) {
         fireEvent.click(screen.getByRole("button", { name: "Go to projects" }));
         expect(window.location.hash).toBe("#config/projects");

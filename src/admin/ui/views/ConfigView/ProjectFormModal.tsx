@@ -7,6 +7,7 @@ import { ApiError, api } from "../../api.ts";
 import type { ApiAgent, ApiIntegration, ApiProjectDetail, ReviewAssignmentMode } from "../../types.ts";
 import { ProjectSkillSourcesField, buildSkillSourcesPayload, skillSourceToRow, supportsSkillSources, type SkillSource, type SkillSourceRow } from "./ProjectSkillSourcesField.tsx";
 import { RepositoryKeyField, RepositoryKeysField, TargetBranchField, TicketProjectKeyField } from "./ProjectFormFields.tsx";
+import { duplicateScopeError, PROJECT_STARTERS, type DuplicateProjectDraft } from "./projectSetupDraft.ts";
 import {
   VENDOR_ORIGIN_LABELS,
   VENDOR_ORIGIN_TONES,
@@ -41,6 +42,7 @@ interface Props {
   integrations: ApiIntegration[];
   project?: ProjectFormProject;
   focusSetting?: ProjectSettingFocus | undefined;
+  readonly duplicate?: DuplicateProjectDraft | undefined;
   onClose: () => void;
   onSaved: (created?: ApiProjectDetail) => void;
   onOpenAgents?: () => void;
@@ -157,7 +159,7 @@ async function putProjectConfiguration(
 }
 
 export function ProjectFormModal({
-  agents, integrations, project, focusSetting, onClose, onSaved, onOpenAgents, onOpenIntegrations, onDraftChange,
+  agents, integrations, project, focusSetting, duplicate, onClose, onSaved, onOpenAgents, onOpenIntegrations, onDraftChange,
   onCreateAgent, onCreateConnection, creatableCapabilities = [],
 }: Props): JSX.Element {
   const isEditMode = project !== undefined;
@@ -170,12 +172,12 @@ export function ProjectFormModal({
     });
     return () => cancelAnimationFrame(frame);
   }, [focusSetting, isEditMode]);
-  const [projectType, setProjectType] = useState<ApiAgent["type"] | "">(project?.type ?? "");
+  const [projectType, setProjectType] = useState<ApiAgent["type"] | "">(project?.type ?? duplicate?.type ?? "");
   const [previewing, setPreviewing] = useState(false);
   const previewHeading = useRef<HTMLHeadingElement>(null);
   const previewHeadingId = useId();
-  const [name, setName] = useState("");
-  const [agentId, setAgentId] = useState("");
+  const [name, setName] = useState(duplicate?.name ?? "");
+  const [agentId, setAgentId] = useState(duplicate?.agentId ?? "");
   const [postCloneScript, setPostCloneScript] = useState("");
   const [skillSourceRows, setSkillSourceRows] = useState<SkillSourceRow[]>([]);
   const [gerritTopicOverride, setGerritTopicOverride] = useState("");
@@ -331,6 +333,15 @@ export function ProjectFormModal({
     setSkillSourceRows([]);
     setSaveCheckSources([]);
     return true;
+  };
+
+  const chooseProjectType = (nextType: string): void => {
+    if ((nextType !== "coding" && nextType !== "review") || nextType === projectType) return;
+    if (!clearSkillSourcesForAgentChange()) return;
+    setProjectType(nextType);
+    setAgentId("");
+    setError(null);
+    onDraftChange?.();
   };
 
   const updatePushTargetIntegration = (idx: number, integrationId: string) => {
@@ -537,13 +548,19 @@ export function ProjectFormModal({
     if (projectType === "coding") {
       if (!ticketingIntegrations.some((i) => i.id === ticketSource.integrationId)) return "Select a ticketing integration";
       if (!ticketSource.ticketProjectKey.trim()) return "Ticket project key is required";
+    } else {
+      if (!reviewIntegrations.some((i) => i.id === reviewIntegrationId)) return "Select a review integration";
+      if (reviewRepoKeys.length === 0) return "Add at least one review repository";
+    }
+    if (duplicate) {
+      const conflict = duplicateScopeError(duplicate, ticketSource, reviewIntegrationId, reviewRepoKeys);
+      if (conflict) return conflict;
+    }
+    if (projectType === "coding") {
       if (pushTargets.length === 0) return "Add at least one repository";
       const incomplete = pushTargets.findIndex((t) => !vcsIntegrations.some((i) => i.id === t.integrationId)
         || !t.repoKey.trim() || !t.cloneUrl.trim() || !t.targetBranch.trim());
       if (incomplete >= 0) return `Repository #${incomplete + 1} needs a connection, repository key, clone URL, and target branch`;
-    } else {
-      if (!reviewIntegrations.some((i) => i.id === reviewIntegrationId)) return "Select a review integration";
-      if (reviewRepoKeys.length === 0) return "Add at least one review repository";
     }
     if (!currentAgents.some((agent) => agent.id === agentId)) return `Select an enabled ${projectType} agent`;
     return null;
@@ -598,7 +615,10 @@ export function ProjectFormModal({
           useFullTicketUrlInCommits,
           postReviewLinkToTicket,
           reactToCiFailures,
-          ticketSource: { integrationId: ticketSource.integrationId, ticketProjectKey: ticketSource.ticketProjectKey },
+          ticketSource: {
+            integrationId: ticketSource.integrationId,
+            ticketProjectKey: duplicate ? ticketSource.ticketProjectKey.trim() : ticketSource.ticketProjectKey,
+          },
           pushTargets: pushTargets.map((t) => ({
             integrationId: t.integrationId,
             repoKey: t.repoKey,
@@ -622,7 +642,9 @@ export function ProjectFormModal({
           }
         } else {
           // Created in one request so a failure rolls the project back instead of leaving it half-configured.
-          const response = await api.post<{ project: ApiProjectDetail }>("/api/admin/projects", { ...payload, vendorComponents: vendorComponentsPayload }, { signal: abort.signal });
+          const response = await api.post<{ project: ApiProjectDetail }>("/api/admin/projects", {
+            ...payload, vendorComponents: vendorComponentsPayload, ...(duplicate ? { enabled: false } : {}),
+          }, { signal: abort.signal });
           created = response.project;
         }
       } else {
@@ -646,7 +668,9 @@ export function ProjectFormModal({
           const saved = await putProjectConfiguration(`/api/admin/projects/${project.id}`, payload, abort.signal);
           if (!saved) { setSaveCheckSources([]); return; }
         } else {
-          const response = await api.post<{ project: ApiProjectDetail }>("/api/admin/projects", payload, { signal: abort.signal });
+          const response = await api.post<{ project: ApiProjectDetail }>("/api/admin/projects", {
+            ...payload, ...(duplicate ? { enabled: false } : {}),
+          }, { signal: abort.signal });
           created = response.project;
         }
       }
@@ -710,32 +734,37 @@ export function ProjectFormModal({
   </>;
 
   return (
-    <Modal title={isEditMode ? "Edit Project" : "New Project"} onClose={saving && !isEditMode ? () => undefined : onClose} width={640}>
+    <Modal title={isEditMode ? "Edit Project" : duplicate ? "Duplicate Project" : "New Project"} onClose={saving && !isEditMode ? () => undefined : onClose} width={640}>
       <span hidden ref={focusAnchor} />
       <FormRow>
         <div hidden={previewing}>
         <FormRow>
+        {duplicate && (
+          <div>
+            <p>This draft keeps the project type and suggests a name. If the original agent is available, it selects the same agent without copying its settings.</p>
+            <p>Choose the connections and scope again. Credentials, access grants, private overrides, scripts, skill sources, and other advanced settings are not copied.</p>
+          </div>
+        )}
+        {!isEditMode && !duplicate && !projectType && (
+          <div role="group" aria-label="Project starter templates">
+            <button type="button" className="btn" onClick={() => chooseProjectType("coding")}>{PROJECT_STARTERS.coding.label}</button>{" "}
+            <button type="button" className="btn" onClick={() => chooseProjectType("review")}>{PROJECT_STARTERS.review.label}</button>
+          </div>
+        )}
         <Field label="Type" required hint={isEditMode ? "Project type cannot be changed after creation" : "Choose what this project will do."}>
           <FieldSelect
             data-tour="project-form-type"
             data-config-ignore-dirty
             value={projectType}
-            disabled={isEditMode}
-            onChange={(e) => {
-              const nextType = e.target.value;
-              if ((nextType !== "coding" && nextType !== "review") || nextType === projectType) return;
-              if (!clearSkillSourcesForAgentChange()) return;
-              setProjectType(nextType);
-              setAgentId("");
-              setError(null);
-              onDraftChange?.();
-            }}
+            disabled={isEditMode || duplicate !== undefined}
+            onChange={(e) => chooseProjectType(e.target.value)}
           >
             {!isEditMode && <option value="" disabled>— choose a purpose —</option>}
             <option value="coding">{isEditMode ? "Coding — ticket-driven code generation" : "Implement tickets"}</option>
             <option value="review">{isEditMode ? "Review — automated code review" : "Review code changes"}</option>
           </FieldSelect>
         </Field>
+        {!isEditMode && !duplicate && projectType && <p>{PROJECT_STARTERS[projectType].description}</p>}
         <Field label="Name" required>
           <FieldInput data-tour="project-form-name" value={name} placeholder="My project" onChange={(e) => setName(e.target.value)} />
         </Field>
@@ -1179,7 +1208,7 @@ export function ProjectFormModal({
             <h2 id={previewHeadingId} ref={previewHeading} tabIndex={-1}>Behavior preview</h2>
             <p>{name.trim()} uses {selectedAgent?.name ?? agentId} to {projectType === "coding" ? "implement tickets" : "review code changes"}.</p>
             {projectType === "coding" ? <>
-              <p>VE polls {integrationName(ticketSource.integrationId)} for assigned tickets in {ticketSource.ticketProjectKey} and proposes changes in:</p>
+              <p>{duplicate && "When enabled, "}VE polls {integrationName(ticketSource.integrationId)} for assigned tickets in {ticketSource.ticketProjectKey} and proposes changes in:</p>
               <ul>{pushTargets.map((target) => (
                 <li key={target.localPath}>{target.repoKey} on {target.targetBranch} via {integrationName(target.integrationId)}</li>
               ))}</ul>
@@ -1188,14 +1217,14 @@ export function ProjectFormModal({
               {useFullTicketUrlInCommits && <p>Commit footers include the full ticket URL.</p>}
               {showGerritTopic && gerritTopicOverride.trim() && <p>VE uses the Gerrit topic {gerritTopicOverride.trim()}.</p>}
             </> : <>
-              <p>VE watches {reviewRepoKeys.join(", ")} via {integrationName(reviewIntegrationId)} on {reviewBranches.length ? `these branches: ${reviewBranches.join(", ")}` : "all branches"}.</p>
+              <p>{duplicate && "When enabled, "}VE watches {reviewRepoKeys.join(", ")} via {integrationName(reviewIntegrationId)} on {reviewBranches.length ? `these branches: ${reviewBranches.join(", ")}` : "all branches"}.</p>
               <p>{reviewAssignmentMode === "automatic"
                 ? "VE is added as a reviewer on each new revision."
                 : "VE starts reviewing when it is added as a reviewer."}</p>
             </>}
             {postCloneScript && <p>VE runs your post-clone script before the agent starts.</p>}
             {skillSourceRows.length > 0 && <p>VE checks and stages the configured additional skills.</p>}
-            <p>The project starts enabled. Connections and agents saved during setup are separate resources.</p>
+            <p>{duplicate ? "The project starts disabled. Enable it separately when you are ready to run it." : "The project starts enabled."} Connections and agents saved during setup are separate resources.</p>
           </section>
         )}
 
@@ -1242,7 +1271,7 @@ export function ProjectFormModal({
           }}>Back to setup</button>}
           {isEditMode || previewing
             ? <button className="btn primary" data-tour="project-form-actions" onClick={handleSave} disabled={saving}>
-                {saving ? "Saving…" : (isEditMode ? "Save changes" : "Create project")}
+                {saving ? "Saving…" : isEditMode ? "Save changes" : duplicate ? "Create disabled project" : "Create project"}
               </button>
             : <button className="btn primary" data-tour="project-form-actions" onClick={showPreview} disabled={!projectType}>Preview behavior</button>}
         </FormActions>
