@@ -59,11 +59,15 @@ export const SYSTEM_EVIDENCE_TOOLS = [
 ];
 
 /**
- * Sandbox-local server over the system workspace, registered like the review code tools;
- * null when the workspace carries no system index (system context off).
+ * Sandbox-local server over the system workspace, registered like the review code tools. Only the
+ * host enables it (`REVIEW_SYSTEM_CONTEXT=1`, set once it wrote the index): a `system.json`
+ * committed in the reviewed repository alone never turns it on.
  */
-export function buildSystemMcpServer(workspaceRoot: string): LocalMcpServer | null {
-  if (!existsSync(join(workspaceRoot, SYSTEM_INDEX_RELATIVE_PATH))) return null;
+export function buildSystemMcpServer(
+  workspaceRoot: string,
+  enabled = process.env['REVIEW_SYSTEM_CONTEXT'] === '1',
+): LocalMcpServer | null {
+  if (!enabled || !existsSync(join(workspaceRoot, SYSTEM_INDEX_RELATIVE_PATH))) return null;
   return {
     name: SYSTEM_SERVER_NAME,
     description: 'Read-only evidence across the repositories of the reviewed system',

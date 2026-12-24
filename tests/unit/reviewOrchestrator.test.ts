@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   ReviewOrchestrator,
@@ -1805,7 +1808,9 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
       assignmentMode: "manual" as const,
       systemContext: { enabled: true, include: ["team/inc"], exclude: ["other"] },
     }));
-    const { runner } = makeWorkspaceRunner();
+    const { runner, handle } = makeWorkspaceRunner();
+    handle.hostWorkspacePath = await mkdtemp(join(tmpdir(), "ve-review-system-"));
+    await mkdir(join(handle.hostWorkspacePath, "ve-review-context/team/inc"), { recursive: true });
     const execGitInVolume = vi.fn(async (_handle: unknown, _args: string[], subPath?: string) => {
       if (subPath === "ve-review-context/team/inc") return "true\n\n0123456789abcdef0123456789abcdef01234567\n";
       throw new Error("not a directory");
@@ -1827,6 +1832,8 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     expect(prompt).toContain("## System context");
     expect(prompt).toContain("`ve-review-context/SYSTEM.md`");
     expect(prompt).toContain("never comment on files under `ve-review-context/`");
+    expect(runner.runReviewInDocker.mock.calls[0]?.[1]).toMatchObject({ systemContext: true });
+    await rm(handle.hostWorkspacePath, { recursive: true, force: true });
     const savedCycle = (mocks.store.saveAgentCycle as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[2] as { agentEvents: Array<{ type: string; data: unknown }> };
     const prepared = savedCycle.agentEvents.find((event) => event.type === "review.context_prepared");
     expect(prepared?.data).toMatchObject({

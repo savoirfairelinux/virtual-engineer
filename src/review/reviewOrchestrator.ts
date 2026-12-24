@@ -1023,6 +1023,7 @@ export class ReviewOrchestrator {
         // System context is prepared once on the seed workspace; deep-review forks copy it.
         let systemPromptSection = "";
         let preparedSystemMap: SystemMap | undefined;
+        let systemIndexWritten = false;
         const buildPassPrompt = (instructionsPrompt: string, context: DeepStageRequest["context"]): ReturnType<typeof buildReviewPrompt> =>
           buildReviewPrompt({
             details,
@@ -1106,6 +1107,7 @@ export class ReviewOrchestrator {
               : {}),
             ...(mcpServers.length > 0 ? { mcpServers } : {}),
             ...(reviewCodeTools.length > 0 ? { reviewCodeTools } : {}),
+            ...(systemIndexWritten ? { systemContext: true } : {}),
           }, {
             onStderrChunk: (chunk: string) => {
               stderrLineBuffer.partial += chunk;
@@ -1166,6 +1168,7 @@ export class ReviewOrchestrator {
                 details,
                 plan: systemContext,
                 execGit: this.deps.workspaceRunner.execGitInVolume?.bind(this.deps.workspaceRunner),
+                fetchRef: this.deps.workspaceRunner.fetchRefInVolume?.bind(this.deps.workspaceRunner),
                 signal: deadlineController.signal,
               }),
               deadlineController.signal,
@@ -1175,6 +1178,7 @@ export class ReviewOrchestrator {
             if (prepared.map.missing.length > 0) log.warn({ missing: prepared.map.missing }, "system context repositories unavailable");
             systemPromptSection = prepared.promptSection;
             preparedSystemMap = prepared.map;
+            systemIndexWritten = prepared.indexWritten;
           }
 
           // Review agents cannot run Git: hand them the recent history instead.
@@ -1268,7 +1272,13 @@ export class ReviewOrchestrator {
           }
           if (preparedSystemMap !== undefined && rawOutput !== "") {
             // The seed is destroyed below, so the cited files are read now.
-            citationSources = await loadCitationSources(rawOutput, preparedSystemMap, handle.hostWorkspacePath)
+            let messages: string[] = [];
+            try {
+              messages = (deepResult ?? parseReviewResult(rawOutput, this.deps.reviewProvider.kind)).comments.map((comment) => comment.message);
+            } catch {
+              // Unparseable output fails below; the raw text is still scanned.
+            }
+            citationSources = await loadCitationSources([rawOutput, ...messages], preparedSystemMap, handle.hostWorkspacePath)
               .catch((err: unknown) => {
                 log.warn({ err, taskId }, "failed to read the files cited by the review");
                 return undefined;
@@ -1602,6 +1612,7 @@ export class ReviewOrchestrator {
           score: result.score,
           ...(cleanMerge ? { agentSkipped: "clean_merge" } : {}),
           ...(reviewPublicationId !== undefined ? { reviewPublicationId } : {}),
+          ...(activePrior.length > 0 ? { reassessedFindingIds: activePrior.map((comment) => comment.id) } : {}),
           ...deepMetadata,
         },
       };

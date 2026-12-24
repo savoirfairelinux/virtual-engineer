@@ -1,8 +1,8 @@
-import { readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import type { InlineReviewComment } from "../../interfaces.js";
 import { CITED_CODE_HEADING } from "../commentHash.js";
 import { escapeRegExp, SYSTEM_CONTEXT_DIR, type SystemMap } from "./registry.js";
+import { readContainedText } from "./safeFs.js";
 
 /** A `<repo key>/<path>:<line>[-<end>]` reference to a file of a system repository. */
 export interface SystemCitation {
@@ -50,7 +50,7 @@ function citationPattern(keys: readonly string[]): RegExp | null {
   if (keys.length === 0) return null;
   const alternatives = [...keys].sort((a, b) => b.length - a.length).map(escapeRegExp).join("|");
   return new RegExp(
-    `(?<![\\w./-])(?:${escapeRegExp(SYSTEM_CONTEXT_DIR)}/)?(${alternatives})/([\\w./{}@+-]*[\\w}])` +
+    `(?<![\\w./-])(?:${escapeRegExp(SYSTEM_CONTEXT_DIR)}/)?(${alternatives})/([\\w./{}@%+-]*[\\w}])` +
       `:(\\d+)(?:\\s*[-–]\\s*(\\d+))?`,
     "g",
   );
@@ -80,32 +80,24 @@ function citedRepos(map: SystemMap, root: string): CitedRepo[] {
   ];
 }
 
-function insideDir(dir: string, path: string): boolean {
-  const rel = relative(dir, path);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-}
-
 /**
- * Read the files the agent cited in its raw output while the workspace still exists. The raw
- * output is scanned as text, so this does not depend on how the provider formats its result.
+ * Read the files the agent cited while the workspace still exists. `texts` are the raw output,
+ * scanned whatever the provider's format, and the decoded comment messages: a citation right after
+ * an escaped newline in serialized JSON (`\ns/repo/file:4`) is only recognizable once decoded.
+ * Reads stay inside each checkout and never follow a link out of it.
  */
-export async function loadCitationSources(rawOutput: string, map: SystemMap, root: string): Promise<CitationSources> {
+export async function loadCitationSources(texts: readonly string[], map: SystemMap, root: string): Promise<CitationSources> {
   const repos = citedRepos(map, root);
   const files = new Map<string, string[] | null>();
-  for (const citation of findSystemCitations(rawOutput, repos.map((repo) => repo.key))) {
+  const keys = repos.map((repo) => repo.key);
+  for (const citation of texts.flatMap((text) => findSystemCitations(text, keys))) {
     const key = sourceKey(citation.repo, citation.path);
     if (files.has(key)) continue;
     if (files.size >= MAX_CITED_FILES) break;
     const repo = repos.find((candidate) => candidate.key === citation.repo);
     if (repo === undefined) continue;
-    const path = resolve(repo.dir, citation.path);
-    if (!insideDir(repo.dir, path)) continue;
-    try {
-      const info = await stat(path);
-      files.set(key, info.isFile() && info.size <= MAX_FILE_BYTES ? (await readFile(path, "utf8")).split("\n") : null);
-    } catch {
-      files.set(key, null);
-    }
+    const text = await readContainedText(repo.dir, citation.path, MAX_FILE_BYTES);
+    files.set(key, text === null ? null : text.split("\n"));
   }
   return { repos, files };
 }

@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-import { readFileSync } from 'fs';
-import { join } from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -9,18 +7,17 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   listSystemFiles,
-  parseSystemIndex,
+  loadSystemIndex,
   peers,
   repoInfo,
   type RepoFiles,
-  SYSTEM_INDEX_RELATIVE_PATH,
   whoUses,
 } from './systemEvidence.js';
 import { SYSTEM_EVIDENCE_TOOLS } from './mcpSystem.js';
 
 async function main(): Promise<void> {
   const workspaceRoot = process.env['VE_SYSTEM_WORKSPACE']?.trim() || process.cwd();
-  const index = parseSystemIndex(readFileSync(join(workspaceRoot, SYSTEM_INDEX_RELATIVE_PATH), 'utf8'));
+  const index = loadSystemIndex(workspaceRoot);
   let files: RepoFiles[] | undefined;
   const systemFiles = (): RepoFiles[] => (files ??= listSystemFiles(workspaceRoot, index));
 

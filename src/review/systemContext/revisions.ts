@@ -8,10 +8,12 @@
  * BitBake `SRC_URI`/`SRCREV`. Submodule pins are checked out when the commit can be fetched,
  * and each pinned commit is checked against the repository's branch.
  */
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WorkspaceHandle } from "../../interfaces.js";
-import { listTextFiles } from "./registry.js";
+import { listTextFiles, resolveMemberReference } from "./registry.js";
+import { readBoundedText } from "./safeFs.js";
+
+const MAX_PIN_FILE_BYTES = 1024 * 1024;
 
 /** Commits of a branch searched for a pinned commit. */
 export const PIN_HISTORY_DEPTH = 200;
@@ -19,6 +21,8 @@ const MAX_BRANCH_LOOKUPS_IN_FLIGHT = 6;
 
 export type ListRepositoryBranches = (repoKey: string) => Promise<readonly string[]>;
 export type ExecGit = (handle: WorkspaceHandle, args: string[], subPath?: string, signal?: AbortSignal) => Promise<string>;
+/** Fetch `ref` of a member into its clone's `FETCH_HEAD` with the clone credentials. */
+export type FetchMemberRef = (repo: string, ref: string, depth: number) => Promise<void>;
 
 export interface BranchChoice {
   /** Branch to clone, empty for the remote default branch. */
@@ -83,13 +87,6 @@ export interface RevisionPin {
   checkedOut?: boolean | undefined;
 }
 
-/** Repository of the system a URL or manifest project name designates. */
-export function memberForReference(reference: string, members: readonly string[]): string | undefined {
-  const name = reference.replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).pop() ?? "";
-  if (name === "") return undefined;
-  return members.find((member) => member.toLowerCase().endsWith(`/${name.toLowerCase()}`) || member.toLowerCase() === name.toLowerCase());
-}
-
 /** `path` → `url` of each `.gitmodules` entry. */
 export function parseGitmodules(text: string): Array<{ path: string; url: string }> {
   const modules: Array<{ path: string; url: string }> = [];
@@ -135,16 +132,27 @@ export function parseManifestPins(text: string): Array<{ name: string; revision:
   return pins;
 }
 
-/** `branch=` and `SRCREV` of recipes fetching a system repository. */
+/**
+ * `branch=` and `SRCREV` of recipes fetching a system repository. A source takes the `SRCREV_<name>`
+ * of its `;name=` parameter (`default` when absent, which plain `SRCREV` also sets), never another
+ * source's revision.
+ */
 export function parseBitbakePins(text: string): Array<{ reference: string; revision: string; branch?: string; line: number }> {
   const lines = text.split("\n");
   const pins: Array<{ reference: string; revision: string; branch?: string; line: number }> = [];
-  const srcrev = lines.map((line, index) => ({ m: /^\s*SRCREV(?:_[A-Za-z0-9_-]+|:[A-Za-z0-9_-]+)?\s*\??=\s*"([0-9a-f]{40}|\$\{AUTOREV\})"/.exec(line), index }))
-    .find((entry) => entry.m !== null);
+  const srcrevs = new Map<string, string>();
+  for (const line of lines) {
+    const m = /^\s*SRCREV(?:_([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)|:[A-Za-z0-9_-]+)?\s*\??=\s*"([0-9a-f]{40}|\$\{AUTOREV\})"/.exec(line);
+    if (m === null || m[2] === undefined) continue;
+    const name = m[1] ?? "default";
+    if (!srcrevs.has(name)) srcrevs.set(name, m[2]);
+  }
   lines.forEach((line, index) => {
     for (const m of line.matchAll(/git:\/\/([^\s;"]+)((?:;[^\s"\\]*)*)/g)) {
-      const branch = /;branch=([^;\s"]+)/.exec(m[2] ?? "")?.[1];
-      const revision = srcrev?.m?.[1] ?? branch;
+      const params = m[2] ?? "";
+      const branch = /;branch=([^;\s"]+)/.exec(params)?.[1];
+      const name = /;name=([^;\s"]+)/.exec(params)?.[1] ?? "default";
+      const revision = srcrevs.get(name) ?? branch;
       if (revision === undefined) continue;
       pins.push({ reference: m[1] ?? "", revision, ...(branch !== undefined && revision !== branch ? { branch } : {}), line: index + 1 });
     }
@@ -180,15 +188,11 @@ export async function readRevisionPins(input: {
   const reviewedDir = input.repos.find((repo) => repo.key === input.reviewed)?.dir;
 
   if (reviewedDir !== undefined && input.execGit !== undefined) {
-    let modules: Array<{ path: string; url: string }> = [];
-    try {
-      modules = parseGitmodules(await readFile(join(reviewedDir, ".gitmodules"), "utf8"));
-    } catch {
-      // No submodules.
-    }
+    const gitmodules = await readBoundedText(join(reviewedDir, ".gitmodules"), MAX_PIN_FILE_BYTES);
+    const modules = gitmodules === null ? [] : parseGitmodules(gitmodules);
     const moved = movedSubmodules(input.changedFiles);
     for (const module of modules) {
-      const repo = memberForReference(module.url, keys);
+      const repo = resolveMemberReference(module.url, keys);
       if (repo === undefined || repo === input.reviewed) continue;
       try {
         const entry = (await input.execGit(input.handle, ["ls-tree", "HEAD", "--", module.path], undefined, input.signal)).trim();
@@ -209,21 +213,17 @@ export async function readRevisionPins(input: {
       const manifest = manifests.files.has(path);
       const recipe = /\.(?:bb|bbappend|inc)$/.test(path);
       if (!manifest && !recipe) continue;
-      let text: string;
-      try {
-        text = await readFile(join(repo.dir, path), "utf8");
-      } catch {
-        continue;
-      }
+      const text = await readBoundedText(join(repo.dir, path), MAX_PIN_FILE_BYTES);
+      if (text === null) continue;
       if (manifest) {
         for (const pin of parseManifestPins(text)) {
-          const target = memberForReference(pin.name, keys);
+          const target = resolveMemberReference(pin.name, keys);
           if (target === undefined || target === repo.key || (!manifests.specific && target !== input.reviewed)) continue;
           pins.push({ repo: target, revision: pin.revision, kind: "manifest", by: repo.key, path, line: pin.line });
         }
       } else {
         for (const pin of parseBitbakePins(text)) {
-          const target = memberForReference(pin.reference, keys);
+          const target = resolveMemberReference(pin.reference, keys);
           if (target !== undefined && target !== repo.key) {
             pins.push({ repo: target, revision: pin.revision, branch: pin.branch, kind: "bitbake", by: repo.key, path, line: pin.line });
           }
@@ -251,7 +251,7 @@ export function relevantManifests(xmlFiles: readonly string[], targetBranch: str
   return defaults.length > 0 ? { files: new Set(defaults), specific: true } : { files: new Set(xmlFiles), specific: false };
 }
 
-async function gitSucceeds(run: () => Promise<string>, signal?: AbortSignal): Promise<boolean> {
+async function gitSucceeds(run: () => Promise<unknown>, signal?: AbortSignal): Promise<boolean> {
   try {
     await run();
     return true;
@@ -271,15 +271,21 @@ export async function applySubmodulePins(input: {
   pins: RevisionPin[];
   localPathOf: (repo: string) => string | undefined;
   execGit?: ExecGit | undefined;
+  /** Credential-aware fetch; without it the clone's credential-free `origin` is used. */
+  fetchRef?: FetchMemberRef | undefined;
   signal?: AbortSignal | undefined;
 }): Promise<void> {
   const execGit = input.execGit;
   if (execGit === undefined) return;
+  const fetchRef = input.fetchRef;
   for (const pin of input.pins) {
     if (pin.kind !== "submodule") continue;
     const localPath = input.localPathOf(pin.repo);
     if (localPath === undefined) continue;
     const git = (args: string[]): Promise<string> => execGit(input.handle, args, localPath, input.signal);
+    const fetch = (ref: string, depth: number): Promise<unknown> => fetchRef !== undefined
+      ? fetchRef(pin.repo, ref, depth)
+      : git(["fetch", "-q", `--depth=${depth}`, "origin", ref]);
     let branch = "";
     try {
       branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).trim();
@@ -287,12 +293,12 @@ export async function applySubmodulePins(input: {
       if (input.signal?.aborted === true) throw err;
     }
     if (branch !== "" && branch !== "HEAD"
-      && await gitSucceeds(() => git(["fetch", "-q", `--depth=${PIN_HISTORY_DEPTH}`, "origin", branch]), input.signal)) {
+      && await gitSucceeds(() => fetch(branch, PIN_HISTORY_DEPTH), input.signal)) {
       pin.onBranch = await gitSucceeds(() => git(["merge-base", "--is-ancestor", pin.revision, "FETCH_HEAD"]), input.signal);
       pin.checkedBranch = branch;
     }
     const present = await gitSucceeds(() => git(["cat-file", "-e", `${pin.revision}^{commit}`]), input.signal)
-      || await gitSucceeds(() => git(["fetch", "-q", "--depth=1", "origin", pin.revision]), input.signal);
+      || await gitSucceeds(() => fetch(pin.revision, 1), input.signal);
     pin.checkedOut = present && await gitSucceeds(() => git(["checkout", "-q", "--detach", pin.revision]), input.signal);
   }
 }

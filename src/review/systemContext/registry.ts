@@ -43,6 +43,31 @@ export function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** Members that are the only one with their last path segment, by lowercased name. */
+export function uniqueMemberNames(members: readonly string[]): Map<string, string> {
+  const counts = new Map<string, number>();
+  for (const member of members) counts.set(repoName(member).toLowerCase(), (counts.get(repoName(member).toLowerCase()) ?? 0) + 1);
+  return new Map(members.filter((member) => counts.get(repoName(member).toLowerCase()) === 1)
+    .map((member) => [repoName(member).toLowerCase(), member]));
+}
+
+/**
+ * Member a URL, path or manifest project name designates. A member whose whole key ends the
+ * reference wins (the longest such key); the bare last segment matches only when exactly one
+ * member has that name, so `other/tool` never resolves to `team/tool` when both are members.
+ */
+export function resolveMemberReference(reference: string, members: readonly string[]): string | undefined {
+  const segments = reference.replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "")
+    .split(/[/:]/).filter((segment) => segment !== "").map((segment) => segment.toLowerCase());
+  if (segments.length === 0) return undefined;
+  const byKey = new Map(members.map((member) => [member.toLowerCase(), member]));
+  for (let length = segments.length; length >= 1; length -= 1) {
+    const member = byKey.get(segments.slice(-length).join("/"));
+    if (member !== undefined) return member;
+  }
+  return uniqueMemberNames(members).get(segments.at(-1) ?? "");
+}
+
 /**
  * A repository name is "distinctive" when a bare mention most likely means the repository rather
  * than a common word or tool (`vm_manager`, `meta-seapath`, but not `ci`, `docs` or `ansible`).
@@ -184,16 +209,20 @@ export async function scanSystemEdges(
   readText: (path: string) => Promise<string>,
   maxExamples = 3,
 ): Promise<SystemEdge[]> {
-  const byName = new Map<string, string>();
-  for (const repo of repos) byName.set(repoName(repo.key), repo.key);
-  const names = [...byName.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp);
+  const keys = repos.map((repo) => repo.key);
+  // Bare names resolve only when unique; URL-like references also carry the namespace.
+  const unique = uniqueMemberNames(keys);
+  const names = [...new Set(keys.map(repoName))].sort((a, b) => b.length - a.length).map(escapeRegExp);
   if (names.length === 0) return [];
-  const namespaces = [...new Set(repos.map((repo) => repoNamespace(repo.key)).filter((ns) => ns.length > 0))];
+  const namespaces = [...new Set(keys.map(repoNamespace).filter((ns) => ns.length > 0))].sort((a, b) => b.length - a.length);
   const urlPrefix = namespaces.length > 0
-    ? `(?:${namespaces.map(escapeRegExp).join("|")})/`
-    : "[/:]";
+    ? `(${namespaces.map(escapeRegExp).join("|")})/`
+    : "[/:]()";
   const urlPattern = new RegExp(`${urlPrefix}(${names.join("|")})(?:\\.git)?(?![A-Za-z0-9_-])`, "g");
-  const distinctive = [...byName.keys()].filter(isDistinctiveRepoName).sort((a, b) => b.length - a.length).map(escapeRegExp);
+  const resolveUrl = (namespace: string, name: string): string | undefined =>
+    namespace !== "" ? resolveMemberReference(`${namespace}/${name}`, keys) : unique.get(name.toLowerCase());
+  const distinctive = [...unique.values()].map(repoName).filter(isDistinctiveRepoName)
+    .sort((a, b) => b.length - a.length).map(escapeRegExp);
   const mentionPattern = distinctive.length > 0
     ? new RegExp(`(?<![A-Za-z0-9_./-])(${distinctive.join("|")})(?![A-Za-z0-9_-])`, "g")
     : null;
@@ -221,14 +250,14 @@ export async function scanSystemEdges(
         if (line.length > 2000) continue;
         const seen = new Set<string>();
         for (const match of line.matchAll(urlPattern)) {
-          const to = byName.get(match[1] ?? "");
+          const to = resolveUrl(match[1] ?? "", match[2] ?? "");
           if (to === undefined || to === repo.key || seen.has(to)) continue;
           seen.add(to);
           record(repo.key, to, classifyReference(path, line, true), { path, line: index + 1 });
         }
         if (mentionPattern === null) continue;
         for (const match of line.matchAll(mentionPattern)) {
-          const to = byName.get(match[1] ?? "");
+          const to = unique.get((match[1] ?? "").toLowerCase());
           if (to === undefined || to === repo.key || seen.has(to)) continue;
           seen.add(to);
           record(repo.key, to, classifyReference(path, line, false), { path, line: index + 1 });

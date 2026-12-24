@@ -300,6 +300,14 @@ describe("HostGitExecutor", () => {
     expect(calls[1]?.args).toEqual(["checkout", "FETCH_HEAD"]);
   });
 
+  it("fetches a ref from the credentialed remote with its SSH key", async () => {
+    const { git, calls } = recordingRunner();
+    const exec = new HostGitExecutor({ baseDir: "/tmp", git });
+    await exec.fetchRef("/tmp/ws", "ssh://git@example.com/repo", "abc123", ".", "/keys/id", "/known", undefined, 1);
+    expect(calls[0]?.args).toEqual(["fetch", "-q", "--depth=1", "ssh://git@example.com/repo", "abc123"]);
+    expect(calls[0]?.env?.["GIT_SSH_COMMAND"]).toContain("-i '/keys/id'");
+  });
+
   it("fetches then cherry-picks FETCH_HEAD", async () => {
     const { git, calls } = recordingRunner();
     const exec = new HostGitExecutor({ baseDir: "/tmp", git });

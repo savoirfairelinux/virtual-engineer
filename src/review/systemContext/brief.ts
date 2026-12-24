@@ -2,7 +2,6 @@
  * Review brief: the cross-repository evidence most worth reading for a change, ranked and cut to a
  * prompt budget, with the code around each place inlined so the agent starts from facts.
  */
-import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { contractScore, definesPattern, describeChange, type ChangedFile, type ContractOccurrence, type IndexedContract } from "./contracts.js";
 import {
@@ -10,10 +9,12 @@ import {
   isDistinctiveRepoName,
   listTextFiles,
   repoName,
+  uniqueMemberNames,
   type SystemEdge,
   type SystemLocation,
   type SystemRepoDir,
 } from "./registry.js";
+import { containedFileExists, readContainedText } from "./safeFs.js";
 
 export const BRIEF_FILE = "BRIEF.md";
 const SNIPPET_RADIUS = 2;
@@ -21,6 +22,7 @@ const MAX_SNIPPET_LINE = 160;
 const MAX_PATTERN_FILES = 40;
 const MAX_PATTERN_EXAMPLES_PER_REPO = 3;
 const MAX_SHARED_REPOS = 4;
+const MAX_SNIPPET_FILE_BYTES = 1024 * 1024;
 
 export type BriefItemKind = "missing-path" | "templated-path" | "contract" | "path-reference";
 
@@ -85,11 +87,10 @@ export interface PathReference {
 
 /** Relative paths on added lines that go through another member's directory, e.g. `sources/meta-x/recipes/y.bb`. */
 export function extractPathReferences(files: readonly ChangedFile[], members: readonly string[], reviewed: string): PathReference[] {
-  const byName = new Map(
-    members.filter((member) => member !== reviewed && isDistinctiveRepoName(repoName(member)))
-      .map((member) => [repoName(member).toLowerCase(), member]),
-  );
-  if (byName.size === 0) return [];
+  const keys = members.filter((member) => member !== reviewed);
+  const byName = new Map([...uniqueMemberNames(members)].filter(([name, member]) => member !== reviewed && isDistinctiveRepoName(name)));
+  const byKey = new Map(keys.map((member) => [member.toLowerCase(), member]));
+  if (byName.size === 0 && byKey.size === 0) return [];
   const references: PathReference[] = [];
   const seen = new Set<string>();
   forEachChangedLine(files, (file, sign, text, line) => {
@@ -97,9 +98,24 @@ export function extractPathReferences(files: readonly ChangedFile[], members: re
     for (const m of text.matchAll(/(?<![\w.:/-])((?:[\w.-]+\/)*[\w.-]+\/[\w.-]+\.[A-Za-z0-9]+)(?![\w/-])/g)) {
       const written = m[1] ?? "";
       const segments = written.split("/");
-      const index = segments.findIndex((segment, position) => position < segments.length - 1 && byName.has(segment.toLowerCase()));
-      if (index < 0) continue;
-      const repo = byName.get(segments[index]!.toLowerCase())!;
+      if (segments.includes("..")) continue;
+      // A member's whole key in the path wins; its bare name only counts when no other member has it.
+      let repo: string | undefined;
+      let index = -1;
+      for (let position = 0; position < segments.length - 1 && repo === undefined; position += 1) {
+        for (let start = 0; start <= position && repo === undefined; start += 1) {
+          const member = byKey.get(segments.slice(start, position + 1).join("/").toLowerCase());
+          if (member !== undefined && (start < position || isDistinctiveRepoName(repoName(member)))) {
+            repo = member;
+            index = position;
+          }
+        }
+        if (repo === undefined && byName.has(segments[position]!.toLowerCase())) {
+          repo = byName.get(segments[position]!.toLowerCase());
+          index = position;
+        }
+      }
+      if (repo === undefined) continue;
       const subPath = segments.slice(index + 1).join("/");
       if (seen.has(`${repo}\u0000${subPath}`)) continue;
       seen.add(`${repo}\u0000${subPath}`);
@@ -181,14 +197,6 @@ export async function searchTemplatedPaths(input: {
   return new Map([...found].filter(([, entry]) => entry.files.size <= MAX_PATTERN_FILES).map(([path, entry]) => [path, entry.evidence]));
 }
 
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isFile();
-  } catch {
-    return false;
-  }
-}
-
 /** Number of references between the reviewed repository and each other member, both ways. */
 function linkWeights(edges: readonly SystemEdge[], reviewed: string): Map<string, number> {
   const weights = new Map<string, number>();
@@ -231,7 +239,7 @@ export async function buildBrief(input: {
   for (const reference of extractPathReferences(input.changedFiles, [...dirOf.keys()], input.reviewedRepo)) {
     const dir = dirOf.get(reference.repo);
     if (dir === undefined) continue;
-    if (await fileExists(join(dir, reference.subPath))) {
+    if (await containedFileExists(dir, reference.subPath)) {
       items.push({
         kind: "path-reference",
         score: 1,
@@ -314,7 +322,8 @@ async function attachSnippets(items: BriefItem[], dirOf: ReadonlyMap<string, str
     const key = `${repo}\u0000${path}`;
     if (!cache.has(key)) {
       const dir = dirOf.get(repo);
-      cache.set(key, dir === undefined ? null : await readFile(join(dir, path), "utf8").then((text) => text.split("\n"), () => null));
+      const text = dir === undefined ? null : await readContainedText(dir, path, MAX_SNIPPET_FILE_BYTES);
+      cache.set(key, text === null ? null : text.split("\n"));
     }
     return cache.get(key) ?? null;
   };

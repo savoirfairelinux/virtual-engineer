@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -101,6 +101,23 @@ describe("scanSystemEdges", () => {
     ]);
     expect(edges.find((edge) => edge.kind === "bitbake-fetch")?.examples).toEqual([{ path: "recipes/vm-manager/vm-manager.bb", line: 1 }]);
   });
+
+  it("resolves a URL to the member with the same namespace, never another with the same name", async () => {
+    const app = await tree({ ".gitmodules": "[submodule \"t\"]\n\turl = https://gitlab.example.com/other/tool.git\n" });
+    const team = await tree({ "README.md": "x\n" });
+    const other = await tree({ "README.md": "x\n" });
+
+    const edges = await scanSystemEdges(
+      [
+        { key: "team/app", dir: app },
+        { key: "team/tool", dir: team },
+        { key: "other/tool", dir: other },
+      ],
+      (path) => readFile(path, "utf8"),
+    );
+
+    expect(edges.map((edge) => `${edge.from}>${edge.to}`)).toEqual(["team/app>other/tool"]);
+  });
 });
 
 describe("system map rendering", () => {
@@ -166,5 +183,27 @@ describe("prepareSystemContext", () => {
         { key: "s/vm_manager", dir: "ve-review-context/s/vm_manager" },
       ],
     });
+  });
+
+  it("never writes the generated files through a link planted in the checkout", async () => {
+    const outside = await tree({});
+    const root = await tree({ "ve-review-context/s/vm_manager/setup.py": "x\n" });
+    await symlink(join(outside, "stolen.md"), join(root, "ve-review-context", "SYSTEM.md"));
+    const details = { project: "s/ansible", targetBranch: "main", subject: "", description: "" } as ReviewChangeDetails;
+    const plan = planSystemContext({
+      config: OFF,
+      discovered: ["s/ansible", "s/vm_manager"],
+      details,
+      changeText: "",
+      projectId: "p" as never,
+      integrationId: "i",
+      buildCloneTarget: (d) => ({ cloneUrl: `file:///${d.project}`, sshKeyPath: null, sshKnownHostsPath: null }),
+    });
+
+    const prepared = await prepareSystemContext({ handle: { taskId: "t" as never, containerId: "", hostWorkspacePath: root }, details, plan });
+
+    expect(prepared.indexWritten).toBe(true);
+    await expect(readFile(join(outside, "stolen.md"), "utf8")).rejects.toThrow();
+    expect(await readFile(join(root, "ve-review-context", "SYSTEM.md"), "utf8")).toContain("s/vm_manager");
   });
 });

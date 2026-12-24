@@ -3,10 +3,11 @@
  * `ve-review-context/` (see the orchestrator's `review/systemContext`). Served to the review agent
  * by `mcpSystemServer.ts`; nothing here runs git, builds, or writes.
  */
-import { readdirSync, readFileSync, statSync } from 'fs';
-import { join, relative } from 'path';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'fs';
+import { isAbsolute, join, relative } from 'path';
 
-export const SYSTEM_INDEX_RELATIVE_PATH = 've-review-context/system.json';
+export const SYSTEM_CONTEXT_DIR = 've-review-context';
+export const SYSTEM_INDEX_RELATIVE_PATH = `${SYSTEM_CONTEXT_DIR}/system.json`;
 const MAX_FILE_BYTES = 512 * 1024;
 const MAX_FILES = 200_000;
 const MAX_HITS_PER_REPO = 6;
@@ -52,6 +53,33 @@ export function parseSystemIndex(raw: string): SystemIndex {
       })),
     ...(Array.isArray(record['pins']) ? { pins: record['pins'].map(String) } : {}),
   };
+}
+
+/**
+ * A repository directory the tools may read: the reviewed checkout (`.`) or a directory under
+ * `ve-review-context/` reached without `..` or any symbolic link, so an index naming another
+ * location (or a checkout planting a link) cannot widen what the tools expose.
+ */
+export function isSystemRepoDir(workspaceRoot: string, dir: string): boolean {
+  if (dir === '.') return true;
+  if (isAbsolute(dir) || !dir.startsWith(`${SYSTEM_CONTEXT_DIR}/`)) return false;
+  if (dir.split(/[\\/]/).some((segment) => segment === '..' || segment === '')) return false;
+  try {
+    const root = realpathSync(workspaceRoot);
+    return realpathSync(join(workspaceRoot, dir)) === join(root, dir) && statSync(join(root, dir)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Read the host-written index, keeping only repositories whose directory passes `isSystemRepoDir`. */
+export function loadSystemIndex(workspaceRoot: string): SystemIndex {
+  const indexPath = join(workspaceRoot, SYSTEM_INDEX_RELATIVE_PATH);
+  if (realpathSync(indexPath) !== join(realpathSync(workspaceRoot), SYSTEM_INDEX_RELATIVE_PATH)) {
+    throw new Error('system index must not be reached through a symbolic link');
+  }
+  const index = parseSystemIndex(readFileSync(indexPath, 'utf8'));
+  return { ...index, repos: index.repos.filter((repo) => isSystemRepoDir(workspaceRoot, repo.dir)) };
 }
 
 function escapeRegExp(text: string): string {

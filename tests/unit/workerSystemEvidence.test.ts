@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { createReviewPermissionHandler } from "../../agent-worker/src/networkGua
 import { buildCopilotSessionConfig } from "../../agent-worker/src/providers/copilot.js";
 import {
   listSystemFiles,
+  loadSystemIndex,
   parseSystemIndex,
   peers,
   repoInfo,
@@ -100,14 +101,15 @@ describe("system evidence tools", () => {
 });
 
 describe("system evidence MCP wiring", () => {
-  it("registers the server only when the workspace has a system index", () => {
+  it("registers the server only when the host enabled it and wrote a system index", () => {
     const withIndex = system({});
-    const server = buildSystemMcpServer(withIndex.root);
+    const server = buildSystemMcpServer(withIndex.root, true);
     const review = buildCopilotSessionConfig({
       model: "m", agentInstructions: "", cwd: withIndex.root, timeoutMs: 1, mode: "review", mcpServers: [server!],
     });
 
-    expect(buildSystemMcpServer(workspace({}))).toBeNull();
+    expect(buildSystemMcpServer(workspace({}), true)).toBeNull();
+    expect(buildSystemMcpServer(withIndex.root, false)).toBeNull();
     expect(review.mcpServers?.["ve-system"]).toMatchObject({
       type: "stdio",
       args: ["/app/agent-worker/dist/mcpSystemServer.js"],
@@ -117,7 +119,7 @@ describe("system evidence MCP wiring", () => {
 
   it("lets review sessions call only the read-only system tools", () => {
     const root = system({}).root;
-    const server = buildSystemMcpServer(root)!;
+    const server = buildSystemMcpServer(root, true)!;
     const handler = createReviewPermissionHandler(root, new Map([[server.name, server.tools]]));
     const ask = (serverName: string, toolName: string) =>
       handler({ kind: "mcp", serverName, toolName } as never, { sessionId: "s" });
@@ -126,5 +128,36 @@ describe("system evidence MCP wiring", () => {
     expect(ask("ve-system", "ve-system-ve_system_peers")).not.toEqual(expect.objectContaining({ kind: "reject" }));
     expect(ask("ve-system", "write_file")).toEqual(expect.objectContaining({ kind: "reject" }));
     expect(ask("other", "ve_system_who_uses")).toEqual(expect.objectContaining({ kind: "reject" }));
+  });
+});
+
+describe("loadSystemIndex", () => {
+  it("drops repositories whose directory escapes the context directory", () => {
+    const outside = workspace({ "secret.txt": "token" });
+    const root = workspace({
+      "ve-review-context/system.json": JSON.stringify({
+        reviewed: "s/a",
+        targetBranch: "main",
+        repos: [
+          { key: "s/a", dir: "." },
+          { key: "s/b", dir: "ve-review-context/s/b" },
+          { key: "up", dir: "ve-review-context/../.." },
+          { key: "abs", dir: outside },
+          { key: "link", dir: "ve-review-context/s/link" },
+        ],
+      }),
+      "ve-review-context/s/b/main.c": "int b;",
+    });
+    symlinkSync(outside, join(root, "ve-review-context/s/link"));
+
+    expect(loadSystemIndex(root).repos.map((repo) => repo.key)).toEqual(["s/a", "s/b"]);
+  });
+
+  it("refuses an index reached through a symbolic link", () => {
+    const outside = workspace({ "system.json": JSON.stringify({ repos: [] }) });
+    const root = workspace({});
+    symlinkSync(outside, join(root, "ve-review-context"));
+
+    expect(() => loadSystemIndex(root)).toThrow(/symbolic link/);
   });
 });

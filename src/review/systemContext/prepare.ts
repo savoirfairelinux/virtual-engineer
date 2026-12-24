@@ -2,13 +2,13 @@
  * Review-time system context: which sibling repositories to clone next to the reviewed one, and,
  * once cloned, the map of the system given to the review agent.
  */
-import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   ProjectPushTargetRecord,
   ProjectRecord,
   ReviewChangeDetails,
   ReviewSystemContextConfig,
+  WorkspaceFetchOptions,
   WorkspaceHandle,
 } from "../../interfaces.js";
 import {
@@ -43,6 +43,9 @@ import {
   type ListRepositoryBranches,
   readRevisionPins,
 } from "./revisions.js";
+import { isLinkFreeDir, readBoundedText, writeContainedFile } from "./safeFs.js";
+
+const MAX_READ_BYTES = 1024 * 1024;
 
 type CloneTargetBuilder = (details: ReviewChangeDetails) => {
   cloneUrl: string;
@@ -126,12 +129,15 @@ export async function resolveSystemBranches(
 }
 
 export type ExecGitInWorkspace = (handle: WorkspaceHandle, args: string[], subPath?: string, signal?: AbortSignal) => Promise<string>;
+export type FetchRefInWorkspace = (handle: WorkspaceHandle, options: WorkspaceFetchOptions) => Promise<void>;
 
 export interface PreparedSystemContext {
   map: SystemMap;
   contracts: IndexedContract[];
   brief: BriefItem[];
   promptSection: string;
+  /** `ve-review-context/system.json` was written by the host; only then are the agent's system tools enabled. */
+  indexWritten: boolean;
   /** Payload of the `review.context_prepared` event. */
   event: Record<string, unknown>;
 }
@@ -165,13 +171,15 @@ export async function prepareSystemContext(input: {
   details: ReviewChangeDetails;
   plan: SystemContextPlan;
   execGit?: ExecGitInWorkspace | undefined;
+  fetchRef?: FetchRefInWorkspace | undefined;
   signal?: AbortSignal | undefined;
 }): Promise<PreparedSystemContext> {
   const members: SystemMember[] = [];
   const missing: string[] = [];
+  const fetchRef = input.fetchRef;
   for (const target of input.plan.targets) {
     const commit = await cloneCommit(input.handle, target.localPath, input.execGit, input.signal);
-    if (commit === null) {
+    if (commit === null || !await isLinkFreeDir(input.handle.hostWorkspacePath, target.localPath)) {
       missing.push(target.repoKey);
       continue;
     }
@@ -186,7 +194,11 @@ export async function prepareSystemContext(input: {
 
   const root = input.handle.hostWorkspacePath;
   const repos = [{ key: input.details.project, dir: root }, ...members.map((member) => ({ key: member.key, dir: join(root, member.localPath) }))];
-  const readText = (path: string): Promise<string> => readFile(path, "utf8");
+  const readText = async (path: string): Promise<string> => {
+    const text = await readBoundedText(path, MAX_READ_BYTES);
+    if (text === null) throw new Error(`unreadable: ${path}`);
+    return text;
+  };
   const localPathOf = (repo: string): string => members.find((member) => member.key === repo)?.localPath ?? repo;
   // Pins move clones, so they are applied before anything is read from the checkouts.
   const pins = members.length > 0
@@ -205,6 +217,19 @@ export async function prepareSystemContext(input: {
     pins,
     localPathOf: (repo) => members.find((member) => member.key === repo)?.localPath,
     execGit: input.execGit,
+    fetchRef: fetchRef === undefined ? undefined : async (repo, ref, depth): Promise<void> => {
+      const target = input.plan.targets.find((candidate) => candidate.repoKey === repo);
+      if (target === undefined) throw new Error(`no clone target for ${repo}`);
+      await fetchRef(input.handle, {
+        remoteUrl: target.cloneUrl,
+        ref,
+        subPath: target.localPath,
+        depth,
+        sshKeyPath: target.sshKeyPath,
+        sshKnownHostsPath: target.sshKnownHostsPath ?? null,
+        signal: input.signal,
+      });
+    },
     signal: input.signal,
   });
   for (const pin of pins) {
@@ -248,16 +273,16 @@ export async function prepareSystemContext(input: {
       .filter((pin) => pin.previous !== undefined || pin.onBranch === false)
       .map((pin) => describePin(pin, input.details.project, localPathOf)),
   };
+  let indexWritten = false;
   if (members.length > 0) {
     try {
-      await writeFile(join(root, SYSTEM_CONTEXT_DIR, SYSTEM_MAP_FILE), renderSystemMap(map), "utf8");
-      await writeFile(join(root, SYSTEM_CONTEXT_DIR, SYSTEM_INDEX_FILE), renderSystemIndex(map, input.plan.branchLists), "utf8");
-      await writeFile(
-        join(root, SYSTEM_CONTEXT_DIR, CONTRACTS_FILE),
-        renderContracts({ reviewedRepo: input.details.project, contracts, localPathOf }),
-        "utf8",
-      );
-      await writeFile(join(root, SYSTEM_CONTEXT_DIR, BRIEF_FILE), renderBrief({ reviewedRepo: input.details.project, items: brief, localPathOf }), "utf8");
+      // The checkout is untrusted: generated files replace whatever the change put at their path.
+      const write = (name: string, content: string): Promise<void> => writeContainedFile(root, SYSTEM_CONTEXT_DIR, name, content);
+      await write(SYSTEM_MAP_FILE, renderSystemMap(map));
+      await write(SYSTEM_INDEX_FILE, renderSystemIndex(map, input.plan.branchLists));
+      await write(CONTRACTS_FILE, renderContracts({ reviewedRepo: input.details.project, contracts, localPathOf }));
+      await write(BRIEF_FILE, renderBrief({ reviewedRepo: input.details.project, items: brief, localPathOf }));
+      indexWritten = true;
     } catch {
       // The prompt section still lists the most-linked repositories and the top of the brief.
     }
@@ -266,6 +291,7 @@ export async function prepareSystemContext(input: {
     map,
     contracts,
     brief,
+    indexWritten,
     promptSection: buildSystemPromptSection(map) +
       buildBriefPromptSection({ items: brief, contextDir: SYSTEM_CONTEXT_DIR }),
     event: {

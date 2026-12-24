@@ -725,6 +725,8 @@ export interface ReviewWorkspaceInput {
   mcpServers?: ResolvedMcpServer[] | undefined;
   /** Agent-owned code-intelligence tools prepared in the sandbox before the session. */
   reviewCodeTools?: readonly ReviewCodeTool[] | undefined;
+  /** The host wrote `ve-review-context/system.json`; enables the agent's system evidence tools. */
+  systemContext?: boolean | undefined;
 
   // ── Aider (agent_execution) ────────────────────────────────────────────────
   /** Aider LLM backend selector (openai | anthropic | ollama | openrouter | deepseek | openai_compat). */
@@ -750,6 +752,17 @@ export interface ReviewWorkspaceInput {
   /** Custom API base URL (required for `openai_compat`; optional override for `ollama`). */
   openCodeApiBase?: string | undefined;
 }
+export interface WorkspaceFetchOptions {
+  remoteUrl: string;
+  ref: string;
+  subPath: string;
+  /** Shallow fetch depth; omit for a full fetch. */
+  depth?: number | undefined;
+  sshKeyPath?: string | null | undefined;
+  sshKnownHostsPath?: string | null | undefined;
+  signal?: AbortSignal | undefined;
+}
+
 export interface PatchsetCheckoutOptions {
   /** VCS base URL (used to build the remote fetch URL) */
   vcsBaseUrl: string;
@@ -840,6 +853,11 @@ export interface WorkspaceRunner {
     subPath?: string,
     signal?: AbortSignal,
   ): Promise<string>;
+  /**
+   * Fetch `ref` from `remoteUrl` into `FETCH_HEAD` of the clone at `subPath`, with the clone
+   * credentials (the clone's `origin` carries none).
+   */
+  fetchRefInVolume?(handle: WorkspaceHandle, options: WorkspaceFetchOptions): Promise<void>;
   /** Destroy workspace/container — always call in finally block */
   destroyWorkspace(handle: WorkspaceHandle): Promise<void>;
 }

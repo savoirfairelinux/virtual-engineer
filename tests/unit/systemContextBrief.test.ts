@@ -56,6 +56,18 @@ describe("extractPathReferences", () => {
       subPath: "recipes-core/images/signing.inc",
     }]);
   });
+  it("skips traversals and names shared by two members unless the namespace settles it", () => {
+    const refs = extractPathReferences(
+      [added("ci.yml",
+        "cat sources/vm_manager/../../../etc/hosts.txt",
+        "cp sources/vm_manager/setup.py out/",
+        "cp other/vm_manager/cluster.py out/",
+      )],
+      ["team/app", "team/vm_manager", "other/vm_manager"],
+      "team/app",
+    );
+    expect(refs.map((ref) => [ref.repo, ref.subPath])).toEqual([["other/vm_manager", "cluster.py"]]);
+  });
 });
 
 describe("extractTemplatedPaths", () => {

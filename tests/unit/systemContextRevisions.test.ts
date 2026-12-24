@@ -105,6 +105,20 @@ describe("pin parsers", () => {
       .toEqual([{ reference: "github.com/seapath/vm_manager.git", revision: PIN, branch: "main", line: 1 }]);
   });
 
+  it("pairs each BitBake git URI with the SRCREV of its name", () => {
+    const recipe = [
+      "SRC_URI = \"git://github.com/seapath/vm_manager.git;name=vm;branch=main \\",
+      "           git://github.com/seapath/ansible.git;name=ansible;branch=main\"",
+      `SRCREV_vm = "${PIN}"`,
+      `SRCREV_ansible = "${OLD}"`,
+      "SRCREV_FORMAT = \"vm_ansible\"",
+    ].join("\n");
+    expect(parseBitbakePins(recipe).map((pin) => [pin.reference, pin.revision])).toEqual([
+      ["github.com/seapath/vm_manager.git", PIN],
+      ["github.com/seapath/ansible.git", OLD],
+    ]);
+  });
+
   it("detects the submodules a change moves", () => {
     const patch = `@@ -1 +1 @@\n-Subproject commit ${OLD}\n+Subproject commit ${PIN}`;
     expect(Object.fromEntries(movedSubmodules([{ path: "files/vm_manager", patch }, { path: "x.yml", patch: "+a" }])))
@@ -159,6 +173,19 @@ describe("applySubmodulePins", () => {
     expect(pins[0]).toMatchObject({ onBranch: true, checkedOut: true });
     expect(calls).toContain(`ve-review-context/s/vm_manager: fetch -q --depth=1 origin ${PIN}`);
     expect(calls).toContain(`ve-review-context/s/vm_manager: checkout -q --detach ${PIN}`);
+  });
+
+  it("fetches with the member's credentials when a fetcher is given", async () => {
+    const { execGit, calls } = fakeGit(["cat-file"]);
+    const fetches: string[] = [];
+    const pins = [pin()];
+    await applySubmodulePins({
+      handle, pins, localPathOf: () => "ve-review-context/s/vm_manager", execGit,
+      fetchRef: async (repo, ref, depth) => { fetches.push(`${repo} ${ref} ${depth}`); },
+    });
+    expect(pins[0]).toMatchObject({ checkedOut: true });
+    expect(fetches).toContain(`s/vm_manager ${PIN} 1`);
+    expect(calls.some((call) => call.includes("fetch"))).toBe(false);
   });
 
   it("flags an unreachable pin and leaves the clone on its branch", async () => {

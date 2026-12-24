@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -52,6 +52,12 @@ describe("findSystemCitations", () => {
       { repo: "seapath/ansible", path: "roles/a.yml", start: 7, end: 7 },
     ]);
   });
+
+  it("keeps systemd specifiers in cited paths", () => {
+    expect(findSystemCitations("seapath/vm_manager/units/vm@%i.service:4", KEYS)).toEqual([
+      { repo: "seapath/vm_manager", path: "units/vm@%i.service", start: 4, end: 4 },
+    ]);
+  });
 });
 
 describe("verifySystemCitations", () => {
@@ -63,7 +69,7 @@ describe("verifySystemCitations", () => {
       comment("Broken: seapath/vm_manager/vm_manager/cluster.py:40 and seapath/vm_manager/gone.py:1."),
       comment("No system citation here."),
     ];
-    const sources = await loadCitationSources(JSON.stringify({ comments }), map, dir);
+    const sources = await loadCitationSources([JSON.stringify({ comments })], map, dir);
     const checked = verifySystemCitations(comments, sources);
 
     expect(checked.dropped.map((c) => c.message)).toEqual([comments[1]?.message]);
@@ -78,10 +84,30 @@ describe("verifySystemCitations", () => {
   it("keeps a comment that has at least one valid citation", async () => {
     const dir = await workspace({ "ve-review-context/seapath/vm_manager/setup.py": "a\nb\nc\n" });
     const comments = [comment("seapath/vm_manager/setup.py:2-3 vs seapath/vm_manager/setup.py:99")];
-    const checked = verifySystemCitations(comments, await loadCitationSources(comments[0]!.message, map, dir));
+    const checked = verifySystemCitations(comments, await loadCitationSources([comments[0]!.message], map, dir));
 
     expect(checked.dropped).toEqual([]);
     expect(checked).toMatchObject({ verified: 1, broken: 1, annotated: 1 });
     expect(checked.comments[0]?.message).toContain("seapath/vm_manager/setup.py:2-3 @ 963dbff01234\n```\n2  b\n3  c\n```");
+  });
+
+  it("finds citations right after an escaped newline once the messages are decoded", async () => {
+    const dir = await workspace({ "ve-review-context/seapath/vm_manager/setup.py": "a\nb\nc\n" });
+    const comments = [comment("Mismatch:\nseapath/vm_manager/setup.py:2")];
+    const raw = JSON.stringify({ comments });
+
+    expect(verifySystemCitations(comments, await loadCitationSources([raw], map, dir)).verified).toBe(0);
+    expect(verifySystemCitations(comments, await loadCitationSources([raw, comments[0]!.message], map, dir)))
+      .toMatchObject({ verified: 1, dropped: [] });
+  });
+
+  it("does not follow a cited link out of the checkout", async () => {
+    const dir = await workspace({ "outside/secret.txt": "token\n", "ve-review-context/seapath/vm_manager/setup.py": "a\n" });
+    await symlink(join(dir, "outside/secret.txt"), join(dir, "ve-review-context/seapath/vm_manager/leak.txt"));
+    const comments = [comment("See seapath/vm_manager/leak.txt:1")];
+    const checked = verifySystemCitations(comments, await loadCitationSources([comments[0]!.message], map, dir));
+
+    expect(checked.dropped).toEqual(comments);
+    expect(JSON.stringify(checked.comments)).not.toContain("token");
   });
 });

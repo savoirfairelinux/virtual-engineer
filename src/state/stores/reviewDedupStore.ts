@@ -126,10 +126,17 @@ export function createReviewDedupStore(context: ReviewDedupStoreContext): Review
   }
 
   function getReviewFindingOutcomes(projectId: string, limit = 2000): Promise<ReviewFindingOutcome[]> {
-    // A cycle created after the finding reassessed it; the posting cycle's row predates its findings.
+    // Only a completed review that recorded the finding in `metadata.reassessedFindingIds` assessed
+    // it; running, failed, discarded and superseded cycles carry no such ids.
     const rows = raw.prepare(
       `SELECT p.message AS message, p.resolved AS resolved,
-              EXISTS (SELECT 1 FROM agent_cycles c WHERE c.task_id = p.task_id AND c.created_at > p.created_at) AS later
+              EXISTS (
+                SELECT 1 FROM agent_cycles c
+                 WHERE c.task_id = p.task_id
+                   AND json_valid(c.agent_result)
+                   AND json_extract(c.agent_result, '$.status') = 'success'
+                   AND p.id IN (SELECT value FROM json_each(c.agent_result, '$.metadata.reassessedFindingIds'))
+              ) AS later
          FROM posted_review_comments p
          JOIN tasks t ON t.task_id = p.task_id
         WHERE t.project_id = ?
