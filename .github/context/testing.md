@@ -70,6 +70,14 @@ Experimental Copilot native review coverage spans `agentFormModal`, `adminPlugin
 
 ## Conventions
 
+- `adminProjectsRoutes` tests project task instructions against SQLite: stale
+  revisions and unconfirmed tasks leave both the prompt table and the binding
+  unchanged, competing saves apply at most once, and native-review overrides
+  outside task instructions are preserved. `adminServerRbac` verifies source
+  read access, creation permission, copy ownership, and linked group grants.
+  `admin-ui/projectTaskInstructions` covers prefill, draft retention on
+  conflict, active-task confirmation, and refresh only after application.
+
 - `projectPushService` uses real SQLite persistence for the Gerrit/GitHub/GitLab matrix (one/two commits, original/rewritten chains). Hosted IDs and URLs must equal the native push result; Gerrit remains per-commit. `hostedReviewPolling` then follows a native GitHub/GitLab push through the real path — `PollingLoop.pollInReviewTasks()`, the `Orchestrator`, `ReviewProgressService`, and the real VCS/review connectors over a fake provider API — proving that a task tracked only by its per-repository row is polled, that GitLab states are normalized (open feedback starts a retry, a closed MR abandons), and that GitHub review feedback is read through the repository-bound review connector. `changeIdentityRepair` covers read-only defaults, per-repository branch proof (a shared mixed-provider push ref is blocked before any lookup, including with the real GitHub connector), source-branch lookups across target branches (including the real GitHub connector after a target-branch change), ambiguity, unproven secondary-row URLs, mixed-provider preservation, idempotence, multi-repository atomic application, stale snapshots, and rollback. Its CLI tests use only temporary databases and no live providers. The operator command `npm run repair:change-identities` (compiled form in the orchestrator image: `node dist/src/vcs/repairChangeIdentities.js`) defaults to a dry run; see [the rollout contract](modules/vcs.md#historical-hosted-change-repair) before using `--apply`.
 
 - `hostedReviewPolling` also checks that GitHub sends the configured push target branch as `base` and GitLab sends it as `target_branch` in the review creation request.

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { Server } from "node:http";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { SqliteStateStore } from "../../src/state/stateStore.js";
 import { createAdminServer, type AdminServerDependencies } from "../../src/admin/adminServer.js";
 import { Router } from "../../src/admin/router.js";
@@ -100,12 +101,14 @@ async function seedIntegration(store: SqliteStateStore, id: string, provider: "r
 describe("Admin API — Project routes (/api/admin/projects)", () => {
   let store: SqliteStateStore;
   let server: Server;
+  let dbPath: string;
 
   beforeEach(async () => {
     registerBuiltinPlugins();
     mkdirSync(TEST_SECRETS_DIR, { recursive: true });
     writeFileSync(TEST_KNOWN_HOSTS_PATH, "skills.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey\n", "utf8");
-    store = await SqliteStateStore.create(tempDbPath());
+    dbPath = tempDbPath();
+    store = await SqliteStateStore.create(dbPath);
     const deps = makeDeps(store);
     server = createAdminServer(deps);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -231,6 +234,127 @@ describe("Admin API — Project routes (/api/admin/projects)", () => {
         model: { status: "unavailable" },
         review: { strategy: { status: "unavailable" }, depth: { status: "unavailable" } },
       },
+    });
+  });
+
+  describe("project task instructions", () => {
+    it("copies effective instructions to one project and resets only the binding", async () => {
+      const source = await store.createPrompt("Shared task prompt", "Shared text\n", "instructions");
+      const agent = await makeAgent(store);
+      await store.updateAgent(agent.id, { instructionsPromptId: source.id });
+      const otherOverrides = { model: "my-model", providerOptions: { custom: true }, feedbackInstructionsPromptId: source.id };
+      const project = await store.createProject({
+        name: "Customize me", type: "coding", agentId: agent.id,
+        agentOverrideJson: JSON.stringify(otherOverrides),
+      });
+      const other = await store.createProject({ name: "Do not change me", type: "coding", agentId: agent.id });
+      const path = `/api/admin/projects/${project.id}/effective-configuration/task-instructions`;
+      const before = await rest(server, path);
+      expect(before).toMatchObject({ status: 200, body: {
+        instructions: { id: source.id, content: "Shared text\n", source: "agent" },
+        canCustomize: true, canReset: false, revision: expect.any(String),
+      } });
+      const save = await rest(server, path, {
+        method: "PUT", body: { action: "save", revision: before.body?.["revision"], content: "Project text\n" },
+      });
+      expect(save.status).toBe(204);
+      const customized = await rest(server, path);
+      expect(customized).toMatchObject({ status: 200, body: {
+        instructions: { content: "Project text\n", source: "project_override" }, canReset: true,
+      } });
+      const id = (customized.body?.["instructions"] as { id: string }).id;
+      expect(id).not.toBe(source.id);
+      expect(await store.getProjectById(project.id)).toMatchObject({
+        agentOverrideJson: JSON.stringify({ ...otherOverrides, instructionsPromptId: id }),
+      });
+      expect(await store.getProjectById(other.id)).toMatchObject({ agentOverrideJson: null });
+      expect(await store.getPrompt(source.id)).toMatchObject({ content: "Shared text\n" });
+      expect(await store.getAgentById(agent.id)).toMatchObject({ instructionsPromptId: source.id });
+      expect((await rest(server, path, {
+        method: "PUT", body: { action: "reset", revision: customized.body?.["revision"] },
+      })).status).toBe(204);
+      expect(await store.getProjectById(project.id)).toMatchObject({ agentOverrideJson: JSON.stringify(otherOverrides) });
+      expect(await store.getPrompt(id)).toMatchObject({ content: "Project text\n" });
+    });
+
+    it("rolls back the new prompt and access grants when binding fails", async () => {
+      const agent = await makeAgent(store);
+      const project = await store.createProject({ name: "Atomic", type: "coding", agentId: agent.id });
+      const policy = await store.createPolicy({ id: `project-access:${project.id}:group:test`, name: "Test group" });
+      const db = new Database(dbPath);
+      try {
+        db.exec(`
+          CREATE TRIGGER fail_instructions_binding BEFORE UPDATE OF agent_override_json ON projects
+          BEGIN SELECT RAISE(ABORT, 'test bind failure'); END
+        `);
+      } finally {
+        db.close();
+      }
+      const path = `/api/admin/projects/${project.id}/effective-configuration/task-instructions`;
+      const draft = await rest(server, path);
+      const before = await store.getPrompts();
+      expect((await rest(server, path, {
+        method: "PUT", body: { action: "save", revision: draft.body?.["revision"], content: "Never applied" },
+      })).status).toBe(500);
+      expect(await store.getPrompts()).toEqual(before);
+      expect(await store.listPolicyRules(policy.id)).toEqual([]);
+      expect((await store.getProjectById(project.id))?.agentOverrideJson).toBeNull();
+    });
+
+    it("rejects stale editor revisions and confirms the current active tasks before inserting a prompt", async () => {
+      const source = await store.createPrompt("Shared task prompt", "Original", "instructions");
+      const agent = await makeAgent(store);
+      await store.updateAgent(agent.id, { instructionsPromptId: source.id });
+      const project = await store.createProject({ name: "Active project", type: "coding", agentId: agent.id });
+      const path = `/api/admin/projects/${project.id}/effective-configuration/task-instructions`;
+      const revision = async () => (await rest(server, path)).body?.["revision"];
+      const save = (rev: unknown, ids?: string[]) => rest(server, path, {
+        method: "PUT", body: { action: "save", revision: rev, content: "New", confirmedActiveTaskIds: ids },
+      });
+      const original = await revision();
+      await store.upsertPrompt(source.id, "Changed in the prompt library");
+      const count = (await store.getPrompts()).length;
+      expect(await save(original)).toMatchObject({ status: 409, body: { code: "TASK_INSTRUCTIONS_STALE" } });
+
+      const beforeOverrideEdit = await revision();
+      await store.updateProject(project.id, { agentOverrideJson: '{"model":"other editor"}' });
+      expect(await save(beforeOverrideEdit)).toMatchObject({ status: 409, body: { code: "TASK_INSTRUCTIONS_STALE" } });
+      const current = await revision();
+      const createTask = (id: string) => store.createTask(
+        makeTaskId(id), makeTicketId(id), undefined, undefined, undefined, undefined, undefined, undefined, project.id,
+      );
+      await createTask("first");
+      expect(await save(current)).toMatchObject({ status: 409, body: {
+        code: "ACTIVE_TASKS_CONFIRMATION_REQUIRED", activeTasks: [expect.objectContaining({ taskId: "first" })],
+      } });
+      await createTask("second");
+      expect((await save(current, ["first"])).status).toBe(409);
+      expect((await store.getPrompts()).length).toBe(count);
+      expect((await store.getProjectById(project.id))?.agentOverrideJson).toBe('{"model":"other editor"}');
+
+      const results = await Promise.all([save(current, ["first", "second"]), save(current, ["first", "second"])]);
+      expect(results.map(({ status }) => status).sort()).toEqual([204, 409]);
+      expect((await store.getPrompts()).length).toBe(count + 1);
+      expect(await store.getTask(makeTaskId("first"))).toMatchObject({ state: "DETECTED" });
+    });
+
+    it("changes only task instructions for native review, preserving legacy ignored overrides", async () => {
+      const agent = await makeAgent(store, "review");
+      await store.updateAgent(agent.id, {
+        instructionsPromptId: "instructions_review",
+        modelConfigJson: JSON.stringify({ providerOptions: { reviewStrategy: "copilot_native" } }),
+      });
+      const raw = { model: "legacy", systemPromptId: "system_review", providerOptions: { reasoningEffort: "legacy" } };
+      const project = await store.createProject({
+        name: "Native", type: "review", agentId: agent.id, agentOverrideJson: JSON.stringify(raw),
+      });
+      const path = `/api/admin/projects/${project.id}/effective-configuration/task-instructions`;
+      const draft = await rest(server, path);
+      expect((await rest(server, path, {
+        method: "PUT", body: { action: "save", revision: draft.body?.["revision"], content: "Native workflow" },
+      })).status).toBe(204);
+      const override = JSON.parse((await store.getProjectById(project.id))?.agentOverrideJson ?? "{}") as unknown;
+      expect(override).toEqual({ ...raw, instructionsPromptId: expect.any(String) });
     });
   });
 

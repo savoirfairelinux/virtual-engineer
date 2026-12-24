@@ -165,7 +165,7 @@ export function promptListConfig(items: readonly ApiPrompt[]): ListConfig<ApiPro
         id: "usage",
         label: "Usage",
         allLabel: "Any usage",
-        options: [{ value: "used", label: "Used by agents" }, { value: "unused", label: "Unused" }],
+        options: [{ value: "used", label: "Referenced by visible agents" }, { value: "unused", label: "No visible agent references" }],
         value: (item) => ((item.usedByCount ?? 0) > 0 ? "used" : "unused"),
       },
     ],

@@ -13,6 +13,7 @@ import type { ProviderAuthService } from "../agents/providerAuthService.js";
 import { type AgentsRouteStore, registerAgentRoutes } from "./adminAgentsRoutes.js";
 import { type ProjectsRouteDeps, type ProjectsRouteStore, registerProjectRoutes } from "./adminProjectsRoutes.js";
 import { registerEffectiveProjectConfigurationRoutes } from "./adminEffectiveProjectConfigurationRoutes.js";
+import { registerSharedChangeImpactRoutes } from "./adminSharedChangeImpactRoutes.js";
 import {
   handleWebhookRequest,
   isWebhookPath,
@@ -647,6 +648,13 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     projectStore: dependencies.projectStore,
     integrationStore: dependencies.integrationStore,
     workflowLimits: dependencies.config,
+    auditStore,
+  });
+  registerSharedChangeImpactRoutes(router, {
+    projectStore: dependencies.projectStore,
+    agentStore: dependencies.agentStore,
+    promptStore: dependencies.promptStore,
+    integrationStore: dependencies.integrationStore,
   });
   registerConcurrencyRoutes(router, {
     concurrency: dependencies.concurrency,

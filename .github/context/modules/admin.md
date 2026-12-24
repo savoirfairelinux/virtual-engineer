@@ -108,6 +108,7 @@ All `/api/admin/*` routes are declared in `buildApiRouter()` and its per-area ro
 | Agents | `adminAgentsRoutes.ts` | CRUD `/agents` (delete → 409 if referenced), `enable`/`disable`; referenced prompts/integration must be readable | `agent.create` / scoped `agent.read|write|delete|operate` |
 | Projects | `adminProjectsRoutes.ts`, `adminProjectStatisticsRoutes.ts`, `adminProjectWorkspaceRoutes.ts`, `adminProjectVendorComponentsRoutes.ts` | CRUD `/projects`, `enable`/`disable`, `/:id/access`, `GET /:id/statistics?days=1|7|30`, workspace/vendor helpers | `project.create` / scoped project actions; `project.owner` for ACLs; `project.statistics.read` for admin or direct owner statistics |
 | Effective project configuration | `adminEffectiveProjectConfigurationRoutes.ts` | `GET /projects/:id/effective-configuration` | scoped `project.read`; linked rows separately gated by `agent.read`, `integration.read`, and `prompt.read` |
+| Shared-change impact | `adminSharedChangeImpactRoutes.ts` | `GET /prompts/:id/impact`, `POST /agents/:id/binding-impact` (read-only previews) | scoped `prompt.read` / `agent.read`; results filtered by resource read access |
 | Concurrency | `adminConcurrencyRoutes.ts` | `GET /concurrency` (live `{ global, perProject, perAgent }` snapshot; read-only) | `concurrency.read` |
 | Agent engines | `adminAgentEngineRoutes.ts` | `GET`/`PUT /agent-engines` (`{requested: string[]}`; Copilot always kept; 400 for unknown ids; 409 when removing an engine an agent integration uses; audit `agent_engine.update`). Usage counts and 409 details name only integrations the caller can read; hidden ones are counted as "integrations you cannot view". Saving only records the selection for `scripts/start.sh`. | `system.read` / `system.write` |
 | Release updates | `adminUpdateRoutes.ts` | `GET /system/update` (`?refresh=1` bypasses the 1 h release-check cache): running build, latest release from `VE_RELEASES_API` (default GitHub), `updateAvailable`, `updaterInstalled`, pending `request`, updater `status`, `inProgress`. `POST /system/update` (`{version}`) → 202 and writes `update.request` next to the database for the host updater service (`scripts/update.sh --install-service`); 400 for a non-`X.Y.Z` version; 409 when the updater is not installed, an update is in progress (pending request or an active status younger than 6 h), the version is not the latest release newer than the running one, or a request is already being submitted/pending; audit `system.update_requested` includes the assigned log basename. Existing request files are never replaced. The orchestrator never touches Docker itself. Not mounted without the `updates` dependency (404). | `system.read` / `system.write` |
@@ -144,6 +145,27 @@ All `/api/admin/*` routes are declared in `buildApiRouter()` and its per-area ro
 - **Review votes**: `/overview` (7d) and `/review-votes?days=<n>` (omitted = all time) count scores only from readable review tasks. The SQLite store batches task IDs and aggregates numeric scores from JSON in SQL rather than loading one full cycle history per task; invalid cycle JSON and non-numeric scores are ignored. The 24h / 7d / 30d / All UI keeps 7d in the overview payload and loads the others on selection, showing loading or an explicit error without displaying stale responses.
 - **PBAC**: built-in policies return 409 on `PUT`/`DELETE`; `/rules` rejects new unknown permissions and invalid global-resource scopes (400), but allows unchanged legacy unknown rules already present on that policy so edits do not dead-end migration; duplicate binding → 409, unknown principal → 404. Reserved system policies reject ordinary user/group bindings with 409. Project owners may delegate bounded project/task rights through `/:id/access` without `policy.manage`. `GET /policies` returns `ruleCount`, `bindingCount`, and `bindings: [{ principalType, principalId, principalName }]`, with user and group names resolved server-side (the id is used when the principal no longer exists).
 - **Webhook intake**: signature/shared-secret authentication is mandatory. A non-empty `webhookAllowedIps` list is an additional source restriction, not an authentication bypass. The socket peer is checked by default; with `ADMIN_TRUST_PROXY=true`, the first `X-Forwarded-For` address is checked instead, so the trusted proxy must overwrite inbound forwarding headers.
+
+### Customize project task instructions
+
+The `GET /projects/:id/effective-configuration/task-instructions` editor
+subresource uses the same resolution and scopes as the effective preview and
+returns the readable task prompt text, action availability, and an opaque
+editor revision. `PUT` with `{ action: "save", revision, content }` requires
+`project.read`, `project.write`, `prompt.create`, and a readable current task
+prompt. It makes a caller-owned instructions prompt, links it to the project,
+and adds the new linked-resource grants for existing project groups atomically.
+`PUT` with `{ action: "reset", revision }` requires a readable inherited task
+prompt and removes only `instructionsPromptId`; it does not delete the old
+prompt or its existing additive grants. Other override keys, including legacy
+native-review settings, are preserved without changing how the runtime
+interprets them.
+
+Both actions return 204 only after application. Stale revisions (including
+after restart) return `TASK_INSTRUCTIONS_STALE`; copy and reset both use
+`ACTIVE_TASKS_CONFIRMATION_REQUIRED` and `confirmedActiveTaskIds`. Task details
+are disclosed only with `task.read`, which is needed to confirm an active
+project. These changes do not start, restart, or transition tasks.
 
 ### Effective project configuration
 
@@ -188,6 +210,41 @@ does not infer hidden values from other data loaded by the SPA. Grouped project
 settings use permission-gated links to the same edit route with an allowlisted
 `?focus=` hint; the client focuses the existing control after navigation passes
 the unsaved-changes guard.
+
+### Shared-change impact previews
+
+Saving a project-only instructions copy refreshes both **What will run** and
+the Prompt Library. The library's usage filter describes readable agent
+references only; project overrides are listed in the prompt's impact preview.
+
+Both endpoints are uncached and return `{ impact }`. They do not mutate
+configuration, invoke providers, or guarantee a complete dependency list.
+
+- `GET /prompts/:id/impact` returns `kind: "prompt"`, `agents` and
+  `projectOverrides` (`{ id, name, slots }`), and `effectiveProjects`
+  (`{ id, name, uses: [{ stage, source }] }`). Stored references can be
+  masked in practice. Effective uses share the effective configuration
+  resolver, including coding retry fallback and native review's agent-owned
+  standing rules. Direct project overrides are listed even when the linked
+  agent is unavailable to the caller.
+- `POST /agents/:id/binding-impact` takes only the proposed prompt IDs
+  (`systemPromptId`, `instructionsPromptId`, `feedbackInstructionsPromptId`,
+  with `null` to clear feedback), optional `type`, and optional
+  `reviewStrategy`. Omitted fields keep their stored values. It returns
+  `kind: "agent_bindings"` and `changes: [{ slot, inheriting, overriding,
+  notUsed }]`, where project entries have only `id` and `name`. Classification
+  is for the proposed configuration, not a readiness check. A switch to or
+  from native review also previews the standing-rules slot.
+
+Only readable resources are returned; there are no hidden-resource totals or
+flags. The UI requires a fetched preview and separate confirmation before
+editing shared prompt content or changing shared agent prompt bindings.
+`SharedChangeConfirmation.tsx` exports `loadPromptImpact(id)`,
+`loadAgentBindingImpact(id, proposal)`, `SharedChangeImpactPreview({ impact })`,
+and `SharedChangeConfirmation({ pending: { impact, apply }, onBack })` for
+reuse by other actions (e.g. restore). Loaders reject if preview is unavailable;
+`apply` is called only on explicit confirmation. These previews are advisory
+snapshots, not locks on configuration or a server-side write precondition.
 
 ## Authentication
 

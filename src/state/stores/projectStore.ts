@@ -24,6 +24,8 @@ import {
   TERMINAL_STATES,
 } from "../../interfaces.js";
 import { normalizeReviewBranches } from "../../domain/reviewRepository.js";
+import type { ProjectTaskInstructionsStore } from "../../domain/projectTaskInstructions.js";
+import { createProjectTaskInstructionsStore } from "./projectTaskInstructionsStore.js";
 import {
   agents,
   projectIntegrationBindings,
@@ -33,7 +35,7 @@ import {
 } from "../schema.js";
 import * as schema from "../schema.js";
 
-export interface ProjectStoreApi {
+export interface ProjectStoreApi extends ProjectTaskInstructionsStore {
   createProject(input: {
     id?: string;
     name: string;
@@ -1081,6 +1083,7 @@ export function createProjectStore(context: ProjectStoreContext): ProjectStoreAp
     listProjects,
     updateProject,
     updateProjectConfiguration,
+    ...createProjectTaskInstructionsStore(db, raw),
     deleteProject,
     adoptOrphanedTasksForProject,
     setProjectEnabled,

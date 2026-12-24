@@ -336,6 +336,7 @@ export function AgentDrawer({ item, prompts, integrations, onClose, onEdit, onTo
 /* ─── 4. Project drawer ──────────────────────────────────────────────── */
 
 interface ProjectDrawerProps {
+  onConfigurationChanged?: (() => void) | undefined;
   item: ApiProject;
   detail?: ApiProjectDetail | null;
   onClose: () => void;
@@ -347,7 +348,7 @@ interface ProjectDrawerProps {
   onStatistics?: () => void;
 }
 
-export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onToggle, onDelete, onAccess, onStatistics }: ProjectDrawerProps): React.JSX.Element {
+export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onToggle, onDelete, onAccess, onStatistics, onConfigurationChanged }: ProjectDrawerProps): React.JSX.Element {
   const skillSources = detail?.skillSources ?? item.skillSources ?? [];
   const skillCount = skillSources.reduce((total, source) => total + source.skills.length, 0);
   const pushTargets = [...(detail?.pushTargets ?? [])].sort((a, b) => a.commitOrder - b.commitOrder);
@@ -469,7 +470,7 @@ export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onTog
         </DetailSection>
       )}
 
-      <EffectiveProjectConfiguration key={`${item.id}:${item.updatedAt}`} projectId={item.id} />
+      <EffectiveProjectConfiguration key={item.id} projectId={item.id} updatedAt={item.updatedAt} onChanged={onConfigurationChanged} />
 
       <details className="project-advanced-settings" open={hasAdvancedSettings || undefined}>
         <summary>Advanced settings</summary>

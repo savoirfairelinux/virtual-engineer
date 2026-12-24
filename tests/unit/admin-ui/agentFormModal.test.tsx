@@ -161,6 +161,38 @@ describe("AgentFormModal presets", () => {
     expect(await save()).toMatchObject({ feedbackInstructionsPromptId: null });
   });
 
+  it("requires a real impact preview before saving changed shared bindings", async () => {
+    const onSaved = renderForm([...prompts, ...builtIns], {
+      id: "agent-1", name: "Legacy coder", type: "coding", integrationId: "copilot-cached",
+      enabled: true, maxConcurrent: null, model: "legacy-model", reviewStrategy: "ve_direct",
+      systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
+      modelConfig: {}, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    openAdvanced();
+    fireEvent.change(screen.getByRole("combobox", { name: /^Feedback Instructions Prompt/ }), {
+      target: { value: "instructions_feedback_code" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText(/impact preview unavailable/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Confirm shared change" })).toBeNull();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/agents/agent-1/binding-impact", expect.objectContaining({ method: "POST" }));
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ impact: {
+      kind: "agent_bindings", changes: [{
+        slot: "feedbackInstructionsPromptId", inheriting: [{ id: "p1", name: "Inheriting project" }],
+        overriding: [{ id: "p2", name: "Overriding project" }], notUsed: [],
+      }],
+    } })));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("Inheriting project")).toBeTruthy();
+    expect(screen.getByText("Overriding project")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm shared change" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/admin/agents/agent-1", expect.objectContaining({ method: "PUT" }));
+  });
+
   it("preserves existing prompt bindings, model and concurrency when advanced settings stay closed", async () => {
     renderForm([...prompts, ...builtIns], {
       id: "agent-1", name: "Legacy coder", type: "coding", integrationId: "copilot-cached",

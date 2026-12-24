@@ -98,6 +98,39 @@ describe("Config drawers", () => {
     vi.spyOn(api, "get").mockImplementation(() => new Promise(() => undefined));
   });
 
+  it("refreshes shared configuration after a local save without losing the save notice", async () => {
+    const configuration: EffectiveProjectConfiguration = {
+      projectId: previewProject.id, projectType: "coding", agent: unavailable,
+      provider: unavailable, model: unavailable, standingRules: unavailable,
+      taskInstructions: unavailable,
+      retry: {
+        instructions: unavailable,
+        limits: { status: "resolved", source: "workflow_settings", value: { maxAgentCycles: 3, maxRetryAttempts: 5 } },
+        reactToCiFailures: { status: "resolved", source: "project", value: false },
+      },
+      review: null,
+    };
+    vi.mocked(api.get).mockResolvedValueOnce({ effectiveConfiguration: configuration })
+      .mockResolvedValueOnce({
+        instructions: { id: "prompt", label: "Shared", source: "agent", content: "Shared text" },
+        revision: "revision", canCustomize: true, canReset: false,
+      })
+      .mockResolvedValue({ effectiveConfiguration: configuration });
+    vi.spyOn(api, "put").mockResolvedValue(undefined);
+    const onConfigurationChanged = vi.fn();
+    const onClose = vi.fn();
+    const { rerender } = render(<ProjectDrawer item={previewProject} onClose={onClose} onConfigurationChanged={onConfigurationChanged} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Manage task instructions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Customize for this project" }));
+    fireEvent.change(screen.getByRole("textbox", { name: /Task instructions replacement/ }), { target: { value: "Only here" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save replacement" }));
+    expect(await screen.findByText("Project task instructions applied.")).toBeTruthy();
+    expect(onConfigurationChanged).toHaveBeenCalledOnce();
+    rerender(<ProjectDrawer item={{ ...previewProject, updatedAt: "2026-01-03T00:00:00Z" }}
+      onClose={onClose} onConfigurationChanged={onConfigurationChanged} />);
+    expect(screen.getByText("Project task instructions applied.")).toBeTruthy();
+  });
+
   it("retrieves the coding preview, shows provenance, and retries without exposing server errors", async () => {
     const effectiveConfiguration: EffectiveProjectConfiguration = {
       projectId: previewProject.id, projectType: "coding",

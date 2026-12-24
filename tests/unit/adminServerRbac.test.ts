@@ -122,6 +122,196 @@ describe("adminServer RBAC and session auth", () => {
     return pluginManager;
   }
 
+  it("requires readable references and prompt creation for project instructions, and shares the bound copy with project groups", async () => {
+    registerBuiltinPlugins();
+    const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
+    const editor = await setupAndLogin("instructions-editor", "Str0ng-Pass-1x", "operator", admin);
+    const member = await setupAndLogin("instructions-member", "Str0ng-Pass-1x", "viewer", admin);
+    await store.deleteBinding("builtin:operator", "user", editor.user.id);
+    const grants = await store.createPolicy({ name: "Instructions access" });
+    await store.createBinding({ policyId: grants.id, principalType: "user", principalId: editor.user.id });
+    const instructions = await store.createPrompt("Original", "Private original", "instructions", admin.user.id);
+    const integration = await store.upsertIntegration({
+      id: "instructions-provider", name: "Copilot", provider: "copilot",
+      enabled: true, configJson: "{}", ownerUserId: admin.user.id,
+    });
+    const agent = await store.createAgent({
+      name: "Instructions agent", type: "coding", modelConfigJson: "{}", integrationId: integration.id,
+      systemPromptId: "system_generic_code", instructionsPromptId: instructions.id, enabled: true, ownerUserId: admin.user.id,
+    });
+    const project = await store.createProject({
+      name: "Scoped instructions", type: "coding", agentId: agent.id, ownerUserId: editor.user.id,
+    });
+    const path = `${baseUrl}/api/admin/projects/${project.id}/effective-configuration/task-instructions`;
+    const headersFor = (session: SessionResponse) => ({
+      authorization: `Bearer ${session.token}`, "content-type": "application/json",
+    });
+    const read = (session: SessionResponse) => fetch(path, { headers: headersFor(session) });
+    const write = (session: SessionResponse, body: unknown) => fetch(path, {
+      method: "PUT", headers: headersFor(session), body: JSON.stringify(body),
+    });
+    const agentRead = { permission: "agent.read", resourceId: agent.id } as const;
+    const integrationRead = { permission: "integration.read", resourceId: integration.id } as const;
+    const originalRead = { permission: "prompt.read", resourceId: instructions.id } as const;
+    await store.setPolicyRules(grants.id, [agentRead, integrationRead]);
+    expect(await (await read(editor)).json()).toEqual({
+      instructions: null, canCustomize: false, canReset: false, revision: null,
+    });
+    expect((await read(member)).status).toBe(403);
+    const adminSnapshot = await (await read(admin)).json() as { revision: string };
+    const save = { action: "save", content: "Local text", revision: adminSnapshot.revision };
+    await expect((await write(editor, save)).json()).resolves.toEqual({ error: "forbidden", permission: "prompt.create" });
+    await store.setPolicyRules(grants.id, [agentRead, integrationRead, { permission: "prompt.create" }]);
+    expect((await write(editor, save)).status).toBe(403);
+    await store.setPolicyRules(grants.id, [agentRead, integrationRead, originalRead, { permission: "prompt.create" }]);
+
+    const group = await store.createGroup({ name: "Project instructions readers" });
+    await store.addUserToGroup(group.id, member.user.id);
+    expect((await fetch(`${baseUrl}/api/admin/projects/${project.id}/access/groups/${group.id}`, {
+      method: "PUT", headers: headersFor(admin), body: JSON.stringify({ permissions: ["project.read", "project.write"] }),
+    })).status).toBe(200);
+    expect((await write(member, save)).status).toBe(403);
+    expect((await write(editor, save)).status).toBe(204);
+
+    const snapshot = await (await read(member)).json() as { instructions: { id: string }; revision: string | null };
+    expect(snapshot).toMatchObject({ instructions: { content: "Local text" }, canCustomize: false, canReset: false, revision: null });
+    expect(await store.getPrompt(snapshot.instructions.id)).toMatchObject({ ownerUserId: editor.user.id });
+    const rules = await store.listPolicyRules(`project-access:${project.id}:group:${group.id}`);
+    expect(rules).toEqual(expect.arrayContaining(["prompt.read", "prompt.write"].map((permission) =>
+      expect.objectContaining({ permission, resourceId: snapshot.instructions.id }))));
+    await store.setPolicyRules(grants.id, [agentRead, integrationRead, originalRead]);
+    const resetSnapshot = await (await read(editor)).json() as { revision: string | null };
+    expect(resetSnapshot).toMatchObject({ canCustomize: false, canReset: true, revision: expect.any(String) });
+    expect((await write(editor, { action: "reset", revision: resetSnapshot.revision })).status).toBe(204);
+    expect(await store.getPrompt(snapshot.instructions.id)).toMatchObject({ content: "Local text" });
+    expect(await store.listPolicyRules(`project-access:${project.id}:group:${group.id}`)).toEqual(rules);
+  });
+
+  it("previews shared prompt references and effective uses without exposing unreadable resources", async () => {
+    registerBuiltinPlugins();
+    const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
+    const reader = await setupAndLogin("reader", "Str0ng-Pass-1x", "viewer", admin);
+    const viewer = (await store.listPolicies()).find((policy) => policy.name === "Viewer");
+    await store.deleteBinding(viewer!.id, "user", reader.user.id);
+    const policy = await store.createPolicy({ name: "Impact reader" });
+    await store.createBinding({ policyId: policy.id, principalType: "user", principalId: reader.user.id });
+    const prompt = await store.createPrompt("Shared task prompt", "body", "instructions");
+    const unreadablePrompt = await store.createPrompt("Hidden prompt", "body", "instructions", admin.user.id);
+    await store.upsertIntegration({ id: "copilot-impact", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    const coder = await store.createAgent({
+      name: "Shared coder", type: "coding", integrationId: "copilot-impact", enabled: true,
+      modelConfigJson: "{}", systemPromptId: "system_generic_code", instructionsPromptId: prompt.id,
+    });
+    const hiddenAgent = await store.createAgent({
+      name: "Hidden agent", type: "coding", integrationId: "copilot-impact", enabled: true,
+      modelConfigJson: "{}", systemPromptId: "system_generic_code", instructionsPromptId: prompt.id, ownerUserId: admin.user.id,
+    });
+    const inherited = await store.createProject({ name: "Inherited", type: "coding", agentId: coder.id });
+    const local = await store.createProject({
+      name: "Local", type: "coding", agentId: coder.id,
+      agentOverrideJson: JSON.stringify({
+        instructionsPromptId: "instructions_generic_code", feedbackInstructionsPromptId: ` ${prompt.id} `,
+      }),
+    });
+    const masked = await store.createProject({
+      name: "Masked", type: "coding", agentId: coder.id,
+      agentOverrideJson: JSON.stringify({ instructionsPromptId: "instructions_generic_code", feedbackInstructionsPromptId: "  " }),
+    });
+    await store.createProject({ name: "Hidden project", type: "coding", agentId: coder.id, ownerUserId: admin.user.id });
+    const hiddenLink = await store.createProject({ name: "Hidden link", type: "coding", agentId: hiddenAgent.id });
+    await store.setPolicyRules(policy.id, [
+      { permission: "prompt.read", resourceId: prompt.id },
+      { permission: "agent.read", resourceId: coder.id },
+      { permission: "integration.read", resourceId: "copilot-impact" },
+      ...[inherited, local, masked, hiddenLink].map(({ id }) => ({ permission: "project.read" as const, resourceId: id })),
+    ]);
+    const read = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/prompts/${id}/impact`, {
+      headers: { authorization: `Bearer ${reader.token}` },
+    });
+    expect((await read(unreadablePrompt.id)).status).toBe(403);
+    const response = await read(prompt.id);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({
+      impact: {
+        kind: "prompt",
+        agents: [{ id: coder.id, name: coder.name, slots: ["instructionsPromptId"] }],
+        projectOverrides: [{ id: local.id, name: local.name, slots: ["feedbackInstructionsPromptId"] }],
+        effectiveProjects: [
+          { id: inherited.id, name: inherited.name, uses: [
+            { stage: "task", source: "agent" }, { stage: "retry", source: "agent" },
+          ] },
+          { id: local.id, name: local.name, uses: [{ stage: "retry", source: "project_override" }] },
+        ],
+      },
+    });
+    const bindingPreview = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/agents/${id}/binding-impact`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${reader.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ feedbackInstructionsPromptId: prompt.id }),
+    });
+    expect((await bindingPreview(hiddenAgent.id)).status).toBe(403);
+    expect(await (await bindingPreview(coder.id)).json()).toEqual({ impact: {
+      kind: "agent_bindings",
+      changes: [{
+        slot: "feedbackInstructionsPromptId",
+        inheriting: [{ id: inherited.id, name: inherited.name }],
+        overriding: [{ id: local.id, name: local.name }, { id: masked.id, name: masked.name }],
+        notUsed: [],
+      }],
+    } });
+
+    await store.updateAgent(coder.id, { instructionsPromptId: "instructions_generic_code", feedbackInstructionsPromptId: prompt.id });
+    expect(await (await read(prompt.id)).json()).toMatchObject({ impact: {
+      agents: [{ id: coder.id, name: coder.name, slots: ["feedbackInstructionsPromptId"] }],
+      effectiveProjects: [
+        { id: inherited.id, name: inherited.name, uses: [{ stage: "retry", source: "agent" }] },
+        { id: local.id, name: local.name, uses: [{ stage: "retry", source: "project_override" }] },
+      ],
+    } });
+  });
+
+  it("distinguishes native review's ignored project system override from its effective agent binding", async () => {
+    registerBuiltinPlugins();
+    const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
+    await store.upsertIntegration({ id: "copilot-impact", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    const local = await store.createPrompt("Local review rules", "body", "system");
+    const agent = await store.createAgent({
+      name: "Native reviewer", type: "review", integrationId: "copilot-impact", enabled: true,
+      modelConfigJson: JSON.stringify({ providerOptions: { reviewStrategy: "copilot_native" } }),
+      systemPromptId: "system_review", instructionsPromptId: "instructions_review",
+    });
+    const project = await store.createProject({
+      name: "Native project", type: "review", agentId: agent.id,
+      agentOverrideJson: JSON.stringify({ systemPromptId: local.id, instructionsPromptId: "instructions_review" }),
+    });
+    const headers = { authorization: `Bearer ${admin.token}`, "content-type": "application/json" };
+    const read = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/prompts/${id}/impact`, { headers });
+    expect(await (await read(local.id)).json()).toEqual({ impact: {
+      kind: "prompt", agents: [], effectiveProjects: [],
+      projectOverrides: [{ id: project.id, name: project.name, slots: ["systemPromptId"] }],
+    } });
+    expect(await (await read("system_review")).json()).toMatchObject({ impact: {
+      effectiveProjects: [{ id: project.id, name: project.name, uses: [{ stage: "standing", source: "agent" }] }],
+    } });
+    const preview = (reviewStrategy: string, systemPromptId: string): Promise<Response> =>
+      fetch(`${baseUrl}/api/admin/agents/${agent.id}/binding-impact`, {
+        headers, method: "POST",
+        body: JSON.stringify({ type: "review", systemPromptId, instructionsPromptId: "new-instructions", reviewStrategy }),
+      });
+    const visible = { id: project.id, name: project.name };
+    expect(await (await preview("ve_direct", "system_review")).json()).toEqual({ impact: {
+      kind: "agent_bindings", changes: [
+        { slot: "systemPromptId", inheriting: [], overriding: [visible], notUsed: [] },
+        { slot: "instructionsPromptId", inheriting: [], overriding: [visible], notUsed: [] },
+      ],
+    } });
+    await store.updateAgent(agent.id, { modelConfigJson: "{}" });
+    expect(await (await preview("copilot_native", "system_review")).json()).toMatchObject({ impact: {
+      changes: [{ slot: "systemPromptId", inheriting: [visible], overriding: [] }, { slot: "instructionsPromptId" }],
+    } });
+  });
+
   it("scopes effective configuration to the project and redacts each unreadable reference", async () => {
     const pluginManager = await restartWithPluginManager();
     const connector = vi.spyOn(pluginManager, "getConnectorForIntegration");

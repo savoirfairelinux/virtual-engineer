@@ -4,6 +4,7 @@ import { api } from "../../api.ts";
 import type { ApiPrompt } from "../../types.ts";
 import { Icon } from "../../components/Icon.tsx";
 import { promptCopyLabel, promptLabel } from "./promptLabel.ts";
+import { loadPromptImpact, SharedChangeConfirmation, type PendingSharedChange } from "./SharedChangeConfirmation.tsx";
 
 const PROMPT_TYPE_LABELS = {
   system: "System Prompt",
@@ -46,6 +47,7 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
   const [promptType, setPromptType] = useState<"system" | "instructions">(initialPrompt?.promptType ?? "instructions");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingSharedChange | null>(null);
 
   const handleSave = async (): Promise<void> => {
     if (readOnly) return;
@@ -56,8 +58,11 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
     setError(null);
     try {
       if (prompt) {
-        await api.put(`/api/admin/prompts/${prompt.id}`, { content });
-        onSaved();
+        const impact = await loadPromptImpact(prompt.id);
+        setPending({ impact, apply: async () => {
+          await api.put(`/api/admin/prompts/${prompt.id}`, { content });
+          onSaved();
+        } });
       } else {
         const { prompt: createdPrompt } = await api.post<{ prompt: ApiPrompt }>("/api/admin/prompts", { label: trimmedLabel, content, promptType });
         onSaved(createdPrompt);
@@ -72,6 +77,14 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
   const title = prompt
     ? `${readOnly ? "Prompt" : "Edit Prompt"} — ${promptLabel(prompt, prompts)}`
     : sourcePrompt ? `Copy Prompt — ${promptLabel(sourcePrompt, prompts)}` : "New Prompt";
+
+  if (pending) {
+    return (
+      <Modal title={title} width={700} onClose={onClose}>
+        <SharedChangeConfirmation pending={pending} onBack={() => setPending(null)} />
+      </Modal>
+    );
+  }
 
   return (
     <Modal
@@ -111,6 +124,7 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
             placeholder={PROMPT_TYPE_EXAMPLES[promptType]}
             readOnly={readOnly}
             onChange={(e) => setContent(e.target.value)}
+            disabled={saving}
             style={{ minHeight: "360px" }}
           />
         </Field>
@@ -127,7 +141,7 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
           )}
           {!readOnly && (
             <button className="btn primary" data-tour="prompt-form-actions" onClick={handleSave} disabled={saving}>
-              {saving ? "Saving…" : isEdit ? "Save changes" : "Create prompt"}
+              {saving ? (isEdit ? "Loading impact…" : "Saving…") : isEdit ? "Save changes" : "Create prompt"}
             </button>
           )}
         </FormActions>

@@ -86,7 +86,7 @@ export async function relaunchFailedTasksForProject(
   }
 }
 
-export interface ProjectsRouteStore {
+export interface ProjectsRouteStore extends Partial<import("../domain/projectTaskInstructions.js").ProjectTaskInstructionsStore> {
   createProject(input: {
     id?: string;
     name: string;
