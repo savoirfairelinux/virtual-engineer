@@ -396,6 +396,8 @@ The dashboard includes a portal-rendered spotlight tutorial for the top-level Ov
 
 Configuration forms, including private prompt copies and edited runtime-policy YAML, register unsaved state with the parent app. Internal section navigation, top-level navigation, logout, browser Back/Forward, reload, and tab close warn before discarding changes. Accepted navigation clears the guard; successful saves return to the relevant detail/list page. The history controller uses indexed `pushState`/`popstate` entries so rejecting Back/Forward restores the current entry without overwriting history. System Settings participates in the same guard despite remaining an inline section form; a background refresh does not replace fields being edited. Changing the selected agent while editing loads the new agent instead of silently retaining the old edit target. Project-access lookup, enable/disable actions, audit pages, and statistics show errors or discard stale responses instead of silently showing outdated results.
 
+**Search settings** is available above the Configuration workspace on every page. It searches visible sections and curated terms such as `retry` (System Settings), `branch` (Projects), and `instructions` (Agents Library and Prompts), plus the names of readable projects, agents, prompts, and connections. It uses the already-loaded collections and checks both section and resource permissions, including ownership. It does not search prompt bodies, integration configuration, or other setting values. Results open existing section or detail URLs through the unsaved-changes guard without changing the navigation rail or per-section filters. Results are announced as you type; use Enter to open the first match, Tab to reach individual links, or Escape to clear the search. The search and results stay inline on narrow screens.
+
 Prompt lists and all three agent prompt selectors disambiguate duplicate labels with a built-in marker or the custom prompt's full id. Unique labels remain unchanged; option values always remain prompt ids. The private-copy action uses the existing layers icon.
 
 On desktop, the 248px Configuration rail stays visible and the central workspace expands to 1280px, and lists, detail pages, and forms all share that same width. Detail pages may use two columns and form actions remain visible near the viewport edge. At widths up to 900px, the grouped rail becomes a sticky horizontal selector with compact group labels, details collapse to one column, entity rows wrap, and actions remain reachable without an overlay.
@@ -488,6 +490,7 @@ The supported server-side model is `projects` / `project_*`. There are no `/api/
 - `tests/unit/admin-ui/configNavigation.test.tsx`
 - `tests/unit/admin-ui/configListFilters.test.ts`
 - `tests/unit/admin-ui/configListSearch.test.tsx`
+- `tests/unit/admin-ui/settingsSearch.test.tsx`
 - `tests/unit/admin-ui/guidedTour.test.tsx`
 - `tests/unit/admin-ui/topBar.test.tsx`
 - `tests/unit/admin-ui/taskQueueIndicator.test.tsx`
