@@ -22,7 +22,7 @@ describe("Configuration navigation guard", () => {
     vi.restoreAllMocks();
   });
 
-  it("explains missing project prerequisites and routes the setup actions through the draft guard", () => {
+  it("explains missing project prerequisites and guards leaving the setup page", () => {
     window.history.replaceState({}, "", "#config/projects/new");
     render(
       <CurrentUserProvider value={{ user: admin, isAdmin: true, canOperate: true, can: makeCan(admin) }}>
@@ -31,10 +31,11 @@ describe("Configuration navigation guard", () => {
       </CurrentUserProvider>,
     );
 
+    fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "coding" } });
     expect(screen.getByText(/No enabled coding agents/)).toBeTruthy();
     expect(screen.getByText(/No enabled ticketing integrations/)).toBeTruthy();
     expect(screen.getByText(/No enabled source control integrations/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Open Agents Library" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Create coding agent" })).toBeTruthy();
     const name = screen.getByRole("textbox", { name: /^Name/ });
     fireEvent.change(name, { target: { value: "Keep this draft" } });
     fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "review" } });
@@ -43,7 +44,7 @@ describe("Configuration navigation guard", () => {
     expect(screen.queryByText(/No enabled ticketing integrations/)).toBeNull();
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    const setup = screen.getByRole("button", { name: "Open Integrations" });
+    const setup = within(screen.getByRole("complementary")).getByRole("button", { name: /Integrations/ });
     fireEvent.click(setup);
     expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
     expect(name).toHaveProperty("value", "Keep this draft");

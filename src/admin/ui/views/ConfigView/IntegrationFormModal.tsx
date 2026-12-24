@@ -11,7 +11,7 @@ interface Props {
   integration?: ApiIntegration | undefined;
   plugins: ApiPlugin[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (created?: ApiIntegration) => void;
   onDirtyChange: (dirty: boolean) => void;
 }
 
@@ -729,12 +729,13 @@ export function IntegrationFormModal({ integration, plugins, onClose, onSaved, o
     try {
       if (isEdit) {
         await api.put(`/api/admin/integrations/${integration!.id}`, { name, config });
+        onSaved();
       } else {
         const snapshot = { provider: selectedType, name, config };
         if (!(await testConnection(snapshot))) return;
-        await api.post("/api/admin/integrations", snapshot);
+        const response = await api.post<{ integration: ApiIntegration }>("/api/admin/integrations", snapshot);
+        onSaved(response?.integration);
       }
-      onSaved();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
     } finally {
@@ -767,7 +768,7 @@ export function IntegrationFormModal({ integration, plugins, onClose, onSaved, o
     <Modal
       title={isEdit ? `Edit — ${integration!.name}` : "Add Integration"}
       sub={plugin ? `Configure ${plugin.name} integration` : undefined}
-      onClose={onClose}
+      onClose={saving && !isEdit ? () => undefined : onClose}
       footer={
         <div
           data-tour="integration-form-actions"
@@ -777,7 +778,7 @@ export function IntegrationFormModal({ integration, plugins, onClose, onSaved, o
             {testing ? "Testing…" : <><Icon name="bolt" size={13} /> Test</>}
           </button>
           <span className="spacer" />
-          <button className="btn" onClick={onClose}>Cancel</button>
+          <button className="btn" onClick={onClose} disabled={saving && !isEdit}>Cancel</button>
           <button className="btn primary" onClick={handleSave} disabled={saving || testing}>
             {testing && !isEdit ? "Testing…" : saving ? "Saving…" : isEdit ? "Save changes" : "Add integration"}
           </button>

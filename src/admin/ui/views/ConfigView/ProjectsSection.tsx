@@ -7,12 +7,15 @@ import { api } from "../../api.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { makeHasPermission, useCurrentUser } from "../../authContext.tsx";
 import { ProjectFormModal } from "./ProjectFormModal.tsx";
+import { AgentFormModal } from "./AgentFormModal.tsx";
+import { IntegrationFormModal } from "./IntegrationFormModal.tsx";
+import { ConfigPageSurface } from "./ConfigPageSurface.tsx";
 import { ProjectDrawer } from "./ConfigDrawers.tsx";
 import { ProjectStatisticsView } from "./ProjectStatisticsView.tsx";
 import { projectListConfig } from "./configListConfigs.ts";
 import { EMPTY_LIST_FILTER, applyListFilter } from "./listFilters.ts";
 import { FieldSelect, Modal } from "../../components/Modal.tsx";
-import type { ApiMe, ApiProject, ApiProjectDetail } from "../../types.ts";
+import type { ApiAgent, ApiIntegration, ApiMe, ApiProject, ApiProjectDetail } from "../../types.ts";
 import type { ConfigSectionProps } from "./index.tsx";
 
 export function canViewProjectStatistics(
@@ -25,7 +28,7 @@ export function canViewProjectStatistics(
 }
 
 export function ProjectsSection({
-  projects, agents, integrations, onRefresh, route, navigate, markClean, setDirty, listFilter, onListFilterChange,
+  projects, agents, integrations, plugins, prompts, onRefresh, route, navigate, markClean, setDirty, listFilter, onListFilterChange,
 }: ConfigSectionProps): JSX.Element {
   const [accessProject, setAccessProject] = useState<ApiProject | null>(null);
   const { can, isAdmin, user } = useCurrentUser();
@@ -39,7 +42,7 @@ export function ProjectsSection({
   const detailId = route.section === "projects" && route.mode === "detail" ? route.id : null;
   const editingId = route.section === "projects" && route.mode === "edit" ? route.id : null;
   const statisticsId = route.section === "projects" && route.mode === "statistics" ? route.id : null;
-  const detailItem = detailId ? projects.find((project) => project.id === detailId) : undefined;
+  const listedDetail = detailId ? projects.find((project) => project.id === detailId) : undefined;
   const statisticsItem = statisticsId ? projects.find((project) => project.id === statisticsId) : undefined;
 
   useEffect(() => {
@@ -61,14 +64,17 @@ export function ProjectsSection({
   }, [editingId, navigate]);
 
   const [projectDetail, setProjectDetail] = useState<ApiProjectDetail | null>(null);
-  const detailUpdatedAt = detailItem?.updatedAt;
+  const [failedDetailId, setFailedDetailId] = useState<string | null>(null);
+  const detailItem = listedDetail ?? (projectDetail?.id === detailId ? projectDetail : undefined);
+  const detailUpdatedAt = listedDetail?.updatedAt;
   useEffect(() => {
     setProjectDetail(null);
+    setFailedDetailId(null);
     if (!detailId) return;
     let cancelled = false;
     void api.get<{ project: ApiProjectDetail }>(`/api/admin/projects/${detailId}`)
       .then(({ project }) => { if (!cancelled) setProjectDetail(project); })
-      .catch(() => { /* drawer falls back to list data */ });
+      .catch(() => { if (!cancelled) setFailedDetailId(detailId); });
     return () => { cancelled = true; };
   }, [detailId, detailUpdatedAt]);
 
@@ -105,11 +111,12 @@ export function ProjectsSection({
     return agents.find((a) => a.id === id)?.name ?? id.slice(0, 12);
   }
 
-  function handleSaved() {
+  function handleSaved(created?: ApiProjectDetail) {
     markClean();
     onRefresh();
-    navigate(editingId
-      ? { section: "projects", mode: "detail", id: editingId }
+    const detail = editingId ?? (created && can("project.read", created.id, created.ownerUserId ?? null) ? created.id : null);
+    navigate(detail
+      ? { section: "projects", mode: "detail", id: detail }
       : { section: "projects", mode: "list" });
   }
 
@@ -126,7 +133,9 @@ export function ProjectsSection({
   }
 
   if (route.mode === "detail") {
-    if (!detailItem) return <ProjectMissing onBack={() => navigate({ section: "projects", mode: "list" })} />;
+    if (!detailItem) return failedDetailId === detailId
+      ? <ProjectMissing onBack={() => navigate({ section: "projects", mode: "list" })} />
+      : <div role="status" className="placeholder config-page-loading">Loading project…</div>;
     if (accessProject) {
       return <ProjectAccessEditor project={accessProject} onClose={() => setAccessProject(null)} />;
     }
@@ -153,11 +162,19 @@ export function ProjectsSection({
     );
   }
 
-  if (route.mode === "create" || route.mode === "edit") {
-    if (route.mode === "edit" && !editingProject) {
+  if (route.mode === "create") {
+    return <ProjectSetup
+      agents={agents} integrations={integrations} plugins={plugins} prompts={prompts}
+      onClose={() => navigate({ section: "projects", mode: "list" })}
+      onSaved={handleSaved} onDraftChange={() => setDirty(true)} onRefresh={onRefresh}
+    />;
+  }
+
+  if (route.mode === "edit") {
+    if (!editingProject) {
       return <div className="placeholder config-page-loading">{busy ? "Loading project…" : "Project unavailable."}</div>;
     }
-    if (route.mode === "edit" && editingProject && !can("project.write", editingProject.id, editingProject.ownerUserId ?? null)) {
+    if (!can("project.write", editingProject.id, editingProject.ownerUserId ?? null)) {
       return <ProjectMissing onBack={() => navigate({ section: "projects", mode: "list" })} />;
     }
     return (
@@ -271,6 +288,86 @@ export function ProjectsSection({
 
     </>
   );
+}
+
+type SetupCapability = ApiIntegration["domainCapabilities"][number];
+type DependencySetup =
+  | { readonly kind: "agent"; readonly purpose: ApiAgent["type"]; readonly select: (agent: ApiAgent) => void }
+  | { readonly kind: "connection"; readonly capability: SetupCapability; readonly select: (integration: ApiIntegration) => void };
+
+type ProjectSetupProps = Pick<ConfigSectionProps, "agents" | "integrations" | "plugins" | "prompts" | "onRefresh"> & {
+  readonly onClose: () => void;
+  readonly onSaved: (project?: ApiProjectDetail) => void;
+  readonly onDraftChange: () => void;
+};
+
+function ProjectSetup({ agents, integrations, plugins, prompts, onClose, onSaved, onDraftChange, onRefresh }: ProjectSetupProps): JSX.Element {
+  const { can, user } = useCurrentUser();
+  const [dependency, setDependency] = useState<DependencySetup | null>(null);
+  const [newAgents, setNewAgents] = useState<readonly ApiAgent[]>([]);
+  const [newIntegrations, setNewIntegrations] = useState<readonly ApiIntegration[]>([]);
+  const dependencyDirty = useRef(false);
+  const availableAgents = useMemo(
+    () => [...agents, ...newAgents.filter((item) => !agents.some(({ id }) => id === item.id))],
+    [agents, newAgents],
+  );
+  const availableIntegrations = useMemo(
+    () => [...integrations, ...newIntegrations.filter((item) => !integrations.some(({ id }) => id === item.id))],
+    [integrations, newIntegrations],
+  );
+  const canCreateAgent = can("agent.create") && can("agent.read", undefined, user?.id ?? null);
+  const connectionOptions = can("integration.create") && can("integration.read", undefined, user?.id ?? null)
+    ? plugins.filter((plugin) => plugin.unavailableReason === undefined)
+    : [];
+  function closeDependency(): void {
+    if (dependencyDirty.current && !window.confirm("Discard unsaved dependency changes?")) return;
+    dependencyDirty.current = false;
+    setDependency(null);
+  }
+  function finishDependency(): void {
+    dependencyDirty.current = false;
+    setDependency(null);
+    onRefresh();
+  }
+
+  return <>
+    <div hidden={dependency !== null}>
+      <ProjectFormModal
+        agents={availableAgents} integrations={availableIntegrations} onClose={onClose}
+        onSaved={onSaved} onDraftChange={onDraftChange}
+        {...(canCreateAgent ? { onCreateAgent: (purpose, select) => setDependency({ kind: "agent", purpose, select }) } : {})}
+        creatableCapabilities={connectionOptions.flatMap((plugin) => plugin.domainCapabilities)}
+        onCreateConnection={(capability, select) => setDependency({ kind: "connection", capability, select })}
+      />
+    </div>
+    {dependency && <ConfigPageSurface isPage={false}>
+      <div data-config-ignore-dirty onChangeCapture={() => { dependencyDirty.current = true; }}>
+        {dependency.kind === "agent"
+          ? <AgentFormModal
+              projectPurpose={dependency.purpose} integrations={availableIntegrations} plugins={plugins} prompts={prompts}
+              onClose={closeDependency}
+              onSaved={finishDependency}
+              onCreated={(agent) => {
+                if (can("agent.read", agent.id, agent.ownerUserId ?? null)) {
+                  setNewAgents((current) => [...current, agent]);
+                  dependency.select(agent);
+                }
+              }}
+            />
+          : <IntegrationFormModal
+              plugins={connectionOptions.filter((plugin) => plugin.domainCapabilities.includes(dependency.capability))}
+              onClose={closeDependency} onDirtyChange={(dirty) => { dependencyDirty.current = dirty; }}
+              onSaved={(integration) => {
+                if (integration && can("integration.read", integration.id, integration.ownerUserId ?? null)) {
+                  setNewIntegrations((current) => [...current, integration]);
+                  dependency.select(integration);
+                }
+                finishDependency();
+              }}
+            />}
+      </div>
+    </ConfigPageSurface>}
+  </>;
 }
 
 const PROJECT_ACCESS_OPTIONS = [

@@ -28,6 +28,9 @@ function SearchableSelect({
   searchPlaceholder = "Search…",
   emptyMessage = "No matches.",
   freeTextPlaceholder,
+  manualLabel,
+  id,
+  "aria-describedby": describedBy,
   placeholderLabel = "— select —",
   dataTour,
 }: {
@@ -40,11 +43,15 @@ function SearchableSelect({
   searchPlaceholder?: string;
   emptyMessage?: string;
   freeTextPlaceholder?: string;
+  manualLabel?: string | undefined;
+  id?: string;
+  "aria-describedby"?: string;
   placeholderLabel?: string;
   dataTour?: string | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [manual, setManual] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -63,15 +70,20 @@ function SearchableSelect({
     };
   }, [open]);
 
-  if (options.length === 0) {
+  if (options.length === 0 || manual) {
     return (
+      <>
       <FieldInput
+        id={id}
+        aria-describedby={describedBy}
         {...(dataTour ? { "data-tour": dataTour } : {})}
         value={value}
-        placeholder={loading ? "Loading…" : (freeTextPlaceholder ?? "")}
-        disabled={loading || disabled}
+        placeholder={loading && !manual ? "Loading…" : (freeTextPlaceholder ?? "")}
+        disabled={(loading && !manual) || disabled}
         onChange={(e) => (onFreeText ?? onChange)(e.target.value)}
       />
+      {manual && <button type="button" className="btn ghost" onClick={() => setManual(false)}>Use discovered options</button>}
+      </>
     );
   }
 
@@ -147,6 +159,10 @@ function SearchableSelect({
           </div>
         </div>
       )}
+      {manualLabel && <button type="button" className="btn ghost" onClick={() => {
+        setOpen(false);
+        setManual(true);
+      }}>{manualLabel}</button>}
     </div>
   );
 }
@@ -156,11 +172,13 @@ export function TargetBranchField({
   repoKey,
   value,
   onChange,
+  allowManual = false,
 }: {
   integrationId: string;
   repoKey: string;
   value: string;
   onChange: (value: string) => void;
+  allowManual?: boolean;
 }) {
   const { branches, loading } = useBranchOptions(integrationId, repoKey);
   const options = useMemo<SelectOption[]>(() => branches.map((b) => ({ value: b, label: b })), [branches]);
@@ -181,6 +199,7 @@ export function TargetBranchField({
         loading={loading}
         searchPlaceholder="Search branches…"
         freeTextPlaceholder="main"
+        manualLabel={allowManual ? "Enter branch manually" : undefined}
         emptyMessage="No branches match this search."
         dataTour="project-target-branch"
       />
@@ -199,6 +218,7 @@ export function RepositoryKeyField({
   required,
   placeholder,
   dataTour,
+  allowManual = false,
 }: {
   label: string;
   hint?: string;
@@ -210,15 +230,16 @@ export function RepositoryKeyField({
   required?: boolean;
   placeholder: string;
   dataTour?: string | undefined;
+  allowManual?: boolean;
 }) {
   const { repositories, loading } = useRepositoryOptions(integrationId, integrations);
   const selected = useMemo(() => repositories.find((repo) => repo.key === value) ?? null, [repositories, value]);
 
   useEffect(() => {
-    if (repositories.length > 0 && value && !selected) {
+    if (!allowManual && repositories.length > 0 && value && !selected) {
       onChange("");
     }
-  }, [onChange, repositories, selected, value]);
+  }, [allowManual, onChange, repositories, selected, value]);
 
   const handleSelect = (key: string) => {
     onChange(key);
@@ -247,6 +268,7 @@ export function RepositoryKeyField({
         loading={loading}
         searchPlaceholder="Search repositories by name or key"
         freeTextPlaceholder={placeholder}
+        manualLabel={allowManual ? "Enter repository key manually" : undefined}
         emptyMessage="No repositories match this search."
         dataTour={dataTour}
       />
@@ -260,18 +282,20 @@ export function TicketProjectKeyField({
   value,
   onChange,
   required,
+  allowManual = false,
 }: {
   integrationId: string;
   integrations: ApiIntegration[];
   value: string;
   onChange: (v: string) => void;
   required?: boolean;
+  allowManual?: boolean;
 }) {
   const { ticketProjects, loading } = useTicketProjectOptions(integrationId, integrations);
   const selected = useMemo(() => ticketProjects.find((p) => p.key === value) ?? null, [ticketProjects, value]);
   useEffect(() => {
-    if (ticketProjects.length > 0 && value && !selected) onChange("");
-  }, [onChange, ticketProjects, selected, value]);
+    if (!allowManual && ticketProjects.length > 0 && value && !selected) onChange("");
+  }, [allowManual, onChange, ticketProjects, selected, value]);
 
   const hint = loading
     ? "Loading projects…"
@@ -298,6 +322,7 @@ export function TicketProjectKeyField({
         loading={loading}
         searchPlaceholder="Search projects by name or key"
         freeTextPlaceholder="PROJECT_KEY"
+        manualLabel={allowManual ? "Enter ticket project key manually" : undefined}
         emptyMessage="No projects match this search."
         dataTour="project-ticket-key"
       />
@@ -313,6 +338,7 @@ export function RepositoryKeysField({
   value,
   onChange,
   required,
+  allowManual = false,
 }: {
   label: string;
   hint?: string;
@@ -321,10 +347,13 @@ export function RepositoryKeysField({
   value: string[];
   onChange: (nextValue: string[]) => void;
   required?: boolean;
+  allowManual?: boolean;
 }) {
   const { repositories, loading } = useRepositoryOptions(integrationId, integrations);
   const [search, setSearch] = useState("");
   const [open, setOpen] = useState(false);
+  const [manual, setManual] = useState(false);
+  const [manualText, setManualText] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -342,11 +371,14 @@ export function RepositoryKeysField({
   }, [open]);
 
   useEffect(() => {
-    if (repositories.length > 0) {
+    if (!allowManual && repositories.length > 0) {
       const next = value.filter((key) => repositories.some((repo) => repo.key === key));
       if (next.length !== value.length) onChange(next);
     }
-  }, [onChange, repositories, value]);
+  }, [allowManual, onChange, repositories, value]);
+
+  const parseKeys = (text: string): string[] => text.split(",").map((key) => key.trim()).filter(Boolean);
+  const selectedKeys = value.join(", ");
 
   const normalizedSearch = search.trim().toLowerCase();
   const filteredRepositories = normalizedSearch.length > 0
@@ -371,8 +403,17 @@ export function RepositoryKeysField({
   };
 
   return (
-    <Field label={label} required={required} hint={hint ?? (repositories.length > 0 ? `${value.length} of ${repositories.length} selected` : "Enter repository keys manually if discovery is unavailable")}>
-      {repositories.length > 0 ? (
+    <Field
+      label={label}
+      required={required}
+      hint={hint ?? (repositories.length > 0 ? `${value.length} of ${repositories.length} selected` : "Enter repository keys manually if discovery is unavailable")}
+      labelAction={allowManual && repositories.length > 0 ? <button type="button" className="btn ghost" onClick={() => {
+        setOpen(false);
+        setManualText(selectedKeys);
+        setManual(!manual);
+      }}>{manual ? "Use discovered repositories" : "Enter repository keys manually"}</button> : undefined}
+    >
+      {repositories.length > 0 && !manual ? (
         <div ref={containerRef} style={{ position: "relative" }}>
           <button
             type="button"
@@ -460,10 +501,13 @@ export function RepositoryKeysField({
         </div>
       ) : (
         <FieldInput
-          value={value.join(", ")}
-          placeholder={loading ? "Loading repositories…" : "repo-a, repo-b"}
-          onChange={(e) => onChange(e.target.value.split(",").map((s) => s.trim()).filter(Boolean))}
-          disabled={loading}
+          value={selectedKeys === parseKeys(manualText).join(", ") ? manualText : selectedKeys}
+          placeholder={loading && !manual ? "Loading repositories…" : "repo-a, repo-b"}
+          onChange={(e) => {
+            setManualText(e.target.value);
+            onChange(parseKeys(e.target.value));
+          }}
+          disabled={loading && !manual}
         />
       )}
     </Field>

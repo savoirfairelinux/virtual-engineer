@@ -40,6 +40,7 @@ interface AvailableModel {
 
 interface Props {
   agent?: ApiAgent | undefined;
+  projectPurpose?: ApiAgent["type"];
   integrations: ApiIntegration[];
   plugins: ApiPlugin[];
   prompts: ApiPrompt[];
@@ -47,6 +48,7 @@ interface Props {
   mcpServerOptions?: ApiMcpServerOption[] | undefined;
   onClose: () => void;
   onSaved: (createdAgentId?: string) => void;
+  onCreated?: (agent: ApiAgent) => void;
 }
 
 interface AgentForm extends Record<keyof AgentPromptBindings, string | undefined> {
@@ -77,7 +79,7 @@ function initialProviderOptions(agent: ApiAgent | undefined): Record<string, str
   );
 }
 
-export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServerOptions, onClose, onSaved }: Props): React.JSX.Element {
+export function AgentFormModal({ agent, projectPurpose, integrations, plugins, prompts, mcpServerOptions, onClose, onSaved, onCreated }: Props): React.JSX.Element {
   const isEdit = !!agent;
   const systemPrompts = prompts.filter((prompt) => prompt.promptType === "system");
   const instructionsPrompts = prompts.filter((prompt) => prompt.promptType === "instructions");
@@ -85,7 +87,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
 
   const [form, setForm] = useState<AgentForm>({
     name: agent?.name ?? "",
-    type: agent?.type ?? "coding",
+    type: agent?.type ?? projectPurpose ?? "coding",
     reviewStrategy: agent?.reviewStrategy ?? "ve_direct",
     reviewDepth: agent?.reviewDepth ?? "standard",
     reviewCodeTools: agent?.reviewCodeTools ?? [],
@@ -350,7 +352,8 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         await api.put(`/api/admin/agents/${agent!.id}`, payload);
         onSaved();
       } else {
-        const response = await api.post<{ agent: { id: string } }>("/api/admin/agents", payload);
+        const response = await api.post<{ agent: ApiAgent }>("/api/admin/agents", payload);
+        if (response?.agent) onCreated?.(response.agent);
         onSaved(response?.agent?.id);
       }
     } catch (e) {
@@ -568,15 +571,15 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
   );
 
   return (
-    <Modal title={isEdit ? `Edit Agent — ${agent!.name}` : "New Agent"} onClose={onClose}>
+    <Modal title={isEdit ? `Edit Agent — ${agent!.name}` : "New Agent"} onClose={projectPurpose && saving ? () => undefined : onClose}>
       <FormRow>
         <div data-tour="agent-form-basics" style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
           <Field label="Name" required>
             <FieldInput value={form.name} placeholder="My coding agent" onChange={set("name")} />
           </Field>
 
-          <Field label="Type" required hint={isEdit ? undefined : "Changing the type selects its standard prompts"}>
-            <FieldSelect value={form.type} onChange={setType}>
+          <Field label="Type" required hint={projectPurpose ? "Matches this project's purpose" : isEdit ? undefined : "Changing the type selects its standard prompts"}>
+            <FieldSelect value={form.type} onChange={setType} disabled={projectPurpose !== undefined}>
               <option value="coding">Coding</option>
               <option value="review">Review</option>
             </FieldSelect>
@@ -670,7 +673,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         <FormError msg={error} />
 
         <FormActions>
-          <button className="btn ghost" onClick={onClose}>Cancel</button>
+          <button className="btn ghost" onClick={onClose} disabled={projectPurpose !== undefined && saving}>Cancel</button>
           <button className="btn primary" data-tour="agent-form-actions" onClick={handleSave} disabled={saving}>
             {saving ? "Saving…" : isEdit ? "Save changes" : "Create agent"}
           </button>

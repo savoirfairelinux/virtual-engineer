@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, type JSX } from "react";
+import { useEffect, useId, useRef, useState, type JSX, type ReactNode } from "react";
 import { focusProjectSetting, type ProjectSettingFocus } from "./projectSettingFocus.ts";
 import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions, FieldTextarea } from "../../components/Modal.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Tag } from "../../components/Tag.tsx";
 import { ApiError, api } from "../../api.ts";
-import type { ApiAgent, ApiIntegration, ReviewAssignmentMode } from "../../types.ts";
+import type { ApiAgent, ApiIntegration, ApiProjectDetail, ReviewAssignmentMode } from "../../types.ts";
 import { ProjectSkillSourcesField, buildSkillSourcesPayload, skillSourceToRow, supportsSkillSources, type SkillSource, type SkillSourceRow } from "./ProjectSkillSourcesField.tsx";
 import { RepositoryKeyField, RepositoryKeysField, TargetBranchField, TicketProjectKeyField } from "./ProjectFormFields.tsx";
 import {
@@ -34,16 +34,34 @@ import {
   type WorkspaceScanPreview,
 } from "./projectFormTypes.ts";
 
+type SetupCapability = ApiIntegration["domainCapabilities"][number];
+
 interface Props {
   agents: ApiAgent[];
   integrations: ApiIntegration[];
   project?: ProjectFormProject;
   focusSetting?: ProjectSettingFocus | undefined;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (created?: ApiProjectDetail) => void;
   onOpenAgents?: () => void;
   onOpenIntegrations?: () => void;
   onDraftChange?: () => void;
+  onCreateAgent?: (purpose: ApiAgent["type"], select: (agent: ApiAgent) => void) => void;
+  onCreateConnection?: (capability: SetupCapability, select: (integration: ApiIntegration) => void) => void;
+  creatableCapabilities?: readonly SetupCapability[];
+}
+
+function Advanced({ edit, label, children }: {
+  readonly edit: boolean;
+  readonly label: string;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return edit ? <>{children}</> : (
+    <details>
+      <summary style={{ cursor: "pointer" }}>{label}</summary>
+      <div style={{ marginTop: 12 }}><FormRow>{children}</FormRow></div>
+    </details>
+  );
 }
 
 interface ProjectFormProject {
@@ -140,6 +158,7 @@ async function putProjectConfiguration(
 
 export function ProjectFormModal({
   agents, integrations, project, focusSetting, onClose, onSaved, onOpenAgents, onOpenIntegrations, onDraftChange,
+  onCreateAgent, onCreateConnection, creatableCapabilities = [],
 }: Props): JSX.Element {
   const isEditMode = project !== undefined;
   const focusAnchor = useRef<HTMLSpanElement>(null);
@@ -151,7 +170,10 @@ export function ProjectFormModal({
     });
     return () => cancelAnimationFrame(frame);
   }, [focusSetting, isEditMode]);
-  const [projectType, setProjectType] = useState<"coding" | "review">(project?.type ?? "coding");
+  const [projectType, setProjectType] = useState<ApiAgent["type"] | "">(project?.type ?? "");
+  const [previewing, setPreviewing] = useState(false);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const previewHeadingId = useId();
   const [name, setName] = useState("");
   const [agentId, setAgentId] = useState("");
   const [postCloneScript, setPostCloneScript] = useState("");
@@ -262,8 +284,8 @@ export function ProjectFormModal({
   const selectedAgent = agents.find((agent) => agent.id === agentId);
   const unavailableBinding = agentId !== "" && agentId === project?.agentId && !currentAgents.some((a) => a.id === agentId);
 
-  const ticketingIntegrations = integrations.filter((i) => i.domainCapabilities.includes("issue_tracking"));
-  const vcsIntegrations = integrations.filter((i) => i.domainCapabilities.includes("source_control"));
+  const ticketingIntegrations = integrations.filter((i) => i.domainCapabilities.includes("issue_tracking") && (isEditMode || i.enabled));
+  const vcsIntegrations = integrations.filter((i) => i.domainCapabilities.includes("source_control") && (isEditMode || i.enabled));
   const reviewIntegrations = integrations.filter((i) => i.domainCapabilities.includes("code_review") && i.enabled);
   const missingIntegrations = projectType === "coding"
     ? [
@@ -292,6 +314,16 @@ export function ProjectFormModal({
   const showGerritTopic = (isEditMode && gerritTopicOverride.trim() !== "")
     || pushTargets.some((target) => integrationProvider(target.integrationId) === "gerrit");
   const hasTicketSource = ticketSource.integrationId !== "";
+  const hasExecutionConnection = integrations.some((i) => i.enabled && i.domainCapabilities.includes("agent_execution"));
+  const reviewBranches = reviewBranchesText.split(",").map((branch) => branch.trim()).filter(Boolean);
+  const integrationName = (id: string) => integrations.find((i) => i.id === id)?.name ?? id;
+
+  const connectionAction = (capability: SetupCapability, label: string, select: (integration: ApiIntegration) => void): JSX.Element | null =>
+    onCreateConnection && creatableCapabilities.includes(capability)
+      ? <button type="button" className="btn ghost" onClick={() => onCreateConnection(capability, (integration) => {
+          if (integration.enabled && integration.domainCapabilities.includes(capability)) select(integration);
+        })}>{label}</button>
+      : null;
 
   const clearSkillSourcesForAgentChange = (): boolean => {
     if (skillSourceRows.length === 0) return true;
@@ -377,7 +409,7 @@ export function ProjectFormModal({
         if (!match.enabled) {
           setRepositoryResolutionMessages((prev) => ({
             ...prev,
-            [cloneUrl]: `Match found in disabled integration ${match.integrationName}; select it explicitly to continue`,
+            [cloneUrl]: `Match found in disabled integration ${match.integrationName}; ${isEditMode ? "select it explicitly to continue" : "enable it before selecting it"}`,
           }));
           return;
         }
@@ -499,6 +531,34 @@ export function ProjectFormModal({
     }
   };
 
+  const creationError = (): string | null => {
+    if (!projectType) return "Choose what this project will do";
+    if (!name.trim()) return "Project name is required";
+    if (projectType === "coding") {
+      if (!ticketingIntegrations.some((i) => i.id === ticketSource.integrationId)) return "Select a ticketing integration";
+      if (!ticketSource.ticketProjectKey.trim()) return "Ticket project key is required";
+      if (pushTargets.length === 0) return "Add at least one repository";
+      const incomplete = pushTargets.findIndex((t) => !vcsIntegrations.some((i) => i.id === t.integrationId)
+        || !t.repoKey.trim() || !t.cloneUrl.trim() || !t.targetBranch.trim());
+      if (incomplete >= 0) return `Repository #${incomplete + 1} needs a connection, repository key, clone URL, and target branch`;
+    } else {
+      if (!reviewIntegrations.some((i) => i.id === reviewIntegrationId)) return "Select a review integration";
+      if (reviewRepoKeys.length === 0) return "Add at least one review repository";
+    }
+    if (!currentAgents.some((agent) => agent.id === agentId)) return `Select an enabled ${projectType} agent`;
+    return null;
+  };
+
+  const showPreview = (): void => {
+    const problem = creationError();
+    setError(problem);
+    if (!problem) setPreviewing(true);
+  };
+
+  useEffect(() => {
+    if (previewing) previewHeading.current?.focus();
+  }, [previewing]);
+
   const handleSave = async () => {
     if (saving) {
       return;
@@ -509,12 +569,17 @@ export function ProjectFormModal({
       setError(`Select an enabled ${projectType} agent before saving`);
       return;
     }
+    if (!isEditMode) {
+      const problem = creationError();
+      if (!previewing || problem) { setError(problem); setPreviewing(false); return; }
+    }
     const abort = new AbortController();
     saveAbortRef.current = abort;
     setSaving(true);
     setError(null);
     setSaveCheckSources([]);
     try {
+      let created: ApiProjectDetail | undefined;
       const skillSources = buildSkillSourcesPayload(skillSourceRows);
       if (skillSources === null) { setError("Skill source rows require at least one skill or Install all, and SSH port must be between 1 and 65535"); setSaveCheckSources([]); return; }
       if (projectType === "coding") {
@@ -557,7 +622,8 @@ export function ProjectFormModal({
           }
         } else {
           // Created in one request so a failure rolls the project back instead of leaving it half-configured.
-          await api.post<{ project: { id: string } }>("/api/admin/projects", { ...payload, vendorComponents: vendorComponentsPayload }, { signal: abort.signal });
+          const response = await api.post<{ project: ApiProjectDetail }>("/api/admin/projects", { ...payload, vendorComponents: vendorComponentsPayload }, { signal: abort.signal });
+          created = response.project;
         }
       } else {
         if (!reviewIntegrationId) { setError("Review integration is required"); setSaveCheckSources([]); return; }
@@ -573,17 +639,18 @@ export function ProjectFormModal({
             integrationId: reviewIntegrationId,
             repoKeys: reviewRepoKeys,
             assignmentMode: reviewAssignmentMode,
-            branches: reviewBranchesText.split(",").map((branch) => branch.trim()).filter(Boolean),
+            branches: reviewBranches,
           },
         };
         if (isEditMode && project) {
           const saved = await putProjectConfiguration(`/api/admin/projects/${project.id}`, payload, abort.signal);
           if (!saved) { setSaveCheckSources([]); return; }
         } else {
-          await api.post("/api/admin/projects", payload, { signal: abort.signal });
+          const response = await api.post<{ project: ApiProjectDetail }>("/api/admin/projects", payload, { signal: abort.signal });
+          created = response.project;
         }
       }
-      onSaved();
+      if (!abort.signal.aborted) onSaved(created);
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       const message = e instanceof Error ? e.message : "Save failed";
@@ -597,34 +664,7 @@ export function ProjectFormModal({
     }
   };
 
-  return (
-    <Modal title={isEditMode ? "Edit Project" : "New Project"} onClose={onClose} width={640}>
-      <span hidden ref={focusAnchor} />
-      <FormRow>
-        <Field label="Name" required>
-          <FieldInput data-tour="project-form-name" value={name} placeholder="My project" onChange={(e) => setName(e.target.value)} />
-        </Field>
-
-        <Field label="Type" required hint={isEditMode ? "Project type cannot be changed after creation" : undefined}>
-          <FieldSelect
-            data-tour="project-form-type"
-            data-config-ignore-dirty
-            value={projectType}
-            disabled={isEditMode}
-            onChange={(e) => {
-              const nextType = e.target.value;
-              if ((nextType !== "coding" && nextType !== "review") || nextType === projectType) return;
-              if (!clearSkillSourcesForAgentChange()) return;
-              setProjectType(nextType);
-              setAgentId("");
-              onDraftChange?.();
-            }}
-          >
-            <option value="coding">Coding — ticket-driven code generation</option>
-            <option value="review">Review — automated code review</option>
-          </FieldSelect>
-        </Field>
-
+  const agentFields = <>
         <Field label="Agent" required hint={`Select an enabled ${projectType} agent`}>
           <FieldSelect data-tour="project-form-agent" data-project-setting="agent" data-config-ignore-dirty value={agentId} onChange={(e) => {
             const nextAgentId = e.target.value;
@@ -644,13 +684,64 @@ export function ProjectFormModal({
             ))}
           </FieldSelect>
         </Field>
+        {!isEditMode && selectedAgent && (
+          <p style={{ margin: 0 }}>
+            {selectedAgent.name} · {projectType === "coding" ? "Implements tickets" : "Reviews code changes"}
+            {selectedAgent.integrationId ? ` · ${integrationName(selectedAgent.integrationId)}` : ""}
+            {` · Model: ${selectedAgent.model ?? "auto"}`}
+          </p>
+        )}
         {(currentAgents.length === 0 || unavailableBinding) && (
           <div>
-            {currentAgents.length === 0 && <p>No enabled {projectType} agents are available. Create or enable one in Agents Library.</p>}
+            {currentAgents.length === 0 && <p>No enabled {projectType} agents are available.</p>}
             {unavailableBinding && <p>The current agent cannot be selected again. Enable it or select another enabled {projectType} agent before saving.</p>}
             {onOpenAgents && <button type="button" className="btn ghost" onClick={onOpenAgents}>Open Agents Library</button>}
+            {!isEditMode && onCreateAgent && !hasExecutionConnection && connectionAction("agent_execution", "Add agent execution connection", () => undefined)}
+            {!isEditMode && projectType && onCreateAgent && (
+              <button type="button" className="btn ghost" onClick={() => onCreateAgent(projectType, (agent) => {
+                if (agent.enabled && agent.type === projectType) {
+                  setAgentId(agent.id);
+                  onDraftChange?.();
+                }
+              })}>Create {projectType} agent</button>
+            )}
           </div>
         )}
+  </>;
+
+  return (
+    <Modal title={isEditMode ? "Edit Project" : "New Project"} onClose={saving && !isEditMode ? () => undefined : onClose} width={640}>
+      <span hidden ref={focusAnchor} />
+      <FormRow>
+        <div hidden={previewing}>
+        <FormRow>
+        <Field label="Type" required hint={isEditMode ? "Project type cannot be changed after creation" : "Choose what this project will do."}>
+          <FieldSelect
+            data-tour="project-form-type"
+            data-config-ignore-dirty
+            value={projectType}
+            disabled={isEditMode}
+            onChange={(e) => {
+              const nextType = e.target.value;
+              if ((nextType !== "coding" && nextType !== "review") || nextType === projectType) return;
+              if (!clearSkillSourcesForAgentChange()) return;
+              setProjectType(nextType);
+              setAgentId("");
+              setError(null);
+              onDraftChange?.();
+            }}
+          >
+            {!isEditMode && <option value="" disabled>— choose a purpose —</option>}
+            <option value="coding">{isEditMode ? "Coding — ticket-driven code generation" : "Implement tickets"}</option>
+            <option value="review">{isEditMode ? "Review — automated code review" : "Review code changes"}</option>
+          </FieldSelect>
+        </Field>
+        <Field label="Name" required>
+          <FieldInput data-tour="project-form-name" value={name} placeholder="My project" onChange={(e) => setName(e.target.value)} />
+        </Field>
+        {isEditMode && agentFields}
+        {projectType && <>
+        {!isEditMode && <h2>Connections, repositories and trigger</h2>}
         {missingIntegrations.length > 0 && (
           <div>
             {missingIntegrations.map((message) => <p key={message}>{message}</p>)}
@@ -661,6 +752,7 @@ export function ProjectFormModal({
 
         {projectType === "coding" && (
           <>
+            {!isEditMode && <p style={{ margin: 0 }}>VE polls the ticket source for assigned tickets. The push targets determine where changes are proposed.</p>}
             <div data-tour="project-ticket-source" style={{ paddingTop: 4 }}>
               <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: 12 }}>Ticket Source</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "14px 16px", background: "var(--panel-2)", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-soft)" }}>
@@ -677,9 +769,13 @@ export function ProjectFormModal({
                     ))}
                   </FieldSelect>
                 </Field>
+                {ticketingIntegrations.length === 0 && connectionAction("issue_tracking", "Add ticket connection", (integration) => {
+                  setTicketSource((current) => ({ ...current, integrationId: integration.id }));
+                })}
                 {(hasTicketSource || ticketSource.ticketProjectKey !== "") && (
                   <TicketProjectKeyField
                     required
+                    allowManual={!isEditMode}
                     integrationId={ticketSource.integrationId}
                     integrations={integrations}
                     value={ticketSource.ticketProjectKey}
@@ -699,12 +795,14 @@ export function ProjectFormModal({
               {pushTargets.map((t, idx) => (
                 <div
                   key={idx}
+                  role="group"
+                  aria-label={`Repository #${idx + 1}`}
                   style={{ display: "flex", flexDirection: "column", gap: 10, padding: "14px 16px", background: "var(--panel-2)", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-soft)", marginBottom: 10 }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <div style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-dim)" }}>Repository #{idx + 1}</div>
                     {pushTargets.length > 1 && (
-                      <button data-config-dirty className="iconbtn" onClick={() => removePushTarget(idx)}><Icon name="x" size={12} /></button>
+                      <button data-config-dirty className="iconbtn" aria-label={`Remove repository ${idx + 1}`} onClick={() => removePushTarget(idx)}><Icon name="x" size={12} /></button>
                     )}
                   </div>
                   <Field label="VCS Integration" required>
@@ -716,9 +814,14 @@ export function ProjectFormModal({
                       ))}
                     </FieldSelect>
                   </Field>
+                  {vcsIntegrations.length === 0 && connectionAction("source_control", "Add repository connection", (integration) => {
+                    updatePushTargetIntegration(idx, integration.id);
+                  })}
                   {(t.integrationId || t.repoKey) && <RepositoryKeyField
+                    key={t.integrationId}
                     label="Repository Key"
                     required
+                    allowManual={!isEditMode}
                     dataTour="project-repository-key"
                     integrationId={t.integrationId}
                     integrations={integrations}
@@ -878,6 +981,8 @@ export function ProjectFormModal({
                   })()}
                   {t.repoKey && (
                     <TargetBranchField
+                      key={`${t.integrationId}:${t.repoKey}`}
+                      allowManual={!isEditMode}
                       integrationId={t.integrationId}
                       repoKey={t.repoKey}
                       value={t.targetBranch}
@@ -885,9 +990,11 @@ export function ProjectFormModal({
                     />
                   )}
                   {supportsReviewerEmails(t.integrationId) && (
+                    <Advanced edit={isEditMode} label="Repository reviewer options">
                     <Field label="Reviewer Emails" hint="Up to 20 comma-separated emails. Gerrit adds them directly; GitLab matches visible profile emails.">
                       <FieldInput value={t.reviewerEmails} placeholder="alice@example.com, bob@example.com" onChange={(e) => updatePushTarget(idx, "reviewerEmails", e.target.value)} />
                     </Field>
+                    </Advanced>
                   )}
                 </div>
               ))}
@@ -922,6 +1029,7 @@ export function ProjectFormModal({
               </Field>
             )}
 
+            <Advanced edit={isEditMode} label="Advanced ticket workflow">
             <div data-tour="project-options" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               {showGerritTopic && <Field label="Custom Gerrit Topic" hint="Overrides the ticket-derived topic (e.g. VE-<taskId>-<ticket-title>) for all changes pushed from this project. Leave blank to keep the default per-ticket topic.">
                 <FieldInput
@@ -977,6 +1085,7 @@ export function ProjectFormModal({
                 </label>
               </Field>
             </div>
+            </Advanced>
           </>
         )}
 
@@ -1000,6 +1109,9 @@ export function ProjectFormModal({
                 ))}
               </FieldSelect>
             </Field>
+            {reviewIntegrations.length === 0 && connectionAction("code_review", "Add review connection", (integration) => {
+              setReviewIntegrationId(integration.id);
+            })}
             {(reviewIntegrationId || reviewRepoKeys.length > 0) && (
               <>
                 <Field label="Reviewer assignment" hint="Manual waits for VE to be added as a reviewer. Automatic adds VE on each new revision.">
@@ -1014,13 +1126,15 @@ export function ProjectFormModal({
                   </FieldSelect>
                 </Field>
                 <RepositoryKeysField
+                  key={reviewIntegrationId}
                   label="Repository Keys"
                   required
+                  allowManual={!isEditMode}
                   integrationId={reviewIntegrationId}
                   integrations={integrations}
                   value={reviewRepoKeys}
                   onChange={setReviewRepoKeys}
-                  hint="Select repository keys after discovery"
+                  hint={isEditMode ? "Select repository keys after discovery" : "Choose discovered repositories or enter their exact keys."}
                 />
                 <Field label="Branches to review" hint="Leave empty to review every branch. Otherwise list exact branch names, comma-separated (e.g. main, python).">
                   <FieldInput
@@ -1034,6 +1148,9 @@ export function ProjectFormModal({
           </div>
         )}
 
+        {!isEditMode && <h2>Agent</h2>}
+        {!isEditMode && agentFields}
+        <Advanced edit={isEditMode} label="Advanced project settings">
         {showSkillSources && (
           <ProjectSkillSourcesField
             rows={skillSourceRows}
@@ -1052,6 +1169,35 @@ export function ProjectFormModal({
             style={{ minHeight: "80px", fontFamily: "var(--font-mono)" }}
           />
         </Field>
+        </Advanced>
+        </>}
+        </FormRow>
+        </div>
+
+        {previewing && (
+          <section aria-labelledby={previewHeadingId}>
+            <h2 id={previewHeadingId} ref={previewHeading} tabIndex={-1}>Behavior preview</h2>
+            <p>{name.trim()} uses {selectedAgent?.name ?? agentId} to {projectType === "coding" ? "implement tickets" : "review code changes"}.</p>
+            {projectType === "coding" ? <>
+              <p>VE polls {integrationName(ticketSource.integrationId)} for assigned tickets in {ticketSource.ticketProjectKey} and proposes changes in:</p>
+              <ul>{pushTargets.map((target) => (
+                <li key={target.localPath}>{target.repoKey} on {target.targetBranch} via {integrationName(target.integrationId)}</li>
+              ))}</ul>
+              {reactToCiFailures && <p>CI build-failure notifications trigger retries.</p>}
+              {postReviewLinkToTicket && <p>VE posts review links back to the ticket.</p>}
+              {useFullTicketUrlInCommits && <p>Commit footers include the full ticket URL.</p>}
+              {showGerritTopic && gerritTopicOverride.trim() && <p>VE uses the Gerrit topic {gerritTopicOverride.trim()}.</p>}
+            </> : <>
+              <p>VE watches {reviewRepoKeys.join(", ")} via {integrationName(reviewIntegrationId)} on {reviewBranches.length ? `these branches: ${reviewBranches.join(", ")}` : "all branches"}.</p>
+              <p>{reviewAssignmentMode === "automatic"
+                ? "VE is added as a reviewer on each new revision."
+                : "VE starts reviewing when it is added as a reviewer."}</p>
+            </>}
+            {postCloneScript && <p>VE runs your post-clone script before the agent starts.</p>}
+            {skillSourceRows.length > 0 && <p>VE checks and stages the configured additional skills.</p>}
+            <p>The project starts enabled. Connections and agents saved during setup are separate resources.</p>
+          </section>
+        )}
 
         {saveCheckSources.length > 0 && (
           <div style={{ padding: "10px 14px", background: "var(--panel-2)", border: "1px solid var(--border-soft)", borderRadius: "var(--radius-sm)", fontSize: "12.5px", color: "var(--text-dim)", display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1089,10 +1235,16 @@ export function ProjectFormModal({
         <FormError msg={error} />
 
         <FormActions>
-          <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className="btn primary" data-tour="project-form-actions" onClick={handleSave} disabled={saving}>
-            {saving ? "Saving…" : (isEditMode ? "Save changes" : "Create project")}
-          </button>
+          <button className="btn ghost" onClick={onClose} disabled={saving && !isEditMode}>Cancel</button>
+          {previewing && <button className="btn ghost" disabled={saving} onClick={() => {
+            setPreviewing(false);
+            setError(null);
+          }}>Back to setup</button>}
+          {isEditMode || previewing
+            ? <button className="btn primary" data-tour="project-form-actions" onClick={handleSave} disabled={saving}>
+                {saving ? "Saving…" : (isEditMode ? "Save changes" : "Create project")}
+              </button>
+            : <button className="btn primary" data-tour="project-form-actions" onClick={showPreview} disabled={!projectType}>Preview behavior</button>}
         </FormActions>
       </FormRow>
     </Modal>
