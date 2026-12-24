@@ -91,17 +91,19 @@ describe("AgentFormModal presets", () => {
     vi.unstubAllGlobals();
   });
 
-  function renderForm(available: ApiPrompt[], agent?: ApiAgent): void {
+  function renderForm(available: ApiPrompt[], agent?: ApiAgent) {
+    const onSaved = vi.fn();
     render(<AgentFormModal
       agent={agent}
       integrations={[cachedCopilotIntegration]}
       plugins={[nativePlugin]}
       prompts={available}
       onClose={vi.fn()}
-      onSaved={vi.fn()}
+      onSaved={onSaved}
     />);
     fireEvent.change(screen.getByRole("textbox", { name: /^Name/ }), { target: { value: "My agent" } });
     if (!agent) selectIntegration("copilot-cached");
+    return onSaved;
   }
 
   async function save(label = "Create agent"): Promise<Record<string, unknown>> {
@@ -109,6 +111,13 @@ describe("AgentFormModal presets", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
     return JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>;
   }
+
+  it("returns the newly saved agent ID to the library", async () => {
+    const onSaved = renderForm([...prompts, ...builtIns]);
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ agent: { id: "new-agent" } }), { status: 201 }));
+    await save();
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("new-agent"));
+  });
 
   it.each([
     { role: "coding", label: "Coding", system: "system_generic_code", instructions: "instructions_generic_code", feedback: "instructions_feedback_code" },

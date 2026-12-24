@@ -46,7 +46,7 @@ interface Props {
   /** Selectable MCP servers; absent until loaded, in which case the agent's selections are left unchanged. */
   mcpServerOptions?: ApiMcpServerOption[] | undefined;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (createdAgentId?: string) => void;
 }
 
 interface AgentForm extends Record<keyof AgentPromptBindings, string | undefined> {
@@ -348,10 +348,11 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
       };
       if (isEdit) {
         await api.put(`/api/admin/agents/${agent!.id}`, payload);
+        onSaved();
       } else {
-        await api.post("/api/admin/agents", payload);
+        const response = await api.post<{ agent: { id: string } }>("/api/admin/agents", payload);
+        onSaved(response?.agent?.id);
       }
-      onSaved();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
     } finally {

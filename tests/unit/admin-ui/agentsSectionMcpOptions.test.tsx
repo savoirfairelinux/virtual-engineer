@@ -134,6 +134,7 @@ describe("AgentsSection", () => {
       );
       fireEvent.change(screen.getByRole("textbox", { name: /Name/ }), { target: { value: "New agent" } });
       fireEvent.change(screen.getByRole("combobox", { name: /Agent Integration/ }), { target: { value: integration.id } });
+      fireEvent.click(screen.getByRole("button", { name: "Advanced settings" }));
       fireEvent.change(screen.getByRole("combobox", { name: /^System Prompt/ }), { target: { value: "system" } });
       fireEvent.change(screen.getByRole("combobox", { name: /^Instructions Prompt/ }), { target: { value: "instructions" } });
       fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
