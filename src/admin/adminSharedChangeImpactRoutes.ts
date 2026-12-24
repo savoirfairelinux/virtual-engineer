@@ -67,7 +67,7 @@ async function previewPrompt(
     slots.length || referencingAgents.has(project.agentId) ? [describeUse(project)] : []));
 
   async function describeUse(project: ProjectRecord): Promise<PromptImpact["effectiveProjects"][number] | null> {
-    const description = await describeEffectiveProjectAgent(req, {
+    const { description } = await describeEffectiveProjectAgent(req, {
       getAgentById: (id) => deps.agentStore.getAgentById(id),
       getPrompt: (id) => deps.promptStore.getPrompt(id),
     }, deps.integrationStore, project);

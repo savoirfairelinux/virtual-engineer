@@ -8,6 +8,7 @@ import { ReviewStrategyConfigError } from "../agents/reviewStrategy.js";
 import { readProjectOverrides } from "../domain/projectTaskInstructions.js";
 import { makeProjectId, type IntegrationStore, type ProjectRecord, type Prompt, type PromptType } from "../interfaces.js";
 import { getProviderDescriptor } from "../plugins/registry.js";
+import { diagnoseWorkflowBindings, readConfigurationReference, type WorkflowBindingStore } from "./adminProjectConfigurationDiagnostics.js";
 import { recordAudit, type ProjectsRouteDeps, type ProjectsRouteStore } from "./adminProjectsShared.js";
 import { readBody, requireStore, writeJson, zodErrorBody } from "./adminRouteUtils.js";
 import { getAuthContext, getEffectivePermissions, requestCanAccessResource } from "./authContext.js";
@@ -15,14 +16,15 @@ import { can } from "./authorization/policyEngine.js";
 import type {
   EffectiveAgentConfiguration, EffectiveProjectConfigurationResponse, EffectivePrompt, EffectiveReview, ProjectTaskInstructionsEditor,
 } from "./effectiveProjectConfiguration.js";
+import type { ProjectConfigurationDiagnostic, PromptDiagnosticTarget } from "./projectConfigurationDiagnostics.js";
 import type { RouteHandler, Router } from "./router.js";
 
 type WorkflowLimits = { readonly maxAgentCycles: number; readonly maxRetryAttempts: number };
 
 interface EffectiveProjectConfigurationDeps {
-  readonly projectStore: Pick<ProjectsRouteStore,
+  readonly projectStore: (Pick<ProjectsRouteStore,
     "getProjectById" | "getAgentById" | "getPrompt" | "getProjectTaskInstructionsRevision" | "changeProjectTaskInstructions"
-  > | undefined;
+  > & WorkflowBindingStore) | undefined;
   readonly integrationStore: Pick<IntegrationStore, "getIntegration"> | undefined;
   readonly workflowLimits: WorkflowLimits;
   readonly auditStore?: ProjectsRouteDeps["auditStore"];
@@ -50,16 +52,33 @@ async function readablePrompt(
   return prompt;
 }
 
+interface ExecutionPreview {
+  readonly description: AgentDescription;
+  readonly diagnostics: readonly ProjectConfigurationDiagnostic[];
+}
+
+interface PromptPreview {
+  readonly field: EffectivePrompt;
+  readonly diagnostic?: ProjectConfigurationDiagnostic;
+}
+
 async function describePrompt(
   req: IncomingMessage,
   store: Pick<ProjectsRouteStore, "getPrompt">,
   selection: AgentConfigSelection<string | null>,
-  promptType: PromptType,
-): Promise<EffectivePrompt> {
-  const prompt = await readablePrompt(req, store, selection.value, promptType);
-  return prompt
-    ? { status: "resolved", source: selection.source, value: { id: prompt.id, label: prompt.label } }
-    : unavailable;
+  target: PromptDiagnosticTarget,
+): Promise<PromptPreview> {
+  const { value, source } = selection;
+  if (!value) return { field: unavailable, diagnostic: { target, issue: "unlinked", source } };
+  const reference = await readConfigurationReference(req, "prompt", value, () => store.getPrompt(value));
+  if (reference.status !== "resolved") return {
+    field: unavailable,
+    diagnostic: reference.status === "missing" ? { target, issue: "missing", source } : { target, issue: "unavailable" },
+  };
+  const promptType: PromptType = target === "standing-rules" ? "system" : "instructions";
+  const { id, label } = reference.record;
+  if (reference.record.promptType !== promptType) return { field: unavailable, diagnostic: { target, issue: "wrong-type", source } };
+  return { field: { status: "resolved", source, value: { id, label } } };
 }
 
 export async function describeEffectiveProjectAgent(
@@ -67,25 +86,33 @@ export async function describeEffectiveProjectAgent(
   store: Pick<ProjectsRouteStore, "getAgentById" | "getPrompt">,
   integrationStore: EffectiveProjectConfigurationDeps["integrationStore"],
   project: ProjectRecord,
-): Promise<AgentDescription> {
+): Promise<ExecutionPreview> {
   const empty: AgentDescription = {
     agent: unavailable, provider: unavailable, model: unavailable, standingRules: unavailable,
     taskInstructions: unavailable, retryInstructions: unavailable, review: unavailableReview,
   };
-  const agent = await store.getAgentById(project.agentId);
-  if (!agent?.enabled || agent.type !== project.type || !requestCanAccessResource(req, "agent.read", {
-    type: "agent", id: agent.id, ownerUserId: agent.ownerUserId ?? null,
-  })) return empty;
+  function blocked(description: AgentDescription, diagnostic: ProjectConfigurationDiagnostic): ExecutionPreview {
+    return { description, diagnostics: [diagnostic] };
+  }
+  const agentRef = await readConfigurationReference(req, "agent", project.agentId, () => store.getAgentById(project.agentId));
+  if (agentRef.status !== "resolved") return blocked(empty, { target: "agent", issue: agentRef.status });
+  const agent = agentRef.record;
+  if (!agent.enabled) return blocked(empty, { target: "agent", issue: "disabled" });
+  if (agent.type !== project.type) return blocked(empty, { target: "agent", issue: "wrong-type" });
 
   const agentOnly: AgentDescription = {
     ...empty, agent: { status: "resolved", source: "project", value: { id: agent.id, name: agent.name } },
   };
-  const integration = agent.integrationId ? await integrationStore?.getIntegration(agent.integrationId) : null;
-  if (!integration?.enabled || !requestCanAccessResource(req, "integration.read", {
-    type: "integration", id: integration.id, ownerUserId: integration.ownerUserId ?? null,
-  })) return agentOnly;
+  const integrationId = agent.integrationId;
+  const target = "execution-integration";
+  if (!integrationId) return blocked(agentOnly, { target, issue: "unlinked" });
+  if (!integrationStore) return blocked(agentOnly, { target, issue: "unavailable" });
+  const integrationRef = await readConfigurationReference(req, "integration", integrationId, () => integrationStore.getIntegration(integrationId));
+  if (integrationRef.status !== "resolved") return blocked(agentOnly, { target, issue: integrationRef.status });
+  const integration = integrationRef.record;
+  if (!integration.enabled) return blocked(agentOnly, { target, issue: "disabled" });
   const execution = getProviderDescriptor(integration.provider)?.capabilities.agent_execution;
-  if (!execution) return agentOnly;
+  if (!execution) return blocked(agentOnly, { target, issue: "unsupported" });
 
   const withProvider: AgentDescription = {
     ...agentOnly,
@@ -99,12 +126,14 @@ export async function describeEffectiveProjectAgent(
     try {
       reviewConfig = resolveReviewProjectConfig(agent, project);
     } catch (err: unknown) {
-      if (err instanceof ReviewStrategyConfigError) return withProvider;
+      if (err instanceof ReviewStrategyConfigError) return blocked(withProvider, { target: "review-strategy", issue: "invalid" });
       throw err;
     }
     const { reviewStrategy } = reviewConfig;
     if (reviewStrategy !== "ve_direct"
-      && !execution.reviewStrategies?.some(({ id }) => id === reviewStrategy)) return withProvider;
+      && !execution.reviewStrategies?.some(({ id }) => id === reviewStrategy)) {
+      return blocked(withProvider, { target: "review-strategy", issue: "unsupported" });
+    }
   }
 
   const selections = selectProjectAgentConfig(agent, reviewConfig?.project ?? project);
@@ -116,27 +145,31 @@ export async function describeEffectiveProjectAgent(
     2, selections.instructionsPrompt, selections.feedbackPrompt.value ? selections.feedbackPrompt : null,
   );
   const [standingRules, taskInstructions, feedbackInstructions] = await Promise.all([
-    describePrompt(req, store, system, "system"),
-    describePrompt(req, store, selections.instructionsPrompt, "instructions"),
+    describePrompt(req, store, system, "standing-rules"),
+    describePrompt(req, store, selections.instructionsPrompt, "task-instructions"),
     project.type === "coding" && feedback !== selections.instructionsPrompt
-      ? describePrompt(req, store, feedback, "instructions") : undefined,
+      ? describePrompt(req, store, feedback, "retry-instructions") : undefined,
   ]);
   const model = normalizeConfiguredModel(selections.model.value);
   return {
-    ...withProvider,
-    model: strategy !== "ve_direct" ? { status: "default", source: "native_review" }
-      : model === undefined ? { status: "default", source: "provider_default" }
-        : { status: "resolved", source: selections.model.source, value: model },
-    standingRules,
-    taskInstructions,
-    retryInstructions: feedbackInstructions ?? taskInstructions,
-    review: reviewConfig === undefined ? unavailableReview : {
-      strategy: reviewConfig.usesDefaultStrategy
-        ? { status: "default", source: "built_in", value: "ve_direct" }
-        : { status: "resolved", source: "agent", value: reviewConfig.reviewStrategy },
-      depth: reviewConfig.usesDefaultDepth
-        ? { status: "default", source: "built_in", value: "standard" }
-        : { status: "resolved", source: "agent", value: reviewConfig.reviewDepth },
+    diagnostics: [standingRules.diagnostic, taskInstructions.diagnostic, feedbackInstructions?.diagnostic]
+      .filter((diagnostic) => diagnostic !== undefined),
+    description: {
+      ...withProvider,
+      model: strategy !== "ve_direct" ? { status: "default", source: "native_review" }
+        : model === undefined ? { status: "default", source: "provider_default" }
+          : { status: "resolved", source: selections.model.source, value: model },
+      standingRules: standingRules.field,
+      taskInstructions: taskInstructions.field,
+      retryInstructions: feedbackInstructions?.field ?? taskInstructions.field,
+      review: reviewConfig === undefined ? unavailableReview : {
+        strategy: reviewConfig.usesDefaultStrategy
+          ? { status: "default", source: "built_in", value: "ve_direct" }
+          : { status: "resolved", source: "agent", value: reviewConfig.reviewStrategy },
+        depth: reviewConfig.usesDefaultDepth
+          ? { status: "default", source: "built_in", value: "standard" }
+          : { status: "resolved", source: "agent", value: reviewConfig.reviewDepth },
+      },
     },
   };
 }
@@ -165,7 +198,7 @@ async function describeInstructionsEditor(
   project: ProjectRecord,
   revision: string,
 ): Promise<ProjectTaskInstructionsEditor> {
-  const effective = await describeEffectiveProjectAgent(req, store, integrationStore, project);
+  const { description: effective } = await describeEffectiveProjectAgent(req, store, integrationStore, project);
   const selection = effective.taskInstructions;
   const prompt = selection.status === "resolved" ? await readablePrompt(req, store, selection.value.id, "instructions") : null;
   const resource = { type: "project", id: project.id, ownerUserId: project.ownerUserId ?? null } as const;
@@ -176,7 +209,7 @@ async function describeInstructionsEditor(
   let canReset = false;
   if (canWrite && Object.hasOwn(overrides, "instructionsPromptId")) {
     delete overrides["instructionsPromptId"];
-    const inherited = await describeEffectiveProjectAgent(req, store, integrationStore, { ...project, agentOverrideJson: JSON.stringify(overrides) });
+    const { description: inherited } = await describeEffectiveProjectAgent(req, store, integrationStore, { ...project, agentOverrideJson: JSON.stringify(overrides) });
     canReset = inherited.taskInstructions.status === "resolved";
   }
   return {
@@ -257,12 +290,18 @@ export function registerEffectiveProjectConfigurationRoutes(router: Router, deps
   registerInstructionsEditor(router, deps);
   router.add("GET", "/api/admin/projects/:id/effective-configuration", async (req, res, params) => {
     res.setHeader("cache-control", "no-store");
-    if (!requireStore(deps.projectStore, res, "Project store not available")) return;
-    const project = await deps.projectStore.getProjectById(makeProjectId(params["id"] ?? ""));
+    const { projectStore, integrationStore } = deps;
+    if (!requireStore(projectStore, res, "Project store not available")) return;
+    const project = await projectStore.getProjectById(makeProjectId(params["id"] ?? ""));
     if (!project) { writeJson(res, 404, { error: "Project not found" }); return; }
-    const { retryInstructions, review, ...agent } = await describeEffectiveProjectAgent(req, deps.projectStore, deps.integrationStore, project);
+    const [execution, bindings] = await Promise.all([
+      describeEffectiveProjectAgent(req, projectStore, integrationStore, project),
+      diagnoseWorkflowBindings(req, projectStore, integrationStore, project),
+    ]);
+    const { retryInstructions, review, ...agent } = execution.description;
     const common = { ...agent, projectId: project.id };
     const response: EffectiveProjectConfigurationResponse = {
+      diagnostics: [...execution.diagnostics, ...bindings],
       effectiveConfiguration: project.type === "coding" ? {
         ...common, projectType: "coding", review: null,
         retry: {

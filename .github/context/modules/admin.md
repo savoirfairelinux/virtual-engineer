@@ -172,7 +172,7 @@ project. These changes do not start, restart, or transition tasks.
 
 `GET /api/admin/projects/:id/effective-configuration` responds with
 `{ effectiveConfiguration: { projectId, projectType, agent, provider, model,
-standingRules, taskInstructions, retry, review } }`. The public TypeScript
+standingRules, taskInstructions, retry, review }, diagnostics }`. The public TypeScript
 contract is `EffectiveProjectConfigurationResponse` in
 `src/admin/effectiveProjectConfiguration.ts`. The normal scoped project gate
 applies (401/403 as appropriate, 404 for an authorized lookup of a missing
@@ -205,12 +205,26 @@ requires read access to that exact prompt and the appropriate role. A missing
 or unreadable selected prompt does not fall back to another prompt. No prompt
 body, raw configuration JSON, or credential field is serialized.
 
+`diagnostics` is an array of typed `{ target, issue }` entries, with `source`
+only on confirmed prompt issues. Diagnostics identify saved execution blockers
+and check coding ticket sources and push targets or review sources and their
+repository selections. Workflow bindings are checked even when execution
+settings cannot be resolved; checks downstream of an unavailable agent or
+execution integration are skipped. Integration capability checks use static
+provider descriptors only. Unreadable dependencies and failed dependency reads
+produce generic `unavailable` entries, with no IDs, names, or error details.
+An empty array means no issue was found in the saved records checked, not that
+connectivity or runtime readiness was verified. No tasks, polls, probes, or
+clones are triggered.
+
 The Configuration project detail renders this endpoint as **What will run**.
 It shows field provenance, retries transient request failures on demand, and
-does not infer hidden values from other data loaded by the SPA. Grouped project
-settings use permission-gated links to the same edit route with an allowlisted
+does not infer hidden values from other data loaded by the SPA. Adjacent
+**Configuration diagnostics** uses the same response. Its project fixes and
+grouped project settings use permission-gated links to the edit route with an allowlisted
 `?focus=` hint; the client focuses the existing control after navigation passes
-the unsaved-changes guard.
+the unsaved-changes guard. Agent fixes link to details only for a readable,
+resolved agent.
 
 ### Shared-change impact previews
 

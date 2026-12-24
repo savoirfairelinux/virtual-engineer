@@ -316,6 +316,7 @@ describe("adminServer RBAC and session auth", () => {
     const pluginManager = await restartWithPluginManager();
     const connector = vi.spyOn(pluginManager, "getConnectorForIntegration");
     const decrypt = vi.spyOn(pluginManager, "decryptIntegrationConfig");
+    const testConnection = vi.spyOn(pluginManager, "testConnectionConfig");
     const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
     const reader = await setupAndLogin("reader", "Str0ng-Pass-1x", "viewer", admin);
     const viewer = (await store.listPolicies()).find((policy) => policy.name === "Viewer");
@@ -336,6 +337,11 @@ describe("adminServer RBAC and session auth", () => {
       feedbackInstructionsPromptId: feedback.id, ownerUserId: admin.user.id,
     });
     const project = await store.createProject({ name: "Scoped config", type: "coding", agentId: agent.id, ownerUserId: admin.user.id });
+    await store.upsertIntegration({
+      id: "hidden-ticket-id", name: "Hidden ticket integration", provider: "redmine", enabled: false,
+      configJson: "{}", ownerUserId: admin.user.id,
+    });
+    await store.setProjectTicketSource(project.id, { integrationId: "hidden-ticket-id", ticketProjectKey: "hidden-ticket-key" });
     const other = await store.createProject({ name: "Other config", type: "coding", agentId: agent.id, ownerUserId: admin.user.id });
     const read = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/projects/${id}/effective-configuration`, {
       headers: { authorization: `Bearer ${reader.token}` },
@@ -352,25 +358,38 @@ describe("adminServer RBAC and session auth", () => {
     expect(projectOnly.status).toBe(200);
     const hidden = await projectOnly.text();
     expect(JSON.parse(hidden)).toMatchObject({
+      diagnostics: [
+        { target: "agent", issue: "unavailable" },
+        { target: "ticket-source", issue: "unavailable" },
+        { target: "push-targets", issue: "missing" },
+      ],
       effectiveConfiguration: {
         agent: unavailable, provider: unavailable, model: unavailable,
         standingRules: unavailable, taskInstructions: unavailable, retry: { instructions: unavailable },
       },
     });
-    for (const reference of [agent.id, agent.name, "hidden-provider-id", "copilot", "private-model", standing.id]) {
+    for (const reference of [agent.id, agent.name, "hidden-provider-id", "copilot", "private-model", standing.id,
+      "hidden-ticket-id", "Hidden ticket integration", "hidden-ticket-key"]) {
       expect(hidden).not.toContain(reference);
     }
 
     await store.setPolicyRules(policy.id, [projectRule, agentRule, promptRule]);
+    await store.setIntegrationEnabled("hidden-provider-id", false);
     expect(await (await read(project.id)).json()).toMatchObject({
+      diagnostics: expect.arrayContaining([{ target: "execution-integration", issue: "unavailable" }]),
       effectiveConfiguration: {
         agent: { value: { id: agent.id } }, provider: unavailable, model: unavailable,
       },
     });
+    await store.setIntegrationEnabled("hidden-provider-id", true);
 
     await store.setPolicyRules(policy.id, [projectRule, agentRule, integrationRule, promptRule]);
     const projected = await (await read(project.id)).text();
     expect(JSON.parse(projected)).toMatchObject({
+      diagnostics: expect.arrayContaining([
+        { target: "standing-rules", issue: "unavailable" },
+        { target: "retry-instructions", issue: "unavailable" },
+      ]),
       effectiveConfiguration: {
         provider: { value: { provider: "copilot" } },
         model: { status: "resolved", source: "agent", value: "private-model" },
@@ -384,6 +403,7 @@ describe("adminServer RBAC and session auth", () => {
     }
     expect(connector).not.toHaveBeenCalled();
     expect(decrypt).not.toHaveBeenCalled();
+    expect(testConnection).not.toHaveBeenCalled();
   });
 
   it("keeps Gerrit preflight authenticated and permission-gated", async () => {

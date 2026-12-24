@@ -470,7 +470,8 @@ export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onTog
         </DetailSection>
       )}
 
-      <EffectiveProjectConfiguration key={item.id} projectId={item.id} updatedAt={item.updatedAt} onChanged={onConfigurationChanged} />
+      <EffectiveProjectConfiguration key={item.id} projectId={item.id} updatedAt={item.updatedAt}
+        onChanged={onConfigurationChanged} editSetting={editSetting} onNavigate={onNavigate} />
 
       <details className="project-advanced-settings" open={hasAdvancedSettings || undefined}>
         <summary>Advanced settings</summary>

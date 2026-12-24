@@ -54,3 +54,12 @@ projects. Provider defaults and native-review model selection are identified
 separately. Linked settings you do not have access to, or that cannot be
 resolved, are marked **Unavailable**. The preview does not expose credentials,
 prompt content, or script contents.
+
+**Configuration diagnostics** next to the preview identifies problems in saved
+settings, such as a disabled agent or integration, an unresolved prompt, or a
+missing ticket source, push target, or review source. Use the edit links to fix
+project settings you can change, or open the linked agent's settings. If a
+dependency could not be checked, you may not have access to it; ask someone
+with access to review the configuration. No issues found means only that the
+saved settings checked had no issues. The preview does not test provider
+connectivity, poll for work, clone a repository, or start a run.

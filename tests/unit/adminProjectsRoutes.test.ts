@@ -135,6 +135,13 @@ describe("Admin API — Project routes (/api/admin/projects)", () => {
         sessionToken: "private-project-token", providerOptions: { unknown: "private-option" },
       }),
     });
+    await seedIntegration(store, "tickets");
+    await seedIntegration(store, "source", "gerrit");
+    await store.setProjectTicketSource(project.id, { integrationId: "tickets", ticketProjectKey: "engineering" });
+    await store.replaceProjectPushTargets(project.id, [
+      { integrationId: "source", cloneUrl: "ssh://example.test/code", repoKey: "code", targetBranch: "main",
+        commitOrder: 0, localPath: ".", role: "primary" },
+    ]);
     const path = `/api/admin/projects/${project.id}/effective-configuration`;
     const result = await rest(server, path);
     const instructionSelection = {
@@ -143,6 +150,7 @@ describe("Admin API — Project routes (/api/admin/projects)", () => {
     expect(result).toEqual({
       status: 200,
       body: {
+        diagnostics: [],
         effectiveConfiguration: {
           projectId: project.id, projectType: "coding",
           agent: { status: "resolved", source: "project", value: { id: agent.id, name: agent.name } },
@@ -182,10 +190,81 @@ describe("Admin API — Project routes (/api/admin/projects)", () => {
       agentOverrideJson: JSON.stringify({ model: null, feedbackInstructionsPromptId: standing.id }),
     });
     expect((await rest(server, path)).body).toMatchObject({
+      diagnostics: [{ target: "retry-instructions", issue: "wrong-type", source: "project_override" }],
       effectiveConfiguration: {
         model: { status: "resolved", source: "agent", value: "agent-model" },
         retry: { instructions: { status: "unavailable" } },
       },
+    });
+  });
+
+  it("diagnoses saved bindings for the applicable workflow even if execution is blocked", async () => {
+    const agent = await makeAgent(store);
+    const coding = await store.createProject({ name: "Incomplete coding", type: "coding", agentId: agent.id });
+    const read = async (id: string): Promise<unknown> =>
+      (await rest(server, `/api/admin/projects/${id}/effective-configuration`)).body?.["diagnostics"];
+    await store.updateAgent(agent.id, { enabled: false });
+    expect(await read(coding.id)).toEqual([
+      { target: "agent", issue: "disabled" },
+      { target: "ticket-source", issue: "missing" },
+      { target: "push-targets", issue: "missing" },
+    ]);
+
+    await seedIntegration(store, "paused-tracker", "redmine", false);
+    await store.setProjectTicketSource(coding.id, { integrationId: "paused-tracker", ticketProjectKey: "internal" });
+    await store.updateAgent(agent.id, { enabled: true, integrationId: null });
+    expect(await read(coding.id)).toEqual([
+      { target: "execution-integration", issue: "unlinked" },
+      { target: "ticket-source", issue: "integration-disabled" },
+      { target: "push-targets", issue: "missing" },
+    ]);
+
+    const reviewer = await makeAgent(store, "review");
+    const review = await store.createProject({ name: "Incomplete review", type: "review", agentId: reviewer.id });
+    await store.setIntegrationEnabled("agent-copilot", false);
+    expect(await read(review.id)).toEqual([
+      { target: "execution-integration", issue: "disabled" },
+      { target: "review-source", issue: "missing" },
+    ]);
+    await seedIntegration(store, "reviews", "gerrit");
+    await store.setProjectReviewConfig(review.id, "reviews", [], "manual");
+    expect(await read(review.id)).toEqual([
+      { target: "execution-integration", issue: "disabled" },
+      { target: "review-source", issue: "missing-repositories" },
+    ]);
+  });
+
+  it("distinguishes absent persisted references from failed reads without returning their details", async () => {
+    const agent = await makeAgent(store);
+    const project = await store.createProject({
+      name: "Unresolved references", type: "coding", agentId: agent.id,
+      agentOverrideJson: JSON.stringify({ systemPromptId: "private-missing-prompt", instructionsPromptId: "" }),
+    });
+    const read = () => rest(server, `/api/admin/projects/${project.id}/effective-configuration`);
+    expect((await read()).body).toMatchObject({
+      diagnostics: expect.arrayContaining([
+        { target: "standing-rules", issue: "missing", source: "project_override" },
+        { target: "task-instructions", issue: "unlinked", source: "project_override" },
+      ]),
+    });
+    const integration = vi.spyOn(store, "getIntegration");
+    integration.mockResolvedValueOnce(null);
+    expect((await read()).body).toMatchObject({
+      diagnostics: expect.arrayContaining([{ target: "execution-integration", issue: "missing" }]),
+    });
+    integration.mockRejectedValueOnce(new Error("private storage failure"));
+    const unavailable = await read();
+    integration.mockRestore();
+    expect(unavailable).toMatchObject({
+      status: 200, body: { diagnostics: expect.arrayContaining([{ target: "execution-integration", issue: "unavailable" }]) },
+    });
+    expect(JSON.stringify(unavailable)).not.toMatch(/private storage failure|private-missing-prompt/);
+
+    const getAgent = vi.spyOn(store, "getAgentById").mockResolvedValueOnce(null);
+    const missing = await read();
+    getAgent.mockRestore();
+    expect(missing.body).toMatchObject({
+      diagnostics: expect.arrayContaining([{ target: "agent", issue: "missing" }]),
     });
   });
 
