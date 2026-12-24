@@ -143,6 +143,7 @@ export function ProjectsSection({
       <>
         {toggleError && <div role="alert" style={{ color: "var(--danger)" }}>{toggleError}</div>}
         <ProjectDrawer
+          onConfigurationChanged={onRefresh}
           item={detailItem}
           detail={projectDetail?.id === detailItem.id ? projectDetail : null}
           onClose={() => navigate({ section: "projects", mode: "list" })}

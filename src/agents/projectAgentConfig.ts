@@ -16,6 +16,9 @@ interface AgentConfigSelections {
 
 const knownConfigKeys = new Set(["model", "apiKey", "sessionToken", "systemPromptId", "instructionsPromptId", "feedbackInstructionsPromptId"]);
 
+export const PROMPT_BINDING_SLOTS = ["systemPromptId", "instructionsPromptId", "feedbackInstructionsPromptId"] as const;
+type PromptBindingSlot = typeof PROMPT_BINDING_SLOTS[number];
+
 function parseConfigRecord(json: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(json);
@@ -27,9 +30,24 @@ function parseConfigRecord(json: string): Record<string, unknown> | null {
   }
 }
 
+function promptOverride(value: unknown): string | null | undefined {
+  return typeof value === "string" ? value.trim() || null : undefined;
+}
+
+/** Undefined inherits the agent; an explicitly blank override masks it. */
+export function selectProjectPromptOverrides(project: ProjectRecord): Readonly<Record<PromptBindingSlot, string | null | undefined>> {
+  const override = parseConfigRecord(project.agentOverrideJson ?? "{}") ?? {};
+  return {
+    systemPromptId: promptOverride(override["systemPromptId"]),
+    instructionsPromptId: promptOverride(override["instructionsPromptId"]),
+    feedbackInstructionsPromptId: promptOverride(override["feedbackInstructionsPromptId"]),
+  };
+}
+
 function selectPrompt(override: unknown, agentValue: string | null): AgentConfigSelection<string | null> {
-  return typeof override === "string"
-    ? { value: override.trim() || null, source: "project_override" }
+  const value = promptOverride(override);
+  return value !== undefined
+    ? { value, source: "project_override" }
     : { value: agentValue?.trim() || null, source: "agent" };
 }
 

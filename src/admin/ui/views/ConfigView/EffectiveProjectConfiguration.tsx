@@ -5,6 +5,7 @@ import type {
 } from "../../../effectiveProjectConfiguration.js";
 import { ApiError, api } from "../../api.ts";
 import { DetailRow, DetailSection } from "../../components/Drawer.tsx";
+import { ProjectTaskInstructions } from "./ProjectTaskInstructions.tsx";
 
 const SOURCE_LABELS = {
   agent: "Agent",
@@ -77,7 +78,11 @@ type PreviewState =
   | { readonly status: "loading" | "unavailable" | "error" }
   | { readonly status: "ready"; readonly config: Configuration };
 
-export function EffectiveProjectConfiguration({ projectId }: { readonly projectId: string }): JSX.Element {
+export function EffectiveProjectConfiguration({ projectId, updatedAt, onChanged }: {
+  readonly projectId: string;
+  readonly updatedAt?: string | undefined;
+  readonly onChanged?: (() => void) | undefined;
+}): JSX.Element {
   const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [attempt, setAttempt] = useState(0);
@@ -98,7 +103,7 @@ export function EffectiveProjectConfiguration({ projectId }: { readonly projectI
       setPreview({ status: denied ? "unavailable" : "error" });
     });
     return () => request.abort();
-  }, [projectId, attempt]);
+  }, [projectId, updatedAt, attempt]);
 
   return (
     <section className="project-effective-preview" aria-labelledby={headingId}>
@@ -116,7 +121,15 @@ export function EffectiveProjectConfiguration({ projectId }: { readonly projectI
           }}>Retry preview</button>
         </>
       )}
-      {preview.status === "ready" && <PreviewRows config={preview.config} />}
+      {preview.status === "ready" && (
+        <>
+          <PreviewRows config={preview.config} />
+          <ProjectTaskInstructions projectId={projectId} onChanged={() => {
+            setAttempt((current) => current + 1);
+            onChanged?.();
+          }} />
+        </>
+      )}
     </section>
   );
 }

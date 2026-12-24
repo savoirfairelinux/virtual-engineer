@@ -62,9 +62,9 @@ async function describePrompt(
     : unavailable;
 }
 
-async function describeAgent(
+export async function describeEffectiveProjectAgent(
   req: IncomingMessage,
-  store: NonNullable<EffectiveProjectConfigurationDeps["projectStore"]>,
+  store: Pick<ProjectsRouteStore, "getAgentById" | "getPrompt">,
   integrationStore: EffectiveProjectConfigurationDeps["integrationStore"],
   project: ProjectRecord,
 ): Promise<AgentDescription> {
@@ -165,7 +165,7 @@ async function describeInstructionsEditor(
   project: ProjectRecord,
   revision: string,
 ): Promise<ProjectTaskInstructionsEditor> {
-  const effective = await describeAgent(req, store, integrationStore, project);
+  const effective = await describeEffectiveProjectAgent(req, store, integrationStore, project);
   const selection = effective.taskInstructions;
   const prompt = selection.status === "resolved" ? await readablePrompt(req, store, selection.value.id, "instructions") : null;
   const resource = { type: "project", id: project.id, ownerUserId: project.ownerUserId ?? null } as const;
@@ -176,7 +176,7 @@ async function describeInstructionsEditor(
   let canReset = false;
   if (canWrite && Object.hasOwn(overrides, "instructionsPromptId")) {
     delete overrides["instructionsPromptId"];
-    const inherited = await describeAgent(req, store, integrationStore, { ...project, agentOverrideJson: JSON.stringify(overrides) });
+    const inherited = await describeEffectiveProjectAgent(req, store, integrationStore, { ...project, agentOverrideJson: JSON.stringify(overrides) });
     canReset = inherited.taskInstructions.status === "resolved";
   }
   return {
@@ -260,7 +260,7 @@ export function registerEffectiveProjectConfigurationRoutes(router: Router, deps
     if (!requireStore(deps.projectStore, res, "Project store not available")) return;
     const project = await deps.projectStore.getProjectById(makeProjectId(params["id"] ?? ""));
     if (!project) { writeJson(res, 404, { error: "Project not found" }); return; }
-    const { retryInstructions, review, ...agent } = await describeAgent(req, deps.projectStore, deps.integrationStore, project);
+    const { retryInstructions, review, ...agent } = await describeEffectiveProjectAgent(req, deps.projectStore, deps.integrationStore, project);
     const common = { ...agent, projectId: project.id };
     const response: EffectiveProjectConfigurationResponse = {
       effectiveConfiguration: project.type === "coding" ? {

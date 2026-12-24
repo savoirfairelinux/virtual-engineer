@@ -4,6 +4,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
 import { promptLabel } from "./promptLabel.ts";
 import { readableStandardPrompts, type AgentPromptBindings } from "./agentFormPresets.ts";
+import { loadAgentBindingImpact, SharedChangeConfirmation, type PendingSharedChange } from "./SharedChangeConfirmation.tsx";
 import type { ApiAgent, ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt, ReviewCodeTool, ReviewDepth, ReviewStrategy } from "../../types.ts";
 import {
   loadToolAuthorization,
@@ -102,6 +103,8 @@ export function AgentFormModal({ agent, projectPurpose, integrations, plugins, p
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingSharedChange | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -348,18 +351,36 @@ export function AgentFormModal({ agent, projectPurpose, integrations, plugins, p
         instructionsPromptId: normalizedForm.instructionsPromptId,
         feedbackInstructionsPromptId: normalizedForm.feedbackInstructionsPromptId || null,
       };
-      if (isEdit) {
-        await api.put(`/api/admin/agents/${agent!.id}`, payload);
-        onSaved();
+      if (agent) {
+        const apply = async (): Promise<void> => {
+          await api.put(`/api/admin/agents/${agent.id}`, payload);
+          onSaved();
+        };
+        const strategy = normalizedForm.reviewStrategy;
+        const wasNative = agent.type === "review" && (agent.reviewStrategy ?? "ve_direct") !== "ve_direct";
+        const isNative = normalizedForm.type === "review" && strategy !== "ve_direct";
+        if (payload.systemPromptId !== agent.systemPromptId || payload.instructionsPromptId !== agent.instructionsPromptId
+          || payload.feedbackInstructionsPromptId !== agent.feedbackInstructionsPromptId || isNative !== wasNative) {
+          setPreviewing(true);
+          const impact = await loadAgentBindingImpact(agent.id, {
+            type: payload.type, reviewStrategy: strategy,
+            systemPromptId: payload.systemPromptId, instructionsPromptId: payload.instructionsPromptId,
+            feedbackInstructionsPromptId: payload.feedbackInstructionsPromptId,
+          });
+          setPending({ impact, apply });
+        } else {
+          await apply();
+        }
       } else {
         const response = await api.post<{ agent: ApiAgent }>("/api/admin/agents", payload);
         if (response?.agent) onCreated?.(response.agent);
         onSaved(response?.agent?.id);
       }
-    } catch (e) {
+    } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Save failed");
     } finally {
       setSaving(false);
+      setPreviewing(false);
     }
   };
 
@@ -570,8 +591,18 @@ export function AgentFormModal({ agent, projectPurpose, integrations, plugins, p
       </FormRow>
   );
 
+  const title = agent ? `Edit Agent — ${agent.name}` : "New Agent";
+  if (pending || previewing) {
+    return (
+      <Modal title={title} onClose={onClose}>
+        {pending ? <SharedChangeConfirmation pending={pending} onBack={() => setPending(null)} />
+          : <p role="status">Loading impact preview…</p>}
+      </Modal>
+    );
+  }
+
   return (
-    <Modal title={isEdit ? `Edit Agent — ${agent!.name}` : "New Agent"} onClose={projectPurpose && saving ? () => undefined : onClose}>
+    <Modal title={title} onClose={projectPurpose && saving ? () => undefined : onClose}>
       <FormRow>
         <div data-tour="agent-form-basics" style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
           <Field label="Name" required>

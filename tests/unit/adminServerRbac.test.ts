@@ -187,6 +187,131 @@ describe("adminServer RBAC and session auth", () => {
     expect(await store.listPolicyRules(`project-access:${project.id}:group:${group.id}`)).toEqual(rules);
   });
 
+  it("previews shared prompt references and effective uses without exposing unreadable resources", async () => {
+    registerBuiltinPlugins();
+    const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
+    const reader = await setupAndLogin("reader", "Str0ng-Pass-1x", "viewer", admin);
+    const viewer = (await store.listPolicies()).find((policy) => policy.name === "Viewer");
+    await store.deleteBinding(viewer!.id, "user", reader.user.id);
+    const policy = await store.createPolicy({ name: "Impact reader" });
+    await store.createBinding({ policyId: policy.id, principalType: "user", principalId: reader.user.id });
+    const prompt = await store.createPrompt("Shared task prompt", "body", "instructions");
+    const unreadablePrompt = await store.createPrompt("Hidden prompt", "body", "instructions", admin.user.id);
+    await store.upsertIntegration({ id: "copilot-impact", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    const coder = await store.createAgent({
+      name: "Shared coder", type: "coding", integrationId: "copilot-impact", enabled: true,
+      modelConfigJson: "{}", systemPromptId: "system_generic_code", instructionsPromptId: prompt.id,
+    });
+    const hiddenAgent = await store.createAgent({
+      name: "Hidden agent", type: "coding", integrationId: "copilot-impact", enabled: true,
+      modelConfigJson: "{}", systemPromptId: "system_generic_code", instructionsPromptId: prompt.id, ownerUserId: admin.user.id,
+    });
+    const inherited = await store.createProject({ name: "Inherited", type: "coding", agentId: coder.id });
+    const local = await store.createProject({
+      name: "Local", type: "coding", agentId: coder.id,
+      agentOverrideJson: JSON.stringify({
+        instructionsPromptId: "instructions_generic_code", feedbackInstructionsPromptId: ` ${prompt.id} `,
+      }),
+    });
+    const masked = await store.createProject({
+      name: "Masked", type: "coding", agentId: coder.id,
+      agentOverrideJson: JSON.stringify({ instructionsPromptId: "instructions_generic_code", feedbackInstructionsPromptId: "  " }),
+    });
+    await store.createProject({ name: "Hidden project", type: "coding", agentId: coder.id, ownerUserId: admin.user.id });
+    const hiddenLink = await store.createProject({ name: "Hidden link", type: "coding", agentId: hiddenAgent.id });
+    await store.setPolicyRules(policy.id, [
+      { permission: "prompt.read", resourceId: prompt.id },
+      { permission: "agent.read", resourceId: coder.id },
+      { permission: "integration.read", resourceId: "copilot-impact" },
+      ...[inherited, local, masked, hiddenLink].map(({ id }) => ({ permission: "project.read" as const, resourceId: id })),
+    ]);
+    const read = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/prompts/${id}/impact`, {
+      headers: { authorization: `Bearer ${reader.token}` },
+    });
+    expect((await read(unreadablePrompt.id)).status).toBe(403);
+    const response = await read(prompt.id);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({
+      impact: {
+        kind: "prompt",
+        agents: [{ id: coder.id, name: coder.name, slots: ["instructionsPromptId"] }],
+        projectOverrides: [{ id: local.id, name: local.name, slots: ["feedbackInstructionsPromptId"] }],
+        effectiveProjects: [
+          { id: inherited.id, name: inherited.name, uses: [
+            { stage: "task", source: "agent" }, { stage: "retry", source: "agent" },
+          ] },
+          { id: local.id, name: local.name, uses: [{ stage: "retry", source: "project_override" }] },
+        ],
+      },
+    });
+    const bindingPreview = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/agents/${id}/binding-impact`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${reader.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ feedbackInstructionsPromptId: prompt.id }),
+    });
+    expect((await bindingPreview(hiddenAgent.id)).status).toBe(403);
+    expect(await (await bindingPreview(coder.id)).json()).toEqual({ impact: {
+      kind: "agent_bindings",
+      changes: [{
+        slot: "feedbackInstructionsPromptId",
+        inheriting: [{ id: inherited.id, name: inherited.name }],
+        overriding: [{ id: local.id, name: local.name }, { id: masked.id, name: masked.name }],
+        notUsed: [],
+      }],
+    } });
+
+    await store.updateAgent(coder.id, { instructionsPromptId: "instructions_generic_code", feedbackInstructionsPromptId: prompt.id });
+    expect(await (await read(prompt.id)).json()).toMatchObject({ impact: {
+      agents: [{ id: coder.id, name: coder.name, slots: ["feedbackInstructionsPromptId"] }],
+      effectiveProjects: [
+        { id: inherited.id, name: inherited.name, uses: [{ stage: "retry", source: "agent" }] },
+        { id: local.id, name: local.name, uses: [{ stage: "retry", source: "project_override" }] },
+      ],
+    } });
+  });
+
+  it("distinguishes native review's ignored project system override from its effective agent binding", async () => {
+    registerBuiltinPlugins();
+    const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
+    await store.upsertIntegration({ id: "copilot-impact", provider: "copilot", name: "Copilot", configJson: "{}", enabled: true });
+    const local = await store.createPrompt("Local review rules", "body", "system");
+    const agent = await store.createAgent({
+      name: "Native reviewer", type: "review", integrationId: "copilot-impact", enabled: true,
+      modelConfigJson: JSON.stringify({ providerOptions: { reviewStrategy: "copilot_native" } }),
+      systemPromptId: "system_review", instructionsPromptId: "instructions_review",
+    });
+    const project = await store.createProject({
+      name: "Native project", type: "review", agentId: agent.id,
+      agentOverrideJson: JSON.stringify({ systemPromptId: local.id, instructionsPromptId: "instructions_review" }),
+    });
+    const headers = { authorization: `Bearer ${admin.token}`, "content-type": "application/json" };
+    const read = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/prompts/${id}/impact`, { headers });
+    expect(await (await read(local.id)).json()).toEqual({ impact: {
+      kind: "prompt", agents: [], effectiveProjects: [],
+      projectOverrides: [{ id: project.id, name: project.name, slots: ["systemPromptId"] }],
+    } });
+    expect(await (await read("system_review")).json()).toMatchObject({ impact: {
+      effectiveProjects: [{ id: project.id, name: project.name, uses: [{ stage: "standing", source: "agent" }] }],
+    } });
+    const preview = (reviewStrategy: string, systemPromptId: string): Promise<Response> =>
+      fetch(`${baseUrl}/api/admin/agents/${agent.id}/binding-impact`, {
+        headers, method: "POST",
+        body: JSON.stringify({ type: "review", systemPromptId, instructionsPromptId: "new-instructions", reviewStrategy }),
+      });
+    const visible = { id: project.id, name: project.name };
+    expect(await (await preview("ve_direct", "system_review")).json()).toEqual({ impact: {
+      kind: "agent_bindings", changes: [
+        { slot: "systemPromptId", inheriting: [], overriding: [visible], notUsed: [] },
+        { slot: "instructionsPromptId", inheriting: [], overriding: [visible], notUsed: [] },
+      ],
+    } });
+    await store.updateAgent(agent.id, { modelConfigJson: "{}" });
+    expect(await (await preview("copilot_native", "system_review")).json()).toMatchObject({ impact: {
+      changes: [{ slot: "systemPromptId", inheriting: [visible], overriding: [] }, { slot: "instructionsPromptId" }],
+    } });
+  });
+
   it("scopes effective configuration to the project and redacts each unreadable reference", async () => {
     const pluginManager = await restartWithPluginManager();
     const connector = vi.spyOn(pluginManager, "getConnectorForIntegration");

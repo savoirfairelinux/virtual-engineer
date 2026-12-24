@@ -108,6 +108,7 @@ All `/api/admin/*` routes are declared in `buildApiRouter()` and its per-area ro
 | Agents | `adminAgentsRoutes.ts` | CRUD `/agents` (delete → 409 if referenced), `enable`/`disable`; referenced prompts/integration must be readable | `agent.create` / scoped `agent.read|write|delete|operate` |
 | Projects | `adminProjectsRoutes.ts`, `adminProjectStatisticsRoutes.ts`, `adminProjectWorkspaceRoutes.ts`, `adminProjectVendorComponentsRoutes.ts` | CRUD `/projects`, `enable`/`disable`, `/:id/access`, `GET /:id/statistics?days=1|7|30`, workspace/vendor helpers | `project.create` / scoped project actions; `project.owner` for ACLs; `project.statistics.read` for admin or direct owner statistics |
 | Effective project configuration | `adminEffectiveProjectConfigurationRoutes.ts` | `GET /projects/:id/effective-configuration` | scoped `project.read`; linked rows separately gated by `agent.read`, `integration.read`, and `prompt.read` |
+| Shared-change impact | `adminSharedChangeImpactRoutes.ts` | `GET /prompts/:id/impact`, `POST /agents/:id/binding-impact` (read-only previews) | scoped `prompt.read` / `agent.read`; results filtered by resource read access |
 | Concurrency | `adminConcurrencyRoutes.ts` | `GET /concurrency` (live `{ global, perProject, perAgent }` snapshot; read-only) | `concurrency.read` |
 | Agent engines | `adminAgentEngineRoutes.ts` | `GET`/`PUT /agent-engines` (`{requested: string[]}`; Copilot always kept; 400 for unknown ids; 409 when removing an engine an agent integration uses; audit `agent_engine.update`). Usage counts and 409 details name only integrations the caller can read; hidden ones are counted as "integrations you cannot view". Saving only records the selection for `scripts/start.sh`. | `system.read` / `system.write` |
 | Release updates | `adminUpdateRoutes.ts` | `GET /system/update` (`?refresh=1` bypasses the 1 h release-check cache): running build, latest release from `VE_RELEASES_API` (default GitHub), `updateAvailable`, `updaterInstalled`, pending `request`, updater `status`, `inProgress`. `POST /system/update` (`{version}`) → 202 and writes `update.request` next to the database for the host updater service (`scripts/update.sh --install-service`); 400 for a non-`X.Y.Z` version; 409 when the updater is not installed, an update is in progress (pending request or an active status younger than 6 h), the version is not the latest release newer than the running one, or a request is already being submitted/pending; audit `system.update_requested` includes the assigned log basename. Existing request files are never replaced. The orchestrator never touches Docker itself. Not mounted without the `updates` dependency (404). | `system.read` / `system.write` |
@@ -209,6 +210,41 @@ does not infer hidden values from other data loaded by the SPA. Grouped project
 settings use permission-gated links to the same edit route with an allowlisted
 `?focus=` hint; the client focuses the existing control after navigation passes
 the unsaved-changes guard.
+
+### Shared-change impact previews
+
+Saving a project-only instructions copy refreshes both **What will run** and
+the Prompt Library. The library's usage filter describes readable agent
+references only; project overrides are listed in the prompt's impact preview.
+
+Both endpoints are uncached and return `{ impact }`. They do not mutate
+configuration, invoke providers, or guarantee a complete dependency list.
+
+- `GET /prompts/:id/impact` returns `kind: "prompt"`, `agents` and
+  `projectOverrides` (`{ id, name, slots }`), and `effectiveProjects`
+  (`{ id, name, uses: [{ stage, source }] }`). Stored references can be
+  masked in practice. Effective uses share the effective configuration
+  resolver, including coding retry fallback and native review's agent-owned
+  standing rules. Direct project overrides are listed even when the linked
+  agent is unavailable to the caller.
+- `POST /agents/:id/binding-impact` takes only the proposed prompt IDs
+  (`systemPromptId`, `instructionsPromptId`, `feedbackInstructionsPromptId`,
+  with `null` to clear feedback), optional `type`, and optional
+  `reviewStrategy`. Omitted fields keep their stored values. It returns
+  `kind: "agent_bindings"` and `changes: [{ slot, inheriting, overriding,
+  notUsed }]`, where project entries have only `id` and `name`. Classification
+  is for the proposed configuration, not a readiness check. A switch to or
+  from native review also previews the standing-rules slot.
+
+Only readable resources are returned; there are no hidden-resource totals or
+flags. The UI requires a fetched preview and separate confirmation before
+editing shared prompt content or changing shared agent prompt bindings.
+`SharedChangeConfirmation.tsx` exports `loadPromptImpact(id)`,
+`loadAgentBindingImpact(id, proposal)`, `SharedChangeImpactPreview({ impact })`,
+and `SharedChangeConfirmation({ pending: { impact, apply }, onBack })` for
+reuse by other actions (e.g. restore). Loaders reject if preview is unavailable;
+`apply` is called only on explicit confirmation. These previews are advisory
+snapshots, not locks on configuration or a server-side write precondition.
 
 ## Authentication
 
