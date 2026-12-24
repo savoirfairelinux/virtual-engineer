@@ -182,6 +182,13 @@ requires read access to that exact prompt and the appropriate role. A missing
 or unreadable selected prompt does not fall back to another prompt. No prompt
 body, raw configuration JSON, or credential field is serialized.
 
+The Configuration project detail renders this endpoint as **What will run**.
+It shows field provenance, retries transient request failures on demand, and
+does not infer hidden values from other data loaded by the SPA. Grouped project
+settings use permission-gated links to the same edit route with an allowlisted
+`?focus=` hint; the client focuses the existing control after navigation passes
+the unsaved-changes guard.
+
 ## Authentication
 
 Two authenticated deployment states plus one explicit test/embed mode share the route surface:

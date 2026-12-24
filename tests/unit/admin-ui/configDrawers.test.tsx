@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, api } from "../../../src/admin/ui/api.js";
 import {
   AgentDrawer,
   IntegrationDrawer,
@@ -9,6 +10,15 @@ import {
   integrationEndpoint,
 } from "../../../src/admin/ui/views/ConfigView/ConfigDrawers.js";
 import type { ApiAgent, ApiIntegration, ApiProject, ApiProjectDetail } from "../../../src/admin/ui/types.js";
+import type { EffectiveProjectConfiguration } from "../../../src/admin/effectiveProjectConfiguration.js";
+
+const unavailable = { status: "unavailable" } as const;
+const previewProject: ApiProject = {
+  id: "project/preview", name: "Preview", type: "coding", enabled: true, agentId: "hidden-agent",
+  createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z",
+};
+
+afterEach(() => vi.restoreAllMocks());
 
 function integration(provider: string, config: Record<string, string>, overrides: Partial<ApiIntegration> = {}): ApiIntegration {
   return {
@@ -84,6 +94,87 @@ describe("agentReasoningEffort", () => {
 });
 
 describe("Config drawers", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "get").mockImplementation(() => new Promise(() => undefined));
+  });
+
+  it("retrieves the coding preview, shows provenance, and retries without exposing server errors", async () => {
+    const effectiveConfiguration: EffectiveProjectConfiguration = {
+      projectId: previewProject.id, projectType: "coding",
+      agent: { status: "resolved", source: "project", value: { id: "agent", name: "Build bot" } },
+      provider: { status: "resolved", source: "integration", value: { id: "integration", name: "Engineering", provider: "copilot" } },
+      model: { status: "default", source: "provider_default" },
+      standingRules: unavailable,
+      taskInstructions: { status: "resolved", source: "agent", value: { id: "initial", label: "Start a task" } },
+      retry: {
+        instructions: { status: "resolved", source: "project_override", value: { id: "retry", label: "Handle feedback" } },
+        limits: { status: "resolved", source: "workflow_settings", value: { maxAgentCycles: 3, maxRetryAttempts: 5 } },
+        reactToCiFailures: { status: "resolved", source: "project", value: false },
+      },
+      review: null,
+    };
+    const get = vi.spyOn(api, "get").mockRejectedValueOnce(new ApiError(500, "private-token"))
+      .mockResolvedValueOnce({ effectiveConfiguration: { ...effectiveConfiguration, credentials: "private-token" } });
+    render(<ProjectDrawer item={previewProject} onClose={vi.fn()} />);
+
+    const preview = within(screen.getByRole("region", { name: "What will run" }));
+    expect(preview.getByRole("status").textContent).toMatch(/loading/i);
+    expect((await preview.findByRole("alert")).textContent).toMatch(/could not load/i);
+    fireEvent.click(preview.getByRole("button", { name: "Retry preview" }));
+    expect(await preview.findByText("Handle feedback")).toBeTruthy();
+    expect(get).toHaveBeenCalledWith("/api/admin/projects/project%2Fpreview/effective-configuration", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(preview.getByText("Project override")).toBeTruthy();
+    expect(preview.getByText("Provider default")).toBeTruthy();
+    expect(preview.getByText("Engineering (copilot)")).toBeTruthy();
+    expect(preview.getByText("Off")).toBeTruthy();
+    expect(preview.getAllByText("Workflow settings")).toHaveLength(2);
+    expect(preview.getByText("Unavailable")).toBeTruthy();
+    expect(screen.queryByText("private-token")).toBeNull();
+  });
+
+  it("shows native review without a model override or coding retry controls", async () => {
+    const project = { ...previewProject, type: "review" } as const;
+    const effectiveConfiguration: EffectiveProjectConfiguration = {
+      projectId: project.id, projectType: "review", agent: unavailable, provider: unavailable,
+      model: { status: "default", source: "native_review" }, standingRules: unavailable,
+      taskInstructions: unavailable, retry: null,
+      review: {
+        strategy: { status: "resolved", source: "agent", value: "codex_native" },
+        depth: { status: "default", source: "built_in", value: "standard" },
+      },
+    };
+    vi.spyOn(api, "get").mockResolvedValueOnce({ effectiveConfiguration });
+    render(<ProjectDrawer item={project} onClose={vi.fn()} />);
+
+    const preview = within(screen.getByRole("region", { name: "What will run" }));
+    expect(await preview.findByText("Codex native")).toBeTruthy();
+    expect(preview.getByText("Managed by native review")).toBeTruthy();
+    expect(preview.getByText("Built-in default")).toBeTruthy();
+    expect(preview.queryByText(/Retry instructions/)).toBeNull();
+    expect(screen.queryByText("hidden-agent")).toBeNull();
+    expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
+  });
+
+  it("does not retry a denied preview or expose the denial details", async () => {
+    vi.spyOn(api, "get").mockRejectedValueOnce(new ApiError(403, "private-policy"));
+    render(<ProjectDrawer item={previewProject} onClose={vi.fn()} />);
+    const preview = within(screen.getByRole("region", { name: "What will run" }));
+    expect((await preview.findByRole("status", { name: "Preview unavailable" })).textContent).toMatch(/unavailable/i);
+    expect(preview.queryByRole("button")).toBeNull();
+    expect(screen.queryByText("private-policy")).toBeNull();
+  });
+
+  it("aborts the previous preview when the selected project changes", () => {
+    const get = vi.mocked(api.get);
+    const onClose = vi.fn();
+    const { rerender } = render(<ProjectDrawer item={previewProject} onClose={onClose} />);
+    const signal = get.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    rerender(<ProjectDrawer item={{ ...previewProject, id: "other" }} onClose={onClose} />);
+    expect(signal?.aborted).toBe(true);
+    expect(get.mock.lastCall?.[0]).toBe("/api/admin/projects/other/effective-configuration");
+  });
   it("shows host and port in the integration drawer", () => {
     render(<IntegrationDrawer item={integration("gerrit", { sshHost: "review.example.com", sshPort: "29419" })} onClose={() => undefined} />);
     expect(rowValue("Host")).toBe("review.example.com");
@@ -136,8 +227,9 @@ describe("Config drawers", () => {
       reactToCiFailures: true,
       postReviewLinkToTicket: false,
       useFullTicketUrlInCommits: true,
+      postCloneScript: "secret-script",
     };
-    render(<ProjectDrawer item={project} detail={detail} agents={[agent()]} onClose={() => undefined} />);
+    render(<ProjectDrawer item={project} detail={detail} onClose={() => undefined} />);
 
     expect(screen.getByText("Polls its ticket source for new coding tasks.")).toBeTruthy();
     expect(rowValue("Ticket source")).toBe("Redmine · redmine");
@@ -148,6 +240,10 @@ describe("Config drawers", () => {
     expect(rowValue("React to CI failures")).toBe("yes");
     expect(rowValue("Post review link")).toBe("no");
     expect(rowValue("Skill sources")).toBe("1 source · 2 skills");
+    const advanced = screen.getByText("Advanced settings").closest("details");
+    expect(advanced?.open).toBe(true);
+    expect(screen.queryByText("secret-script")).toBeNull();
+    expect(screen.queryByText("ssh://gerrit/platform/core")).toBeNull();
   });
 
   it("shows review integration, repositories, and assignment mode for a review project", () => {
@@ -168,7 +264,7 @@ describe("Config drawers", () => {
         assignmentMode: "automatic",
       },
     };
-    render(<ProjectDrawer item={project} detail={detail} agents={[]} onClose={() => undefined} />);
+    render(<ProjectDrawer item={project} detail={detail} onClose={() => undefined} />);
 
     expect(screen.getByText("Accepts new review tasks for its configured repositories.")).toBeTruthy();
     expect(screen.queryByText(/Polling ticket source/i)).toBeNull();
@@ -197,7 +293,7 @@ describe("Config drawers", () => {
         branches: ["main", "python"],
       },
     };
-    render(<ProjectDrawer item={project} detail={detail} agents={[]} onClose={() => undefined} />);
+    render(<ProjectDrawer item={project} detail={detail} onClose={() => undefined} />);
 
     expect(rowValue("Branches")).toBe("main, python");
     expect(screen.getByText("Does not accept new review tasks.")).toBeTruthy();
@@ -211,7 +307,6 @@ describe("Config drawers", () => {
     render(<ProjectDrawer
       item={project}
       detail={{ ...project, skillSources: [{ source: "skills.git", skills: [], installAll: true }] }}
-      agents={[]}
       onClose={() => undefined}
     />);
     expect(rowValue("Skill sources")).toBe("1 source · all skills");

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CurrentUserProvider, makeCan } from "../../../src/admin/ui/authContext.js";
 import { api } from "../../../src/admin/ui/api.js";
 import { ConfigView } from "../../../src/admin/ui/views/ConfigView/index.js";
-import type { ApiMe } from "../../../src/admin/ui/types.js";
+import type { ApiMe, ApiProjectDetail } from "../../../src/admin/ui/types.js";
 
 const admin: ApiMe = {
   id: "admin-1",
@@ -161,20 +161,55 @@ describe("Configuration navigation guard", () => {
 
     const navigation = screen.getByRole("complementary", { name: "Configuration sections" });
     expect(within(navigation).getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual([
-      "Setup & workflow",
+      "Project workflows",
+      "Connections",
+      "Library",
       "Runtime safety",
       "Access control",
       "Operations & audit",
     ]);
     const buttonTexts = within(navigation).getAllByRole("button").map((button) => button.textContent ?? "");
     expect(buttonTexts[0]).toContain("Overview");
-    expect(buttonTexts.findIndex((text) => text.includes("Integrations"))).toBeLessThan(buttonTexts.findIndex((text) => text.includes("Agents Library")));
-    expect(buttonTexts.findIndex((text) => text.includes("Agents Library"))).toBeLessThan(buttonTexts.findIndex((text) => text.includes("Projects")));
+    expect(buttonTexts[1]).toContain("Projects");
+    expect(within(within(navigation).getByRole("region", { name: "Connections" })).getByRole("button", { name: /Integrations/ })).toBeDefined();
+    const library = within(within(navigation).getByRole("region", { name: "Library" }));
+    expect(library.getByRole("button", { name: /Agents Library/ })).toBeDefined();
+    expect(library.getByRole("button", { name: /Prompts/ })).toBeDefined();
     expect(buttonTexts.findIndex((text) => text.includes("Audit"))).toBeLessThan(buttonTexts.findIndex((text) => text.includes("System Settings")));
     expect(buttonTexts.findIndex((text) => text.includes("Exports"))).toBeGreaterThan(buttonTexts.findIndex((text) => text.includes("Audit")));
     expect(buttonTexts.findIndex((text) => text.includes("Exports"))).toBeLessThan(buttonTexts.findIndex((text) => text.includes("System Settings")));
     expect(buttonTexts.at(-1)).toContain("System Settings");
     expect(within(navigation).getByRole("button", { name: /Projects/, current: "page" })).toBeDefined();
+  });
+
+  it("opens a focused project edit from detail and keeps the discard guard", async () => {
+    const project: ApiProjectDetail = {
+      id: "project-1", name: "Platform", type: "coding", enabled: true, agentId: null,
+      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    };
+    vi.spyOn(api, "get").mockImplementation((path) => {
+      if (path.endsWith("/effective-configuration")) return Promise.reject(new Error("Offline"));
+      if (path.endsWith("/vendor-components")) return Promise.resolve({ components: [] });
+      return Promise.resolve({ project });
+    });
+    window.history.replaceState({}, "", "#config/projects/project-1");
+    render(
+      <CurrentUserProvider value={{ user: admin, isAdmin: true, canOperate: true, can: makeCan(admin) }}>
+        <ConfigView integrations={[]} plugins={[]} agents={[]} projects={[project]} prompts={[]} oauthApps={[]}
+          config={null} status={null} onRefresh={vi.fn()} />
+      </CurrentUserProvider>,
+    );
+
+    const edit = await screen.findByRole("link", { name: "Edit ticket source" });
+    expect(edit.getAttribute("href")).toBe("#config/projects/project-1/edit?focus=ticket-source");
+    fireEvent.click(edit);
+    const ticketing = await screen.findByRole("combobox", { name: /^Ticketing Integration/ });
+    await waitFor(() => expect(document.activeElement).toBe(ticketing));
+    fireEvent.change(screen.getByRole("textbox", { name: /^Name/ }), { target: { value: "Changed" } });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
+    expect(window.location.hash).toBe("#config/projects/project-1/edit?focus=ticket-source");
   });
 
   it("opens the analytics export page from the Exports navigation entry", async () => {

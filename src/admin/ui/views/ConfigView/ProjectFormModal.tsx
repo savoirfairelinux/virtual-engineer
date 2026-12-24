@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type JSX } from "react";
+import { focusProjectSetting, type ProjectSettingFocus } from "./projectSettingFocus.ts";
 import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions, FieldTextarea } from "../../components/Modal.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Tag } from "../../components/Tag.tsx";
@@ -37,6 +38,7 @@ interface Props {
   agents: ApiAgent[];
   integrations: ApiIntegration[];
   project?: ProjectFormProject;
+  focusSetting?: ProjectSettingFocus | undefined;
   onClose: () => void;
   onSaved: () => void;
   onOpenAgents?: () => void;
@@ -137,9 +139,18 @@ async function putProjectConfiguration(
 }
 
 export function ProjectFormModal({
-  agents, integrations, project, onClose, onSaved, onOpenAgents, onOpenIntegrations, onDraftChange,
+  agents, integrations, project, focusSetting, onClose, onSaved, onOpenAgents, onOpenIntegrations, onDraftChange,
 }: Props): JSX.Element {
   const isEditMode = project !== undefined;
+  const focusAnchor = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!isEditMode || !focusSetting) return;
+    const frame = requestAnimationFrame(() => {
+      const form = focusAnchor.current?.closest<HTMLElement>(".config-form-page, [role=dialog]");
+      if (form) focusProjectSetting(form, focusSetting);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusSetting, isEditMode]);
   const [projectType, setProjectType] = useState<"coding" | "review">(project?.type ?? "coding");
   const [name, setName] = useState("");
   const [agentId, setAgentId] = useState("");
@@ -588,6 +599,7 @@ export function ProjectFormModal({
 
   return (
     <Modal title={isEditMode ? "Edit Project" : "New Project"} onClose={onClose} width={640}>
+      <span hidden ref={focusAnchor} />
       <FormRow>
         <Field label="Name" required>
           <FieldInput data-tour="project-form-name" value={name} placeholder="My project" onChange={(e) => setName(e.target.value)} />
@@ -614,7 +626,7 @@ export function ProjectFormModal({
         </Field>
 
         <Field label="Agent" required hint={`Select an enabled ${projectType} agent`}>
-          <FieldSelect data-tour="project-form-agent" data-config-ignore-dirty value={agentId} onChange={(e) => {
+          <FieldSelect data-tour="project-form-agent" data-project-setting="agent" data-config-ignore-dirty value={agentId} onChange={(e) => {
             const nextAgentId = e.target.value;
             if (nextAgentId === agentId || (nextAgentId !== "" && !currentAgents.some((a) => a.id === nextAgentId))) return;
             if (!clearSkillSourcesForAgentChange()) return;
@@ -653,7 +665,7 @@ export function ProjectFormModal({
               <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: 12 }}>Ticket Source</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "14px 16px", background: "var(--panel-2)", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-soft)" }}>
                 <Field label="Ticketing Integration" required>
-                  <FieldSelect value={ticketSource.integrationId} onChange={(e) => {
+                  <FieldSelect data-project-setting="ticket-source" value={ticketSource.integrationId} onChange={(e) => {
                     setTicketSource({ integrationId: e.target.value, ticketProjectKey: "" });
                     setUseFullTicketUrlInCommits(false);
                     setPostReviewLinkToTicket(false);
@@ -696,7 +708,7 @@ export function ProjectFormModal({
                     )}
                   </div>
                   <Field label="VCS Integration" required>
-                    <FieldSelect value={t.integrationId} onChange={(e) => updatePushTargetIntegration(idx, e.target.value)}>
+                    <FieldSelect data-project-setting="push-targets" value={t.integrationId} onChange={(e) => updatePushTargetIntegration(idx, e.target.value)}>
                       {vcsIntegrations.length === 0 && <option value="">— no VCS integrations —</option>}
                       {vcsIntegrations.length > 0 && <option value="">— select —</option>}
                       {vcsIntegrations.map((i) => (
@@ -956,6 +968,7 @@ export function ProjectFormModal({
                 <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "13px", userSelect: "none" }}>
                   <input
                     type="checkbox"
+                    data-project-setting="ci-failures"
                     checked={reactToCiFailures}
                     onChange={(e) => setReactToCiFailures(e.target.checked)}
                     style={{ accentColor: "var(--accent)", cursor: "pointer", flexShrink: 0 }}
@@ -972,6 +985,7 @@ export function ProjectFormModal({
             <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: 2 }}>Review Configuration</div>
             <Field label="Review Integration" required>
               <FieldSelect
+                data-project-setting="review-source"
                 value={reviewIntegrationId}
                 onChange={(e) => {
                   setReviewIntegrationId(e.target.value);
@@ -1031,6 +1045,7 @@ export function ProjectFormModal({
         <Field label="Post-Clone Script" hint="Optional shell script to run after repo clone (before agent runs)">
           <FieldTextarea
             data-tour="project-post-clone"
+            data-project-setting="post-clone"
             value={postCloneScript}
             placeholder="#!/bin/sh&#10;npm install"
             onChange={(e) => setPostCloneScript(e.target.value)}

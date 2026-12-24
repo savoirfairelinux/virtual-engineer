@@ -7,6 +7,9 @@ import { ProviderGlyph } from "../../components/ProviderGlyph.tsx";
 import { Tag } from "../../components/Tag.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
+import { EffectiveProjectConfiguration } from "./EffectiveProjectConfiguration.tsx";
+import { formatConfigHash, type ConfigRoute } from "./configRouting.ts";
+import type { ProjectSettingFocus } from "./projectSettingFocus.ts";
 import type { ApiIntegration, ApiOAuthApp, ApiAgent, ApiProject, ApiProjectDetail, ApiPrompt } from "../../types.ts";
 
 /* ─── Detail helpers ─────────────────────────────────────────────────── */
@@ -335,20 +338,35 @@ export function AgentDrawer({ item, prompts, integrations, onClose, onEdit, onTo
 interface ProjectDrawerProps {
   item: ApiProject;
   detail?: ApiProjectDetail | null;
-  agents: ApiAgent[];
   onClose: () => void;
   onEdit?: () => void;
+  onNavigate?: (route: ConfigRoute) => void;
   onToggle?: () => void;
   onDelete?: () => void;
   onAccess?: () => void;
   onStatistics?: () => void;
 }
 
-export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle, onDelete, onAccess, onStatistics }: ProjectDrawerProps): React.JSX.Element {
-  const agentName = agents.find((a) => a.id === item.agentId)?.name ?? item.agentId ?? "—";
+export function ProjectDrawer({ item, detail, onClose, onEdit, onNavigate, onToggle, onDelete, onAccess, onStatistics }: ProjectDrawerProps): React.JSX.Element {
   const skillSources = detail?.skillSources ?? item.skillSources ?? [];
   const skillCount = skillSources.reduce((total, source) => total + source.skills.length, 0);
   const pushTargets = [...(detail?.pushTargets ?? [])].sort((a, b) => a.commitOrder - b.commitOrder);
+  const postCloneConfigured = Boolean(detail?.postCloneScript?.trim());
+  const hasAdvancedSettings = postCloneConfigured || skillSources.length > 0 || Boolean(
+    detail?.gerritTopicOverride || detail?.postReviewLinkToTicket || detail?.useFullTicketUrlInCommits,
+  );
+
+  function editSetting(setting: ProjectSettingFocus, label: string): React.JSX.Element | null {
+    if (!onEdit || !onNavigate) return null;
+    const route = { section: "projects", mode: "edit", id: item.id, focus: setting } as const;
+    return (
+      <a className="btn ghost sm project-setting-edit" href={formatConfigHash(route)} onClick={(event) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        onNavigate(route);
+      }}>{label}</a>
+    );
+  }
 
   const banner = item.enabled
     ? {
@@ -399,49 +417,67 @@ export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle,
     >
       <StatusBanner {...banner} />
 
-      <DetailSection label="Binding">
+      <DetailSection label="Project settings">
         <DetailRow k="Kind">
           <Tag tone={item.type === "review" ? "warn" : "active"} mono={false}>{item.type}</Tag>
         </DetailRow>
-        <DetailRow k="Agent">{agentName}</DetailRow>
         <DetailRow k="Project ID" mono>{item.id}</DetailRow>
         <DetailRow k="Created">{new Date(item.createdAt).toLocaleDateString()}</DetailRow>
         <DetailRow k="Updated">{new Date(item.updatedAt).toLocaleDateString()}</DetailRow>
+        {editSetting("agent", "Edit agent binding")}
       </DetailSection>
 
-      {detail?.ticketSource && (
-        <DetailSection label="Ticket source">
-          <DetailRow k="Ticket source">{linkedIntegrationLabel(detail.ticketSource.integration) ?? "—"}</DetailRow>
-          <DetailRow k="Ticket project" mono>{detail.ticketSource.ticketProjectKey}</DetailRow>
+      {item.type === "coding" ? (
+        <DetailSection label="Ticket intake">
+          {detail?.ticketSource && (
+            <>
+              <DetailRow k="Ticket source">{linkedIntegrationLabel(detail.ticketSource.integration) ?? "Unavailable"}</DetailRow>
+              <DetailRow k="Ticket project" mono>{detail.ticketSource.ticketProjectKey}</DetailRow>
+            </>
+          )}
+          {editSetting("ticket-source", "Edit ticket source")}
+        </DetailSection>
+      ) : (
+        <DetailSection label="Review intake and repositories">
+          {detail?.reviewConfig && (
+            <>
+              <DetailRow k="Review source">{linkedIntegrationLabel(detail.reviewConfig.integration) ?? "Unavailable"}</DetailRow>
+              <DetailRow k="Repositories" mono>{detail.reviewConfig.repos.join(", ") || "—"}</DetailRow>
+              <DetailRow k="Assignment">{detail.reviewConfig.assignmentMode}</DetailRow>
+              <DetailRow k="Branches">{detail.reviewConfig.branches?.join(", ") || "All branches"}</DetailRow>
+            </>
+          )}
+          {editSetting("review-source", "Edit review source and repositories")}
         </DetailSection>
       )}
 
-      {detail?.reviewConfig && (
-        <DetailSection label="Review source">
-          <DetailRow k="Review source">{linkedIntegrationLabel(detail.reviewConfig.integration) ?? "—"}</DetailRow>
-          <DetailRow k="Repositories" mono>{detail.reviewConfig.repos.join(", ") || "—"}</DetailRow>
-          <DetailRow k="Assignment">{detail.reviewConfig.assignmentMode}</DetailRow>
-          <DetailRow k="Branches">{detail.reviewConfig.branches?.join(", ") || "All branches"}</DetailRow>
-        </DetailSection>
-      )}
-
-      {pushTargets.length > 0 && (
-        <DetailSection label={`Push targets · ${pushTargets.length}`}>
+      {item.type === "coding" && (
+        <DetailSection label={detail ? `Push targets · ${pushTargets.length}` : "Push targets"}>
           {pushTargets.map((target) => (
             <DetailRow key={`${target.integrationId}:${target.repoKey}:${target.localPath}`} k={target.repoKey} mono>
               {`${target.targetBranch} · ${target.role}`}
             </DetailRow>
           ))}
+          {editSetting("push-targets", "Edit push targets")}
         </DetailSection>
       )}
 
-      {detail && (
-        <DetailSection label="Options">
-          <DetailRow k="Gerrit topic" mono>{detail.gerritTopicOverride ?? undefined}</DetailRow>
-          <DetailRow k="React to CI failures">{yesNo(detail.reactToCiFailures)}</DetailRow>
-          <DetailRow k="Post review link">{yesNo(detail.postReviewLinkToTicket)}</DetailRow>
-          <DetailRow k="Full ticket URL in commits">{yesNo(detail.useFullTicketUrlInCommits)}</DetailRow>
-          <DetailRow k="Post-clone script">{detail.postCloneScript?.trim() ? "configured" : undefined}</DetailRow>
+      {item.type === "coding" && (detail || onEdit) && (
+        <DetailSection label="Project retry behavior">
+          <DetailRow k="React to CI failures">{yesNo(detail?.reactToCiFailures)}</DetailRow>
+          {editSetting("ci-failures", "Edit CI failure handling")}
+        </DetailSection>
+      )}
+
+      <EffectiveProjectConfiguration key={`${item.id}:${item.updatedAt}`} projectId={item.id} />
+
+      <details className="project-advanced-settings" open={hasAdvancedSettings || undefined}>
+        <summary>Advanced settings</summary>
+        <div className="detail-rows">
+          <DetailRow k="Gerrit topic" mono>{detail?.gerritTopicOverride ?? undefined}</DetailRow>
+          <DetailRow k="Post review link">{yesNo(detail?.postReviewLinkToTicket)}</DetailRow>
+          <DetailRow k="Full ticket URL in commits">{yesNo(detail?.useFullTicketUrlInCommits)}</DetailRow>
+          <DetailRow k="Post-clone script">{detail ? (postCloneConfigured ? "Configured" : "Not configured") : undefined}</DetailRow>
           <DetailRow k="Skill sources">
             {skillSources.length > 0
               ? `${plural(skillSources.length, "source")} · ${skillSources.some((source) => source.installAll)
@@ -449,8 +485,9 @@ export function ProjectDrawer({ item, detail, agents, onClose, onEdit, onToggle,
                 : plural(skillCount, "skill")}`
               : undefined}
           </DetailRow>
-        </DetailSection>
-      )}
+          {editSetting("post-clone", "Edit post-clone script")}
+        </div>
+      </details>
     </Drawer>
   );
 }

@@ -136,7 +136,6 @@ export function ProjectsSection({
         <ProjectDrawer
           item={detailItem}
           detail={projectDetail?.id === detailItem.id ? projectDetail : null}
-          agents={agents}
           onClose={() => navigate({ section: "projects", mode: "list" })}
           {...(can("project.owner", detailItem.id, detailItem.ownerUserId ?? null)
             ? { onAccess: () => setAccessProject(detailItem) }
@@ -144,7 +143,9 @@ export function ProjectsSection({
           {...(canViewProjectStatistics(detailItem, user, isAdmin, hasStatisticsPermission)
             ? { onStatistics: () => navigate({ section: "projects", mode: "statistics", id: detailItem.id }) }
             : {})}
-          {...(can("project.write", detailItem.id, detailItem.ownerUserId ?? null) ? { onEdit: () => navigate({ section: "projects", mode: "edit", id: detailItem.id }) } : {})}
+          {...(can("project.write", detailItem.id, detailItem.ownerUserId ?? null)
+            ? { onEdit: () => navigate({ section: "projects", mode: "edit", id: detailItem.id }), onNavigate: navigate }
+            : {})}
           {...(can("project.operate", detailItem.id, detailItem.ownerUserId ?? null) ? { onToggle: () => { void toggleEnabled(detailItem.id, detailItem.enabled); } } : {})}
           {...(can("project.delete", detailItem.id, detailItem.ownerUserId ?? null) ? { onDelete: () => { void deleteProject(detailItem).then((deleted) => { if (deleted) navigate({ section: "projects", mode: "list" }); }); } } : {})}
         />
@@ -164,6 +165,7 @@ export function ProjectsSection({
         agents={agents}
         integrations={integrations}
         {...(route.mode === "edit" && editingProject ? { project: editingProject } : {})}
+        focusSetting={route.section === "projects" && route.mode === "edit" ? route.focus : undefined}
         {...(hasPermission("agent.read") ? { onOpenAgents: () => navigate({ section: "agents", mode: "list" }) } : {})}
         {...(hasPermission("integration.read") ? { onOpenIntegrations: () => navigate({ section: "integrations", mode: "list" }) } : {})}
         onDraftChange={() => setDirty(true)}

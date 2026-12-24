@@ -29,6 +29,9 @@ describe("Configuration routing", () => {
       mode: "statistics",
       id: "project-1",
     }],
+    ["#config/projects/a%2Fb/edit?focus=unknown", {
+      section: "projects", mode: "edit", id: "a/b",
+    }],
     ["#config/users/user-1/password", {
       section: "users",
       mode: "password",
@@ -58,6 +61,7 @@ describe("Configuration routing", () => {
     { section: "projects", mode: "create" },
     { section: "projects", mode: "detail", id: "project/with spaces" },
     { section: "projects", mode: "edit", id: "project/with spaces" },
+    { section: "projects", mode: "edit", id: "project/with spaces", focus: "ticket-source" },
     { section: "projects", mode: "statistics", id: "project/with spaces" },
     { section: "users", mode: "password", id: "user/équipe" },
     { section: "users", mode: "link", id: "user/équipe" },
