@@ -27,6 +27,19 @@ function builtInPromptType(id: string): PromptType {
   return BUILT_IN_SYSTEM_PROMPT_IDS.has(id) ? "system" : "instructions";
 }
 
+export function insertPromptWithHistory(
+  db: Pick<BetterSQLite3Database<typeof schema>, "insert">,
+  row: typeof prompts.$inferInsert,
+): typeof prompts.$inferSelect {
+  const saved = db.insert(prompts).values(row).returning().get();
+  if (!BUILT_IN_PROMPT_IDS.has(saved.id)) {
+    db.insert(promptVersions).values({
+      promptId: saved.id, version: 1, source: "create", content: saved.content, createdAt: saved.updatedAt,
+    }).run();
+  }
+  return saved;
+}
+
 export function createPromptStore(context: PromptStoreContext): PromptStoreApi {
   const { db, dbDir } = context;
 
@@ -137,13 +150,7 @@ export function createPromptStore(context: PromptStoreContext): PromptStoreApi {
   }
 
   function insertPrompt(tx: Transaction, row: typeof prompts.$inferInsert): Prompt {
-    const saved = tx.insert(prompts).values(row).returning().get();
-    if (!BUILT_IN_PROMPT_IDS.has(saved.id)) {
-      tx.insert(promptVersions).values({
-        promptId: saved.id, version: 1, source: "create", content: saved.content, createdAt: saved.updatedAt,
-      }).run();
-    }
-    return rowToPrompt(saved);
+    return rowToPrompt(insertPromptWithHistory(tx, row));
   }
 
   function updateVersionedContent(

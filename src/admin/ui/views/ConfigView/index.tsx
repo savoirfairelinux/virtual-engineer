@@ -388,10 +388,6 @@ export function ConfigView(props: ConfigViewData) {
             if (event.target instanceof Element && event.target.closest("[data-config-ignore-dirty]")) return;
             if (isFormRoute) setDirty(true);
           }}
-          onInputCapture={(event) => {
-            if (event.target instanceof Element && event.target.closest("[data-config-ignore-dirty]")) return;
-            if (isFormRoute) setDirty(true);
-          }}
           onClickCapture={(event) => {
             if (!isFormRoute) return;
             const target = event.target;

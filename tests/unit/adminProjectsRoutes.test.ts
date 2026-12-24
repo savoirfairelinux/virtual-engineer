@@ -64,6 +64,7 @@ function makeDeps(
     },
     allowUnauthenticatedAdmin: true,
     agentStore: store,
+    promptStore: store,
     projectStore: store,
     integrationStore: store,
     config: {
@@ -343,6 +344,9 @@ describe("Admin API — Project routes (/api/admin/projects)", () => {
       } });
       const id = (customized.body?.["instructions"] as { id: string }).id;
       expect(id).not.toBe(source.id);
+      expect(await rest(server, `/api/admin/prompts/${id}/versions/1`)).toMatchObject({
+        status: 200, body: { version: { source: "create", content: "Project text\n" } },
+      });
       expect(await store.getProjectById(project.id)).toMatchObject({
         agentOverrideJson: JSON.stringify({ ...otherOverrides, instructionsPromptId: id }),
       });

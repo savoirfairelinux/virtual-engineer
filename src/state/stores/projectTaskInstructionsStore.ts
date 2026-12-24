@@ -5,6 +5,7 @@ import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { projectAccessPolicyPrefix, readProjectOverrides, type ProjectTaskInstructionsStore } from "../../domain/projectTaskInstructions.js";
 import { TERMINAL_STATES, type ProjectId } from "../../interfaces.js";
 import * as schema from "../schema.js";
+import { insertPromptWithHistory } from "./promptStore.js";
 
 export function createProjectTaskInstructionsStore(
   db: BetterSQLite3Database<typeof schema>,
@@ -56,10 +57,10 @@ export function createProjectTaskInstructionsStore(
     let promptId: string | null = null;
     if (input.action === "save") {
       promptId = `prompt-${randomUUID()}`;
-      db.insert(prompts).values({
+      insertPromptWithHistory(db, {
         id: promptId, label: `${current.name} — task instructions`, promptType: "instructions",
         content: input.content, ownerUserId: input.ownerUserId, createdAt: now, updatedAt: now,
-      }).run();
+      });
       overrides["instructionsPromptId"] = promptId;
 
       // Project group grants are additive. This is a fresh prompt id, so only the

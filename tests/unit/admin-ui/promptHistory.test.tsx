@@ -12,23 +12,29 @@ afterEach(() => {
 it("shows a diff and the impact preview before allowing a confirmed rollback", async () => {
   const older = { version: 1, createdAt: "2026-01-01T00:00:00Z", source: "create", restoredFromVersion: null };
   const newer = { ...older, version: 2, source: "update" };
-  vi.spyOn(api, "get").mockImplementation(async (path) => path.endsWith("/versions")
+  const get = vi.spyOn(api, "get").mockImplementation(async (path) => path.endsWith("/versions")
     ? { versions: [newer, older] }
     : { version: path.endsWith("/1") ? { ...older, content: "unchanged\nold" } : { ...newer, content: "unchanged\ncurrent" } });
   const post = vi.spyOn(api, "post").mockResolvedValue({ version: 3 });
   const onRestored = vi.fn();
-  render(<PromptHistory promptId="custom" canRollback onRestored={onRestored}
-    renderRollbackImpact={({ target, current }) => <p>Impact of {current.version} to {target.version}</p>} />);
+  render(<PromptHistory promptId="custom" canRollback onRestored={onRestored} />);
 
   expect((await screen.findByLabelText("Line-by-line diff")).textContent).toBe("  unchanged\n− current\n+ old");
+  get.mockRejectedValueOnce(new Error("Offline"));
   fireEvent.click(screen.getByRole("button", { name: "Review rollback" }));
-  expect(screen.getByText("Impact of 2 to 1")).toBeTruthy();
+  expect(await screen.findByText(/Impact preview unavailable/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Confirm rollback" })).toBeNull();
+  const impact = { kind: "prompt", agents: [], projectOverrides: [], effectiveProjects: [] };
+  get.mockResolvedValueOnce({ impact });
+  fireEvent.click(screen.getByRole("button", { name: "Review rollback" }));
+  expect(await screen.findByRole("heading", { name: "Shared change impact" })).toBeTruthy();
   expect(screen.getByText(/subsequent runs/i)).toBeTruthy();
   expect(post).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Cancel rollback" }));
   expect(screen.queryByRole("button", { name: "Confirm rollback" })).toBeNull();
+  get.mockResolvedValueOnce({ impact });
   fireEvent.click(screen.getByRole("button", { name: "Review rollback" }));
-  fireEvent.click(screen.getByRole("button", { name: "Confirm rollback" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm rollback" }));
   await waitFor(() => expect(onRestored).toHaveBeenCalledOnce());
   expect(screen.getByText("Restored as version 3.")).toBeTruthy();
   expect(post).toHaveBeenCalledWith("/api/admin/prompts/custom/versions/1/rollback", { expectedVersion: 2, confirmed: true });

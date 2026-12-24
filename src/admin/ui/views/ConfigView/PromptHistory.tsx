@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactElement } from "react";
+import type { PromptImpact } from "../../../sharedChangeImpact.js";
 import { api } from "../../api.ts";
+import { loadPromptImpact, SharedChangeImpactPreview } from "./SharedChangeConfirmation.tsx";
 
 interface VersionSummary {
   readonly version: number;
@@ -12,19 +14,10 @@ interface Version extends VersionSummary {
   readonly content: string;
 }
 
-export interface PromptRollbackImpactInput {
-  readonly promptId: string;
-  readonly current: Version;
-  readonly target: Version;
-}
-
-type ImpactRenderer = (input: PromptRollbackImpactInput) => ReactNode;
-
 interface HistoryProps {
   readonly promptId: string;
   readonly canRollback: boolean;
   readonly onRestored: () => void;
-  readonly renderRollbackImpact?: ImpactRenderer | undefined;
 }
 
 const SOURCE_LABELS: Record<VersionSummary["source"], string> = {
@@ -123,7 +116,7 @@ function VersionPicker({ base, versions, current, ...props }: HistoryListProps &
   );
 }
 
-function Comparison({ base, from, to, current, promptId, canRollback, onRestored, renderRollbackImpact }: HistoryListProps & {
+function Comparison({ base, from, to, current, promptId, canRollback, onRestored }: HistoryListProps & {
   readonly base: string;
   readonly from: number;
   readonly to: number;
@@ -134,12 +127,25 @@ function Comparison({ base, from, to, current, promptId, canRollback, onRestored
     api.get<{ readonly version: Version }>(`${base}/${to}`, { signal }),
   ]));
   const comparison = useHistoryLoad(load, "Could not load prompt versions");
-  const [reviewing, setReviewing] = useState(false);
+  const [impact, setImpact] = useState<PromptImpact | null>(null);
+  const [loadingImpact, setLoadingImpact] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!comparison) return <p role="status">Loading comparison…</p>;
   if (comparison.error !== undefined) return <p role="alert">{comparison.error}</p>;
   const [{ version: before }, { version: after }] = comparison.data;
+
+  async function review(): Promise<void> {
+    setError(null);
+    setLoadingImpact(true);
+    try {
+      setImpact(await loadPromptImpact(promptId));
+    } catch (caught: unknown) {
+      setError(caught instanceof Error ? caught.message : "Impact preview unavailable. Try again before confirming.");
+    } finally {
+      setLoadingImpact(false);
+    }
+  }
 
   async function restore(): Promise<void> {
     setPending(true);
@@ -161,16 +167,18 @@ function Comparison({ base, from, to, current, promptId, canRollback, onRestored
       <p>Changes from v{from} to v{to}</p>
       <PromptDiff before={before.content} after={after.content} />
       {canRollback && from === current && to < current && (
-        reviewing ? (
+        impact ? (
           <div>
             <p>Restore v{to} as a new version? This replaces current content for all agents and people using this prompt. It does not change past runs.</p>
-            {renderRollbackImpact?.({ promptId, current: before, target: after })}
-            <button type="button" className="btn" disabled={pending} onClick={() => setReviewing(false)}>Cancel rollback</button>
+            <SharedChangeImpactPreview impact={impact} />
+            <button type="button" className="btn" disabled={pending} onClick={() => { setImpact(null); setError(null); }}>Cancel rollback</button>
             <button type="button" className="btn primary" disabled={pending} onClick={() => { void restore(); }}>
               {pending ? "Restoring…" : "Confirm rollback"}
             </button>
           </div>
-        ) : <button type="button" className="btn" onClick={() => setReviewing(true)}>Review rollback</button>
+        ) : <button type="button" className="btn" disabled={loadingImpact} onClick={() => { void review(); }}>
+          {loadingImpact ? "Loading impact…" : "Review rollback"}
+        </button>
       )}
       {error && <p role="alert">{error}</p>}
     </>
