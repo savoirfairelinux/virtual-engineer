@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   ReviewOrchestrator,
@@ -1794,6 +1797,96 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     expect(resolveMcpServers).toHaveBeenCalledOnce();
     expect(runner.runReviewInDocker).toHaveBeenCalledOnce();
     expect(runner.runReviewInDocker.mock.calls[0]?.[1]).not.toHaveProperty("mcpServers");
+  });
+
+  it("clones the discovered system next to the reviewed repository and maps it in the prompt", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+    const mocks = makeMocks(initial);
+    mocks.store.getProjectReviewConfig = vi.fn(async () => ({
+      integrationId: "gerrit-1",
+      repos: ["p"],
+      assignmentMode: "manual" as const,
+      systemContext: { enabled: true, include: ["team/inc"], exclude: ["other"] },
+    }));
+    const { runner, handle } = makeWorkspaceRunner();
+    handle.hostWorkspacePath = await mkdtemp(join(tmpdir(), "ve-review-system-"));
+    await mkdir(join(handle.hostWorkspacePath, "ve-review-context/team/inc"), { recursive: true });
+    const execGitInVolume = vi.fn(async (_handle: unknown, _args: string[], subPath?: string) => {
+      if (subPath === "ve-review-context/team/inc") return "true\n\n0123456789abcdef0123456789abcdef01234567\n";
+      throw new Error("not a directory");
+    });
+    (runner as unknown as Record<string, unknown>)["execGitInVolume"] = execGitInVolume;
+    const listSystemRepositories = vi.fn(async () => ["p", "other", "cli-tools", "team/elsewhere"]);
+    const orch = new ReviewOrchestrator(makeDeps(mocks, runner, { listSystemRepositories }));
+
+    await orch.runReview(initial.taskId);
+
+    const targets = runner.prepareProjectWorkspace.mock.calls[0]?.[1] as Array<Record<string, unknown>>;
+    expect(targets.map((target) => [target["repoKey"], target["localPath"], target["targetBranch"]])).toEqual([
+      ["p", ".", "main"],
+      ["team/inc", "ve-review-context/team/inc", ""],
+      ["cli-tools", "ve-review-context/cli-tools", ""],
+    ]);
+    expect(targets[1]).toMatchObject({ cloneUrl: `${GERRIT_SSH_BASE}/team/inc`, sshKeyPath: "/path/to/key", role: "related" });
+    const prompt = (runner.runReviewInDocker.mock.calls[0]?.[1] as { prompt: string }).prompt;
+    expect(prompt).toContain("## System context");
+    expect(prompt).toContain("`ve-review-context/SYSTEM.md`");
+    expect(prompt).toContain("never comment on files under `ve-review-context/`");
+    expect(runner.runReviewInDocker.mock.calls[0]?.[1]).toMatchObject({ systemContext: true });
+    await rm(handle.hostWorkspacePath, { recursive: true, force: true });
+    const savedCycle = (mocks.store.saveAgentCycle as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[2] as { agentEvents: Array<{ type: string; data: unknown }> };
+    const prepared = savedCycle.agentEvents.find((event) => event.type === "review.context_prepared");
+    expect(prepared?.data).toMatchObject({
+      selected: 2,
+      cloned: [{ repo: "team/inc", commit: "0123456789abcdef0123456789abcdef01234567" }],
+      missing: ["cli-tools"],
+    });
+  });
+
+  it("weights hosted system context by the outcomes of earlier findings, never Gerrit's", async () => {
+    const outcomes = [1, 2, 3].map((n) => ({ message: `Breaks cli-tools/run.sh:${n}`, assessed: true, fixed: n !== 3 }));
+    const run = async (kind: "github" | "gerrit") => {
+      const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+      const mocks = makeMocks(initial);
+      mocks.store.getProjectReviewConfig = vi.fn(async () => ({
+        integrationId: "gerrit-1",
+        repos: ["p"],
+        assignmentMode: "manual" as const,
+        systemContext: { enabled: true, include: [], exclude: [] },
+      }));
+      const getReviewFindingOutcomes = vi.fn(async () => outcomes);
+      (mocks.store as unknown as Record<string, unknown>)["getReviewFindingOutcomes"] = getReviewFindingOutcomes;
+      const { runner } = makeWorkspaceRunner(kind === "github" ? hostedOutput([]) : undefined);
+      if (kind === "github") {
+        const postReviewOverview = vi.fn(async () => ({ findings: [], remoteId: "1", advisoryOnly: false }));
+        mocks.provider = { ...mocks.provider, kind: "github", postReviewOverview };
+      }
+      await new ReviewOrchestrator(makeDeps(mocks, runner, { listSystemRepositories: vi.fn(async () => ["p", "cli-tools"]) }))
+        .runReview(initial.taskId);
+      const savedCycle = (mocks.store.saveAgentCycle as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[2] as { agentEvents: Array<{ type: string; data: unknown }> };
+      return { getReviewFindingOutcomes, prepared: savedCycle.agentEvents.find((event) => event.type === "review.context_prepared") };
+    };
+
+    const hosted = await run("github");
+    expect(hosted.getReviewFindingOutcomes).toHaveBeenCalledWith("proj-1");
+    expect(hosted.prepared?.data).toMatchObject({ feedback: [{ repo: "cli-tools", assessed: 3, fixed: 2, weight: 1.1 }] });
+    const gerrit = await run("gerrit");
+    expect(gerrit.getReviewFindingOutcomes).not.toHaveBeenCalled();
+    expect(gerrit.prepared?.data).not.toHaveProperty("feedback");
+  });
+
+  it("leaves the workspace and prompt unchanged when system context is off", async () => {
+    const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+    const mocks = makeMocks(initial);
+    const { runner } = makeWorkspaceRunner();
+    const listSystemRepositories = vi.fn(async () => ["p", "cli-tools"]);
+    const orch = new ReviewOrchestrator(makeDeps(mocks, runner, { listSystemRepositories }));
+
+    await orch.runReview(initial.taskId);
+
+    expect(listSystemRepositories).not.toHaveBeenCalled();
+    expect(runner.prepareProjectWorkspace.mock.calls[0]?.[1]).toHaveLength(1);
+    expect((runner.runReviewInDocker.mock.calls[0]?.[1] as { prompt: string }).prompt).not.toContain("## System context");
   });
 
   it("propagates native review strategy to the Docker workspace input", async () => {

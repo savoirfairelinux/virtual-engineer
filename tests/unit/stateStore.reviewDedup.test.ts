@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { SqliteStateStore } from "../../src/state/stateStore.js";
-import { makeTaskId, makeTicketId, makeExternalChangeId } from "../../src/interfaces.js";
+import { makeTaskId, makeTicketId, makeExternalChangeId, makeProjectId } from "../../src/interfaces.js";
 import { randomUUID } from "crypto";
 import { tempDatabasePath } from "./helpers/tempDatabase.js";
 
@@ -34,6 +34,39 @@ describe("SqliteStateStore — review dedup", () => {
       expect(after.has("comment-abc")).toBe(true);
       expect(after.has("comment-def")).toBe(true);
       expect(after.has("comment-xyz")).toBe(false);
+    });
+  });
+
+  describe("review finding outcomes", () => {
+    it("counts a finding as assessed only when a completed review reassessed it", async () => {
+      const raw = (store as unknown as { raw: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).raw;
+      const changeId = makeExternalChangeId("owner/repo#1");
+      const reviewed = makeTaskId(randomUUID());
+      const otherProject = makeTaskId(randomUUID());
+      await store.createTask(reviewed, makeTicketId("r1"), undefined, undefined, undefined, undefined, undefined, undefined, makeProjectId("p1"));
+      await store.createTask(otherProject, makeTicketId("r3"), undefined, undefined, undefined, undefined, undefined, undefined, makeProjectId("p2"));
+      const finding = (hash: string) => ({ commentHash: hash, file: "a", line: 1, message: `finding ${hash}`, severity: "warning" });
+      await store.markReviewCommentsPosted(reviewed, changeId, [finding("fixed"), finding("open"), finding("failed"), finding("new")]);
+      await store.markReviewCommentsPosted(otherProject, changeId, [finding("elsewhere")]);
+      const ids = new Map((await store.getPostedReviewComments(reviewed)).map((comment) => [comment.commentHash, comment.id]));
+      const cycle = (status: "success" | "failed", metadata: Record<string, unknown>) =>
+        ({ status, modifiedFiles: [], summary: "", agentLogs: "", metadata });
+      // Later cycles that reassessed nothing: a superseded run and a failed run naming a finding.
+      await store.saveAgentCycle(reviewed, 2, cycle("success", { superseded: true }));
+      await store.saveAgentCycle(reviewed, 3, cycle("failed", { reassessedFindingIds: [ids.get("failed")] }));
+      await store.saveAgentCycle(reviewed, 4, cycle("success", { reassessedFindingIds: [ids.get("open")] }));
+      await store.saveAgentCycle(otherProject, 2, cycle("success", {}));
+      raw.prepare("UPDATE posted_review_comments SET created_at = created_at - 60").run();
+      await store.markReviewCommentResolved(ids.get("fixed")!);
+
+      const outcomes = await store.getReviewFindingOutcomes("p1");
+
+      expect(outcomes).toEqual([
+        { message: "finding new", assessed: false, fixed: false },
+        { message: "finding failed", assessed: false, fixed: false },
+        { message: "finding open", assessed: true, fixed: false },
+        { message: "finding fixed", assessed: true, fixed: true },
+      ]);
     });
   });
 

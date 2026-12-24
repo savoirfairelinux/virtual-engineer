@@ -173,6 +173,7 @@ describe("Config drawers", () => {
     expect(rowValue("Repositories")).toBe("org/a, org/b");
     expect(rowValue("Assignment")).toBe("automatic");
     expect(rowValue("Branches")).toBe("All branches");
+    expect(rowValue("System context")).toBe("Off");
   });
 
   it("lists the selected review branches", () => {
@@ -192,11 +193,13 @@ describe("Config drawers", () => {
         repos: ["platform/api"],
         assignmentMode: "manual",
         branches: ["main", "python"],
+        systemContext: { enabled: true, include: ["tools/ci"], exclude: ["platform/docs"] },
       },
     };
     render(<ProjectDrawer item={project} detail={detail} agents={[]} onClose={() => undefined} />);
 
     expect(rowValue("Branches")).toBe("main, python");
+    expect(rowValue("System context")).toBe("Discovered repositories + tools/ci − platform/docs");
   });
 
   it("labels install-all skill sources without claiming zero skills", () => {

@@ -45,6 +45,20 @@ describe("HostGitExecutor", () => {
     expect(calls[0]?.cwd).toBe("/tmp/ws");
   });
 
+  it("clones the remote default branch when no branch is given", async () => {
+    const { git, calls } = recordingRunner();
+    const exec = new HostGitExecutor({ baseDir: "/tmp", git });
+    await exec.cloneRepo("/tmp/ws", "https://host/repo.git", "", "ve-review-context/team/repo");
+    expect(calls[0]?.args).toEqual([
+      "clone",
+      "--single-branch",
+      "--depth",
+      "1",
+      "https://host/repo.git",
+      "ve-review-context/team/repo",
+    ]);
+  });
+
   it("removes HTTPS credentials from origin after cloning", async () => {
     const { git, calls } = recordingRunner();
     const exec = new HostGitExecutor({ baseDir: "/tmp", git });
@@ -284,6 +298,14 @@ describe("HostGitExecutor", () => {
     await exec.fetchAndCheckout("/tmp/ws", "https://host/repo", "refs/changes/1/2/3");
     expect(calls.map((c) => c.args[0])).toEqual(["fetch", "checkout"]);
     expect(calls[1]?.args).toEqual(["checkout", "FETCH_HEAD"]);
+  });
+
+  it("fetches a ref from the credentialed remote with its SSH key", async () => {
+    const { git, calls } = recordingRunner();
+    const exec = new HostGitExecutor({ baseDir: "/tmp", git });
+    await exec.fetchRef("/tmp/ws", "ssh://git@example.com/repo", "abc123", ".", "/keys/id", "/known", undefined, 1);
+    expect(calls[0]?.args).toEqual(["fetch", "-q", "--depth=1", "ssh://git@example.com/repo", "abc123"]);
+    expect(calls[0]?.env?.["GIT_SSH_COMMAND"]).toContain("-i '/keys/id'");
   });
 
   it("fetches then cherry-picks FETCH_HEAD", async () => {

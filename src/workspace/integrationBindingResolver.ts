@@ -75,7 +75,7 @@ function sameRepositoryUrl(left: CanonicalRepositoryUrl, right: CanonicalReposit
   return left.port === right.port || left.port === null || right.port === null;
 }
 
-function parseDiscoveredRepositories(integration: Integration): DiscoveredRepository[] {
+export function parseDiscoveredRepositories(integration: Pick<Integration, "discoveredResourcesJson">): DiscoveredRepository[] {
   if (!integration.discoveredResourcesJson) return [];
   try {
     const parsed: unknown = JSON.parse(integration.discoveredResourcesJson);

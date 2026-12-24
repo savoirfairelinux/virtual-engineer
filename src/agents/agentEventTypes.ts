@@ -476,10 +476,23 @@ function buildEventMessage(type: string, data: Record<string, unknown> | null): 
       return "📝 Review started";
     case "review.prompt_built":
       return "📝 Review prompt built";
+    case "review.context_prepared": {
+      const selected = readNum(data, ["selected"]);
+      const cloned = Array.isArray(data?.["cloned"]) ? data["cloned"].length : null;
+      const links = readNum(data, ["links"]);
+      if (selected === null || cloned === null) return "🗺️ System context prepared";
+      return `🗺️ System context: ${cloned}/${selected} repositories cloned${links !== null ? `, ${links} links mapped` : ""}`;
+    }
     case "review.agent_skipped":
       return readStr(data, ["reason"]) === "clean_merge"
         ? "📝 Review not needed: clean merge"
         : "📝 Review agent skipped";
+    case "review.citations_checked": {
+      const verified = readNum(data, ["verified"]) ?? 0;
+      const broken = readNum(data, ["broken"]) ?? 0;
+      const dropped = readNum(data, ["dropped"]) ?? 0;
+      return `🔎 System citations: ${verified} verified, ${broken} broken${dropped > 0 ? `, ${dropped} comment(s) dropped` : ""}`;
+    }
     case "review.agent_started":
       return "📝 Review agent running…";
     case "review.agent_completed": {

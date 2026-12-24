@@ -21,8 +21,16 @@ export function computeCommentHash(
     .digest("hex");
 }
 
+/**
+ * Heading of the cited-code excerpts VE appends to a comment. The excerpts follow the cited
+ * revisions, so they are left out of the hash.
+ */
+export const CITED_CODE_HEADING = "Cited code (checked by Virtual Engineer):";
+
 function normalizeMessage(message: string): string {
-  return message.trim().replace(/\s+/g, " ").toLowerCase();
+  const evidence = message.indexOf(`\n\n${CITED_CODE_HEADING}`);
+  const claim = evidence === -1 ? message : message.slice(0, evidence);
+  return claim.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 /**

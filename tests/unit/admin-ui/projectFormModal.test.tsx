@@ -1206,7 +1206,7 @@ describe("ProjectFormModal repository integration resolution", () => {
       capabilities: [],
       domainCapabilities: ["code_review"],
       reviewAssignmentModes: ["manual", "automatic"],
-      discoveredResources: { repositories: [{ key: "platform/api", name: "API" }] },
+      discoveredResources: { repositories: [{ key: "platform/api", name: "API" }, { key: "tools/ci", name: "CI" }] },
     };
     let savedReviewConfig: Record<string, unknown> | undefined;
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -1232,6 +1232,7 @@ describe("ProjectFormModal repository integration resolution", () => {
             repos: ["platform/api"],
             assignmentMode: "manual",
             branches: ["main"],
+            systemContext: { enabled: true, include: ["tools/ci"], exclude: [] },
           },
         }}
         onClose={vi.fn()}
@@ -1247,6 +1248,7 @@ describe("ProjectFormModal repository integration resolution", () => {
 
     await waitFor(() => expect(savedReviewConfig).toBeDefined());
     expect(savedReviewConfig?.["branches"]).toEqual(["main", "python"]);
+    expect(savedReviewConfig?.["systemContext"]).toEqual({ enabled: true, include: ["tools/ci"], exclude: [] });
   });
 
   describe("dependent fields", () => {

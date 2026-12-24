@@ -31,6 +31,7 @@ import {
   type TaskId,
   type WorkspaceHandle,
   type WorkspaceRunner,
+  type WorkspaceFetchOptions,
 } from "../interfaces.js";
 import { getLogger } from "../logger.js";
 import { credentialFreeUrl, type HostGitExecutor } from "./hostGitExecutor.js";
@@ -400,6 +401,19 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
 
   async execGitInVolume(handle: WorkspaceHandle, args: string[], subPath?: string, signal?: AbortSignal): Promise<string> {
     return this.deps.git.execGit(handle.hostWorkspacePath, args, subPath, signal);
+  }
+
+  async fetchRefInVolume(handle: WorkspaceHandle, options: WorkspaceFetchOptions): Promise<void> {
+    await this.deps.git.fetchRef(
+      handle.hostWorkspacePath,
+      options.remoteUrl,
+      options.ref,
+      options.subPath,
+      options.sshKeyPath ?? null,
+      options.sshKnownHostsPath ?? null,
+      options.signal,
+      options.depth,
+    );
   }
 
   private resolvePolicy(taskId: string, mode: "coding" | "review"): Promise<string | undefined> {

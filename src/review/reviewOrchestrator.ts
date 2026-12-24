@@ -46,6 +46,10 @@ import { ConcurrencyDrainError, type ConcurrencyLease, type ConcurrencyTracker }
 import type { TaskLifecycleCoordinator } from "../orchestrator/taskLifecycleCoordinator.js";
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { isReviewBranchSelected } from "../domain/reviewRepository.js";
+import { planSystemContext, prepareSystemContext, resolveSystemBranches, type SystemContextPlan } from "./systemContext/prepare.js";
+import { summarizeSystemFeedback, type RepoFeedback } from "./systemContext/feedback.js";
+import { loadCitationSources, verifySystemCitations, type CitationSources } from "./systemContext/citations.js";
+import type { SystemMap } from "./systemContext/registry.js";
 
 const log = getLogger("review-orchestrator");
 const MAX_SUPERSEDED_REVIEW_RETRIES = 3;
@@ -158,6 +162,7 @@ export interface ReviewOrchestratorDeps {
     | "markThreadReplyPosted"
   > & {
     getProjectReviewConfig(projectId: ProjectRecord["id"]): Promise<ProjectReviewConfig | null>;
+    getReviewFindingOutcomes?: StateStore["getReviewFindingOutcomes"];
   };
   reviewProvider: ReviewProvider;
   /** Gerrit integration ID — used to look up the project via the review_target table. */
@@ -166,6 +171,13 @@ export interface ReviewOrchestratorDeps {
   workspaceRunner: WorkspaceRunner;
   /** Build the git clone URL and optional SSH key paths for the change's repository. */
   buildCloneTarget: (details: ReviewChangeDetails) => { cloneUrl: string; sshKeyPath: string | null; sshAgentPubKeyPath?: string | null; sshKnownHostsPath: string | null };
+  /**
+   * Repository keys discovered on the review integration. Review projects with system context
+   * enabled clone the ones sharing the reviewed repository's namespace as read-only context.
+   */
+  listSystemRepositories?: (() => Promise<string[]>) | undefined;
+  /** Branches of a repository; system context repositories are cloned on the change's target branch when they have it. */
+  listSystemBranches?: ((repoKey: string) => Promise<readonly string[]>) | undefined;
   /** Apply a provider-specific patchset onto the cloned workspace (e.g. Gerrit `refs/changes/…`). Omit for GitLab MR branches. */
   applyPatchset?: (handle: WorkspaceHandle, details: ReviewChangeDetails, signal?: AbortSignal) => Promise<void>;
   /** Source label persisted on review tasks, typically `<provider>:<integrationId>`. */
@@ -855,6 +867,7 @@ export class ReviewOrchestrator {
         createdAt: new Date(),
         updatedAt: new Date(),
       };
+      const systemContext = await withinDeadline(this.planSystemContext(reviewConfig, details, diff, project.id));
 
       // Feed comments VE already posted on this change back into the
       // prompt so the agent does not re-raise points it has already made.
@@ -994,6 +1007,7 @@ export class ReviewOrchestrator {
       const cleanMerge = !hostedReview && diff.merge !== undefined && diff.files.length === 0;
       let rawOutput: string;
       let result: ReviewAgentResult;
+      let citationSources: CitationSources | undefined;
       if (cleanMerge) {
         if (cycleLease !== undefined) {
           this.deps.concurrencyTracker?.release(cycleLease);
@@ -1006,6 +1020,10 @@ export class ReviewOrchestrator {
         // `finding` context serves deep-review finding stages: no discussion
         // threads and no reassessment. `full` is the standard single pass.
         let repositoryHistory: string | undefined;
+        // System context is prepared once on the seed workspace; deep-review forks copy it.
+        let systemPromptSection = "";
+        let preparedSystemMap: SystemMap | undefined;
+        let systemIndexWritten = false;
         const buildPassPrompt = (instructionsPrompt: string, context: DeepStageRequest["context"]): ReturnType<typeof buildReviewPrompt> =>
           buildReviewPrompt({
             details,
@@ -1066,7 +1084,7 @@ export class ReviewOrchestrator {
             patchset: details.currentPatchset,
             targetBranch: details.targetBranch,
             repositoryName: details.project,
-            prompt,
+            prompt: prompt + systemPromptSection,
             ...(promptAttachments.length > 0 ? { attachments: promptAttachments } : {}),
             systemPrompt: reviewSystemPrompt,
             reviewOutputSchema: getReviewOutputJsonSchema(this.deps.reviewProvider.kind, eventTags?.["stageId"] === "rank"),
@@ -1089,6 +1107,7 @@ export class ReviewOrchestrator {
               : {}),
             ...(mcpServers.length > 0 ? { mcpServers } : {}),
             ...(reviewCodeTools.length > 0 ? { reviewCodeTools } : {}),
+            ...(systemIndexWritten ? { systemContext: true } : {}),
           }, {
             onStderrChunk: (chunk: string) => {
               stderrLineBuffer.partial += chunk;
@@ -1121,7 +1140,7 @@ export class ReviewOrchestrator {
           const cloneResult = await this.awaitSignalAware(
             prepareProjectWorkspace(
               handle,
-              [cloneTarget],
+              [cloneTarget, ...(systemContext?.targets ?? [])],
               project.postCloneScript || undefined,
               sshKnownHostsPath ?? undefined,
               deadlineController.signal,
@@ -1140,6 +1159,26 @@ export class ReviewOrchestrator {
               deadlineController.signal,
               timeoutError,
             );
+          }
+
+          if (systemContext !== undefined) {
+            const prepared = await this.awaitSignalAware(
+              prepareSystemContext({
+                handle,
+                details,
+                plan: systemContext,
+                execGit: this.deps.workspaceRunner.execGitInVolume?.bind(this.deps.workspaceRunner),
+                fetchRef: this.deps.workspaceRunner.fetchRefInVolume?.bind(this.deps.workspaceRunner),
+                signal: deadlineController.signal,
+              }),
+              deadlineController.signal,
+              timeoutError,
+            );
+            emitReviewEvent("review.context_prepared", prepared.event);
+            if (prepared.map.missing.length > 0) log.warn({ missing: prepared.map.missing }, "system context repositories unavailable");
+            systemPromptSection = prepared.promptSection;
+            preparedSystemMap = prepared.map;
+            systemIndexWritten = prepared.indexWritten;
           }
 
           // Review agents cannot run Git: hand them the recent history instead.
@@ -1231,6 +1270,20 @@ export class ReviewOrchestrator {
               rawOutput = "";
             }
           }
+          if (preparedSystemMap !== undefined && rawOutput !== "") {
+            // The seed is destroyed below, so the cited files are read now.
+            let messages: string[] = [];
+            try {
+              messages = (deepResult ?? parseReviewResult(rawOutput, this.deps.reviewProvider.kind)).comments.map((comment) => comment.message);
+            } catch {
+              // Unparseable output fails below; the raw text is still scanned.
+            }
+            citationSources = await loadCitationSources([rawOutput, ...messages], preparedSystemMap, handle.hostWorkspacePath)
+              .catch((err: unknown) => {
+                log.warn({ err, taskId }, "failed to read the files cited by the review");
+                return undefined;
+              });
+          }
         } finally {
           if (handle !== undefined) {
             await this.deps.workspaceRunner.destroyWorkspace(handle).catch((err: unknown) =>
@@ -1277,10 +1330,27 @@ export class ReviewOrchestrator {
       // folded-summary appendix even though postReview filters them before
       // posting them inline.
       const allowedReviewFiles = allowedCommentFiles(diff);
-      const inDiffComments = filterCommentsByAllowedFiles(result.comments, allowedReviewFiles, {
+      let inDiffComments = filterCommentsByAllowedFiles(result.comments, allowedReviewFiles, {
         changeId,
         phase: "pre-dedup",
       });
+      if (citationSources !== undefined) {
+        const checked = verifySystemCitations(inDiffComments, citationSources);
+        inDiffComments = checked.comments;
+        emitReviewEvent("review.citations_checked", {
+          verified: checked.verified,
+          broken: checked.broken,
+          annotated: checked.annotated,
+          dropped: checked.dropped.length,
+          droppedComments: checked.dropped.map((comment) => ({ file: comment.file, line: comment.line, message: comment.message })),
+        });
+        if (checked.dropped.length > 0) {
+          log.warn(
+            { changeId, droppedCount: checked.dropped.length, droppedFiles: checked.dropped.map((comment) => comment.file) },
+            "dropped review comments whose system citations do not resolve",
+          );
+        }
+      }
 
       // The result is valid only for the exact patchset used to build its diff,
       // checkout and prompt. If a newer patchset arrived while the agent was
@@ -1542,6 +1612,7 @@ export class ReviewOrchestrator {
           score: result.score,
           ...(cleanMerge ? { agentSkipped: "clean_merge" } : {}),
           ...(reviewPublicationId !== undefined ? { reviewPublicationId } : {}),
+          ...(activePrior.length > 0 ? { reassessedFindingIds: activePrior.map((comment) => comment.id) } : {}),
           ...deepMetadata,
         },
       };
@@ -1738,6 +1809,55 @@ export class ReviewOrchestrator {
       emit: input.emit,
       records: input.records,
     });
+  }
+
+  private async planSystemContext(
+    reviewConfig: ProjectReviewConfig,
+    details: ReviewChangeDetails,
+    diff: ReviewChangeDiff,
+    projectId: ProjectRecord["id"],
+  ): Promise<SystemContextPlan | undefined> {
+    const config = reviewConfig.systemContext;
+    if (config?.enabled !== true) return undefined;
+    let discovered: string[] = [];
+    try {
+      discovered = (await this.deps.listSystemRepositories?.()) ?? [];
+    } catch (err) {
+      log.warn({ err }, "system repository discovery unavailable; using explicit includes only");
+    }
+    const plan = planSystemContext({
+      config,
+      discovered,
+      details,
+      changeText: [details.subject, details.description, ...diff.files.map((file) => file.patch ?? "")].join("\n"),
+      changedFiles: diff.files.map((file) => ({ path: file.path, patch: file.patch ?? "" })),
+      projectId,
+      integrationId: this.deps.integrationId,
+      buildCloneTarget: this.deps.buildCloneTarget,
+    });
+    if (plan.targets.length === 0) return undefined;
+    const resolved = await resolveSystemBranches(plan, details.targetBranch, this.deps.listSystemBranches);
+    const feedback = await this.loadSystemFeedback(projectId, [details.project, ...plan.targets.map((target) => target.repoKey)]);
+    return feedback === undefined ? resolved : { ...resolved, feedback };
+  }
+
+  /**
+   * Outcomes of earlier findings per system repository they cite. Only hosted reviews reassess
+   * prior findings, so other providers have no outcome to learn from.
+   */
+  private async loadSystemFeedback(
+    projectId: ProjectRecord["id"],
+    repoKeys: readonly string[],
+  ): Promise<ReadonlyMap<string, RepoFeedback> | undefined> {
+    const kind = this.deps.reviewProvider.kind;
+    if ((kind !== "github" && kind !== "gitlab") || this.deps.stateStore.getReviewFindingOutcomes === undefined) return undefined;
+    try {
+      const feedback = summarizeSystemFeedback(await this.deps.stateStore.getReviewFindingOutcomes(projectId), repoKeys);
+      return feedback.size > 0 ? feedback : undefined;
+    } catch (err) {
+      log.warn({ err, projectId }, "failed to read review finding outcomes; ranking without feedback");
+      return undefined;
+    }
   }
 
   private withAbortSignal<T>(operation: Promise<T>, signal: AbortSignal, timeoutError: Error): Promise<T> {
