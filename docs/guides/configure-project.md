@@ -12,6 +12,30 @@ Open the advanced settings only if you need them. Select **Preview behavior** to
 
 Existing projects still use the edit form. Leaving an edited form asks whether to discard unsaved changes. A disabled agent already bound to a project remains visible, but you must re-enable it or choose another enabled agent before saving. Changing the agent asks before clearing additional skill sources from the draft.
 
+## Use different task instructions for one project
+
+Open the project's detail and choose **Manage task instructions**. If you can
+read the effective instructions, edit the project and create prompts,
+**Customize for this project** opens an editor seeded with the current text.
+**Save replacement** creates a new prompt and links it to this project in one
+operation. This replaces the whole task instructions prompt; it does not append
+text or modify the original prompt, the bound agent, or other projects.
+
+**Reset to agent instructions** removes the project override and uses the
+agent's current instructions again. The replacement stays in the Prompts
+library. Reset requires project edit access and readable agent instructions,
+but does not require permission to create or delete prompts. Neither operation
+changes standing rules, native review strategy, or an explicit retry prompt.
+When a coding project has no explicit retry prompt, retry cycles still fall
+back to the effective task instructions.
+
+If active tasks are listed, confirm before applying the change or cancel to
+keep the current settings. If another edit changes the source or binding while
+you are editing, close and reopen the editor to load the latest instructions
+before applying changes.
+
+## Save and run the project
+
 When an execution configuration change affects active tasks, the save confirmation lists the affected task IDs. They continue their current cycle and may fail if a later step is incompatible with the new configuration. Cancel the confirmation to keep editing without saving.
 
 Concurrency is per agent, not global: each agent carries its own limit for how many cycles may run at once.

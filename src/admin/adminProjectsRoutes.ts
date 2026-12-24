@@ -1,5 +1,6 @@
 import { getLogger } from "../logger.js";
 import { ActiveProjectTasksConfirmationRequiredError } from "../domain/projectConfiguration.js";
+import { projectAccessPolicyPrefix } from "../domain/projectTaskInstructions.js";
 import { BUILT_IN_PROMPT_IDS } from "../domain/prompts.js";
 import type { IncomingMessage } from "node:http";
 import { z } from "zod";
@@ -67,11 +68,7 @@ const projectAccessSchema = z.object({
 });
 
 function projectAccessPolicyId(projectId: string, groupId: string): string {
-  return `project-access:${projectId}:group:${groupId}`;
-}
-
-function projectAccessPolicyPrefix(projectId: string): string {
-  return `project-access:${projectId}:group:`;
+  return `${projectAccessPolicyPrefix(projectId)}${groupId}`;
 }
 
 function overridePromptIds(json: string | null | undefined): string[] {

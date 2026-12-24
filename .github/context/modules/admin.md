@@ -145,6 +145,27 @@ All `/api/admin/*` routes are declared in `buildApiRouter()` and its per-area ro
 - **PBAC**: built-in policies return 409 on `PUT`/`DELETE`; `/rules` rejects new unknown permissions and invalid global-resource scopes (400), but allows unchanged legacy unknown rules already present on that policy so edits do not dead-end migration; duplicate binding → 409, unknown principal → 404. Reserved system policies reject ordinary user/group bindings with 409. Project owners may delegate bounded project/task rights through `/:id/access` without `policy.manage`. `GET /policies` returns `ruleCount`, `bindingCount`, and `bindings: [{ principalType, principalId, principalName }]`, with user and group names resolved server-side (the id is used when the principal no longer exists).
 - **Webhook intake**: signature/shared-secret authentication is mandatory. A non-empty `webhookAllowedIps` list is an additional source restriction, not an authentication bypass. The socket peer is checked by default; with `ADMIN_TRUST_PROXY=true`, the first `X-Forwarded-For` address is checked instead, so the trusted proxy must overwrite inbound forwarding headers.
 
+### Customize project task instructions
+
+The `GET /projects/:id/effective-configuration/task-instructions` editor
+subresource uses the same resolution and scopes as the effective preview and
+returns the readable task prompt text, action availability, and an opaque
+editor revision. `PUT` with `{ action: "save", revision, content }` requires
+`project.read`, `project.write`, `prompt.create`, and a readable current task
+prompt. It makes a caller-owned instructions prompt, links it to the project,
+and adds the new linked-resource grants for existing project groups atomically.
+`PUT` with `{ action: "reset", revision }` requires a readable inherited task
+prompt and removes only `instructionsPromptId`; it does not delete the old
+prompt or its existing additive grants. Other override keys, including legacy
+native-review settings, are preserved without changing how the runtime
+interprets them.
+
+Both actions return 204 only after application. Stale revisions (including
+after restart) return `TASK_INSTRUCTIONS_STALE`; copy and reset both use
+`ACTIVE_TASKS_CONFIRMATION_REQUIRED` and `confirmedActiveTaskIds`. Task details
+are disclosed only with `task.read`, which is needed to confirm an active
+project. These changes do not start, restart, or transition tasks.
+
 ### Effective project configuration
 
 `GET /api/admin/projects/:id/effective-configuration` responds with

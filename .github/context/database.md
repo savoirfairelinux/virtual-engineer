@@ -130,6 +130,15 @@ the optional live-concurrency value is supplied by the in-memory tracker rather
 than persisted. Cost and token values preserve the existing distinction between
 measured zero and missing provider usage.
 
+## Project Task Instructions
+
+The editor uses the existing `projects.agent_override_json` key
+`instructionsPromptId`. A save inserts a new `prompts` row and additive
+`policy_rules` for existing project group policies, then updates the override
+in one SQLite write transaction. The transaction checks the editor's revision
+and current active tasks before writing. Reset removes only that key, leaving
+the previous prompt and its grants intact. There is no schema change.
+
 ## Projects Skill Columns
 
 - `projects.skill_sources_json` is a non-null text JSON column with default `[]`. It stores optional project-configured external skill sources. The empty value is the database/API default; the admin UI's new-project form preloads the SFL `agent-skills` SSH source with `installAll: true`, so saving that untouched form persists a non-empty value. `OpenShellWorkspaceRunner` calls `skillSourceInstaller.ts` to fetch and install configured sources **host-side**, before the workspace is uploaded to the sandbox, so the resulting skill files reach the sandbox without any SSH material ever entering it (see [modules/workspace.md](modules/workspace.md#external-skill-sources)).

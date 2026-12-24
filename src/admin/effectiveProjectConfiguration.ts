@@ -39,3 +39,15 @@ export type EffectiveProjectConfiguration = EffectiveAgentConfiguration & { read
 export interface EffectiveProjectConfigurationResponse {
   readonly effectiveConfiguration: EffectiveProjectConfiguration;
 }
+
+export interface ProjectTaskInstructionsEditor {
+  readonly instructions: {
+    readonly id: string;
+    readonly label: string;
+    readonly source: "agent" | "project_override";
+    readonly content: string;
+  } | null;
+  readonly canCustomize: boolean;
+  readonly canReset: boolean;
+  readonly revision: string | null;
+}

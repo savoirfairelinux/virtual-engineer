@@ -647,6 +647,7 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     projectStore: dependencies.projectStore,
     integrationStore: dependencies.integrationStore,
     workflowLimits: dependencies.config,
+    auditStore,
   });
   registerConcurrencyRoutes(router, {
     concurrency: dependencies.concurrency,
