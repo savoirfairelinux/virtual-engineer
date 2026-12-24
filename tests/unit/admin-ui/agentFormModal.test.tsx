@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AgentFormModal } from "../../../src/admin/ui/views/ConfigView/AgentFormModal.js";
-import type { ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt } from "../../../src/admin/ui/types.js";
+import type { ApiAgent, ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt } from "../../../src/admin/ui/types.js";
 
 const copilotIntegration: ApiIntegration = {
   id: "copilot-1",
@@ -51,9 +51,168 @@ const prompts: ApiPrompt[] = [
   },
 ];
 
+const builtIns: ApiPrompt[] = [
+  { id: "system_generic_code", label: "Coding policy", promptType: "system" },
+  { id: "instructions_generic_code", label: "Coding instructions", promptType: "instructions" },
+  { id: "instructions_feedback_code", label: "Retry instructions", promptType: "instructions" },
+  { id: "system_review", label: "Review policy", promptType: "system" },
+  { id: "instructions_review", label: "Review instructions", promptType: "instructions" },
+].map(({ id, label, promptType }) => ({
+  id, label, promptType: promptType === "system" ? "system" : "instructions",
+  content: `${label} preview text`, builtin: true, updatedAt: "2026-01-01T00:00:00.000Z",
+}));
+
+const nativePlugin: ApiPlugin = {
+  ...copilotPlugin,
+  reviewStrategies: [{
+    id: "copilot_native", label: "Copilot native", description: "", experimental: true,
+    modelSelection: "provider", requiredSystemPromptId: "system_review",
+  }],
+};
+
 function selectIntegration(id: string): void {
   fireEvent.change(screen.getByRole("combobox", { name: /Agent Integration/ }), { target: { value: id } });
 }
+
+function openAdvanced(): void {
+  fireEvent.click(screen.getByRole("button", { name: /Advanced settings/ }));
+}
+
+describe("AgentFormModal presets", () => {
+  const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response("{}", { status: 200 }));
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    fetchMock.mockClear();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function renderForm(available: ApiPrompt[], agent?: ApiAgent) {
+    const onSaved = vi.fn();
+    render(<AgentFormModal
+      agent={agent}
+      integrations={[cachedCopilotIntegration]}
+      plugins={[nativePlugin]}
+      prompts={available}
+      onClose={vi.fn()}
+      onSaved={onSaved}
+    />);
+    fireEvent.change(screen.getByRole("textbox", { name: /^Name/ }), { target: { value: "My agent" } });
+    if (!agent) selectIntegration("copilot-cached");
+    return onSaved;
+  }
+
+  async function save(label = "Create agent"): Promise<Record<string, unknown>> {
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    return JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>;
+  }
+
+  it("returns the newly saved agent ID to the library", async () => {
+    const onSaved = renderForm([...prompts, ...builtIns]);
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ agent: { id: "new-agent" } }), { status: 201 }));
+    await save();
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("new-agent"));
+  });
+
+  it.each([
+    { role: "coding", label: "Coding", system: "system_generic_code", instructions: "instructions_generic_code", feedback: "instructions_feedback_code" },
+    { role: "review", label: "Review", system: "system_review", instructions: "instructions_review", feedback: null },
+  ])("creates a standard $role agent with explicit readable prompt IDs", async ({ role, label, system, instructions, feedback }) => {
+    renderForm([...prompts, ...builtIns]);
+    expect(screen.getByText("Standard coding")).toBeTruthy();
+    if (role === "review") {
+      fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: role } });
+    }
+    expect(screen.getByText(`Standard ${role}`)).toBeTruthy();
+    fireEvent.click(screen.getByText("Preview instructions"));
+    expect(screen.getByText(`${label} instructions preview text`).closest("details")).toHaveProperty("open", true);
+    expect(screen.queryByRole("combobox", { name: /^System Prompt/ })).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: /Max Concurrent/ })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: /Review depth|Review strategy/ })).toBeNull();
+    expect(await save()).toMatchObject({
+      type: role, systemPromptId: system, instructionsPromptId: instructions,
+      feedbackInstructionsPromptId: feedback, maxConcurrent: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/agents", expect.objectContaining({ method: "POST" }));
+  });
+
+  it("does not guess missing bindings from prompts with the same labels", async () => {
+    renderForm([...prompts, ...builtIns.map((prompt) => ({ ...prompt, id: `${prompt.id}-copy`, builtin: false }))]);
+    expect(screen.getByRole("alert").textContent).toMatch(/built-in prompts.*not available.*Advanced settings/i);
+    fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(fetchMock).not.toHaveBeenCalled();
+    if (screen.getByRole("button", { name: /Advanced settings/ }).getAttribute("aria-expanded") !== "true") openAdvanced();
+    fireEvent.change(screen.getByRole("combobox", { name: /^System Prompt/ }), { target: { value: "system" } });
+    fireEvent.change(screen.getByRole("combobox", { name: /^Instructions Prompt/ }), { target: { value: "instructions" } });
+    expect(screen.getByText("Custom prompts")).toBeTruthy();
+    expect(await save()).toMatchObject({
+      systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
+    });
+  });
+
+  it("explains that unavailable retry instructions are optional", async () => {
+    renderForm(builtIns.filter(({ id }) => id !== "instructions_feedback_code"));
+    expect(screen.getByText(/built-in retry instructions.*not available.*optional/i)).toBeTruthy();
+    expect(await save()).toMatchObject({ feedbackInstructionsPromptId: null });
+  });
+
+  it("preserves existing prompt bindings, model and concurrency when advanced settings stay closed", async () => {
+    renderForm([...prompts, ...builtIns], {
+      id: "agent-1", name: "Legacy coder", type: "coding", integrationId: "copilot-cached",
+      enabled: true, maxConcurrent: null, model: "legacy-model", reviewStrategy: "ve_direct",
+      systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
+      modelConfig: { model: "legacy-model", providerOptions: { otherOption: "keep" } },
+      createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(screen.getByText("Custom prompts")).toBeTruthy();
+    expect(screen.getByLabelText("Model")).toHaveProperty("value", "legacy-model");
+    const payload = await save("Save changes");
+    expect(payload).toMatchObject({
+      systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
+      modelConfig: { model: "legacy-model", providerOptions: { otherOption: "keep" } },
+    });
+    expect(payload).not.toHaveProperty("maxConcurrent");
+  });
+
+  it("honors provider-native restrictions without replacing a direct review prompt override", async () => {
+    renderForm([...prompts, ...builtIns]);
+    fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "review" } });
+    openAdvanced();
+    const strategy = screen.getByRole("combobox", { name: /Review strategy/ });
+    const system = screen.getByRole("combobox", { name: /^System Prompt/ });
+    fireEvent.change(system, { target: { value: "system" } });
+    fireEvent.change(strategy, { target: { value: "copilot_native" } });
+    expect(screen.getByText("Copilot native review")).toBeTruthy();
+    expect(system).toHaveProperty("value", "system_review");
+    expect(system).toHaveProperty("disabled", true);
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: /Review depth|Feedback Instructions Prompt/ })).toBeNull();
+    fireEvent.change(strategy, { target: { value: "ve_direct" } });
+    expect(system).toHaveProperty("value", "system");
+    fireEvent.change(strategy, { target: { value: "copilot_native" } });
+    const payload = await save();
+    expect(payload).toMatchObject({
+      systemPromptId: "system_review", instructionsPromptId: "instructions_review", feedbackInstructionsPromptId: null,
+      modelConfig: { providerOptions: { reviewStrategy: "copilot_native" } },
+    });
+    expect(payload["modelConfig"]).not.toHaveProperty("model");
+  });
+
+  it("blocks native review when the provider-required system prompt is not readable", () => {
+    renderForm([...prompts, ...builtIns.filter(({ id }) => id !== "system_review")]);
+    fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "review" } });
+    openAdvanced();
+    fireEvent.change(screen.getByRole("combobox", { name: /Review strategy/ }), { target: { value: "copilot_native" } });
+    expect(screen.getByRole("alert").textContent).toMatch(/required System Prompt.*not available.*switch.*VE direct/i);
+    fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("AgentFormModal model discovery", () => {
   beforeEach(() => {
@@ -76,6 +235,7 @@ describe("AgentFormModal model discovery", () => {
       onClose={vi.fn()}
       onSaved={vi.fn()}
     />);
+    openAdvanced();
     for (const [field, type, label] of [
       ["System Prompt", "system", "System"],
       ["Instructions Prompt", "instructions", "Instructions"],
@@ -192,7 +352,7 @@ describe("AgentFormModal model discovery", () => {
     />);
     selectIntegration("copilot-cached");
 
-    fireEvent.click(screen.getByRole("button", { name: /Provider settings/ }));
+    openAdvanced();
     const effort = screen.getByLabelText("Reasoning Effort") as HTMLSelectElement;
     expect(Array.from(effort.options).map(option => option.value)).toEqual([""]);
 
@@ -360,6 +520,34 @@ describe("AgentFormModal model discovery", () => {
     expect(body.modelConfig.providerOptions["otherOption"]).toBe("keep");
   });
 
+  it("keeps an existing reasoning effort while model discovery is pending", async () => {
+    const fetchMock = vi.fn((_input: string | URL | Request, init?: RequestInit) =>
+      init?.method === "PUT" ? Promise.resolve(new Response("{}", { status: 200 })) : new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const onSaved = vi.fn();
+    render(<AgentFormModal
+      agent={{
+        id: "agent-1", name: "Coder", type: "coding", integrationId: "copilot-1",
+        enabled: true, maxConcurrent: 1, model: "model", reviewStrategy: "ve_direct",
+        systemPromptId: "system", instructionsPromptId: "instructions", feedbackInstructionsPromptId: null,
+        modelConfig: { model: "model", providerOptions: { reasoningEffort: "high" } },
+        createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+      }}
+      integrations={[copilotIntegration]}
+      plugins={[copilotPlugin]}
+      prompts={prompts}
+      onClose={vi.fn()}
+      onSaved={onSaved}
+    />);
+    expect(screen.getByLabelText("Model")).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
+    expect(JSON.parse(String(put?.[1]?.body))).toMatchObject({
+      modelConfig: { model: "model", providerOptions: { reasoningEffort: "high" } },
+    });
+  });
+
   it("reveals integration-dependent fields only after an integration is chosen", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200 })));
     render(<AgentFormModal
@@ -373,6 +561,7 @@ describe("AgentFormModal model discovery", () => {
       onSaved={vi.fn()}
     />);
     fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "review" } });
+    openAdvanced();
 
     expect(screen.getByRole("combobox", { name: /Agent Integration/ })).toHaveProperty("value", "");
     expect(screen.queryByLabelText("Model")).toBeNull();
@@ -396,6 +585,7 @@ describe("AgentFormModal model discovery", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ models: [] }), { status: 200 })));
     render(<AgentFormModal integrations={[integration]} plugins={[plugin]} prompts={prompts} onClose={vi.fn()} onSaved={vi.fn()} />);
     selectIntegration(integration.id);
+    openAdvanced();
     expect(screen.getByText(hidden)).toBeTruthy();
 
     fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "review" } });
@@ -437,6 +627,7 @@ describe("AgentFormModal MCP servers", () => {
       onClose={vi.fn()}
       onSaved={vi.fn()}
     />);
+    openAdvanced();
     if (remove) {
       fireEvent.click(screen.getByRole("checkbox", { name: "Use MCP server tracker" }));
       expect(screen.queryByRole("checkbox", { name: "Use MCP server tracker" })).toBeNull();
@@ -473,6 +664,7 @@ describe("AgentFormModal MCP servers", () => {
       onSaved={vi.fn()}
     />);
 
+    openAdvanced();
     fireEvent.click(await screen.findByRole("checkbox", { name: "Use MCP server tracker" }));
     expect(screen.queryByRole("checkbox", { name: "Use MCP server closed" })).toBeNull();
     fireEvent.click(screen.getByRole("checkbox", { name: "Allow write tools on tracker" }));

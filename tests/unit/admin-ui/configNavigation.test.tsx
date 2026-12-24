@@ -22,6 +22,38 @@ describe("Configuration navigation guard", () => {
     vi.restoreAllMocks();
   });
 
+  it("explains missing project prerequisites and routes the setup actions through the draft guard", () => {
+    window.history.replaceState({}, "", "#config/projects/new");
+    render(
+      <CurrentUserProvider value={{ user: admin, isAdmin: true, canOperate: true, can: makeCan(admin) }}>
+        <ConfigView integrations={[]} plugins={[]} agents={[]} projects={[]} prompts={[]} oauthApps={[]}
+          config={null} status={null} onRefresh={vi.fn()} />
+      </CurrentUserProvider>,
+    );
+
+    expect(screen.getByText(/No enabled coding agents/)).toBeTruthy();
+    expect(screen.getByText(/No enabled ticketing integrations/)).toBeTruthy();
+    expect(screen.getByText(/No enabled source control integrations/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open Agents Library" })).toBeTruthy();
+    const name = screen.getByRole("textbox", { name: /^Name/ });
+    fireEvent.change(name, { target: { value: "Keep this draft" } });
+    fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "review" } });
+    expect(screen.getByText(/No enabled review agents/)).toBeTruthy();
+    expect(screen.getByText(/No enabled code review integrations/)).toBeTruthy();
+    expect(screen.queryByText(/No enabled ticketing integrations/)).toBeNull();
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const setup = screen.getByRole("button", { name: "Open Integrations" });
+    fireEvent.click(setup);
+    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
+    expect(name).toHaveProperty("value", "Keep this draft");
+    expect(window.location.hash).toBe("#config/projects/new");
+
+    confirm.mockReturnValue(true);
+    fireEvent.click(setup);
+    expect(window.location.hash).toBe("#config/integrations");
+  });
+
   it("registers dirty System settings with the parent navigation guard", async () => {
     const guardRef: { current: (() => boolean) | null } = { current: null };
     const { unmount } = render(

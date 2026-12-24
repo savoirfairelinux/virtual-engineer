@@ -4,7 +4,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { RowCard } from "../../components/RowCard.tsx";
 import { ListToolbar, NoListMatches } from "../../components/ListToolbar.tsx";
 import { api } from "../../api.ts";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { makeHasPermission, useCurrentUser } from "../../authContext.tsx";
 import { ProjectFormModal } from "./ProjectFormModal.tsx";
 import { ProjectDrawer } from "./ConfigDrawers.tsx";
@@ -24,10 +24,13 @@ export function canViewProjectStatistics(
   return hasStatisticsPermission && (isAdmin || project.ownerUserId === user?.id);
 }
 
-export function ProjectsSection({ projects, agents, integrations, onRefresh, route, navigate, markClean, listFilter, onListFilterChange }: ConfigSectionProps) {
+export function ProjectsSection({
+  projects, agents, integrations, onRefresh, route, navigate, markClean, setDirty, listFilter, onListFilterChange,
+}: ConfigSectionProps): JSX.Element {
   const [accessProject, setAccessProject] = useState<ApiProject | null>(null);
   const { can, isAdmin, user } = useCurrentUser();
-  const hasStatisticsPermission = makeHasPermission(user)("project.statistics.read");
+  const hasPermission = makeHasPermission(user);
+  const hasStatisticsPermission = hasPermission("project.statistics.read");
   const [busy, setBusy] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
   const [editingProject, setEditingProject] = useState<ApiProjectDetail | null>(null);
@@ -161,6 +164,9 @@ export function ProjectsSection({ projects, agents, integrations, onRefresh, rou
         agents={agents}
         integrations={integrations}
         {...(route.mode === "edit" && editingProject ? { project: editingProject } : {})}
+        {...(hasPermission("agent.read") ? { onOpenAgents: () => navigate({ section: "agents", mode: "list" }) } : {})}
+        {...(hasPermission("integration.read") ? { onOpenIntegrations: () => navigate({ section: "integrations", mode: "list" }) } : {})}
+        onDraftChange={() => setDirty(true)}
         onClose={() => navigate(editingId
           ? { section: "projects", mode: "detail", id: editingId }
           : { section: "projects", mode: "list" })}
@@ -177,7 +183,7 @@ export function ProjectsSection({ projects, agents, integrations, onRefresh, rou
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px" }}>
           <div>
             <h1 style={{ margin: 0, fontSize: "22px", fontWeight: 600, letterSpacing: "-0.01em" }}>Projects</h1>
-            <p style={{ margin: "6px 0 0", color: "var(--text-faint)", fontSize: "13.5px" }}>Execution units binding an agent to ticket sources and push / review targets.</p>
+            <p style={{ margin: "6px 0 0", color: "var(--text-faint)", fontSize: "13.5px" }}>Coding projects connect an agent to a ticket source and push targets. Review projects connect an agent to repositories for code review.</p>
           </div>
           {can("project.create") && (
             <button className="btn primary" data-tour="projects-new-button" onClick={() => navigate({ section: "projects", mode: "create" })}>

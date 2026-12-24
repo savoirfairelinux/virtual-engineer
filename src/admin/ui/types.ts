@@ -265,6 +265,7 @@ export interface ApiAgent {
   systemPromptId: string | null;
   instructionsPromptId: string | null;
   feedbackInstructionsPromptId: string | null;
+  projectCount?: number;
   ownerUserId?: string | null;
   modelConfig?: Record<string, unknown>;
   createdAt: string;

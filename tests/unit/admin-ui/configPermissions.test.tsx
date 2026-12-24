@@ -137,11 +137,14 @@ describe("Configuration PBAC", () => {
 
   it("creates a private editable copy without mutating the built-in template", async () => {
     const template: ApiPrompt = { ...prompt, id: "system_generic_code", label: "Default system", promptType: "system", builtin: true };
-    const post = vi.spyOn(api, "post").mockResolvedValue({ prompt: { ...template, id: "private-copy" } });
+    const copyLabel = "Default system (copy 2)";
+    const post = vi.spyOn(api, "post").mockResolvedValue({
+      prompt: { ...template, id: "private-copy", label: copyLabel, builtin: false, content: "Private content" },
+    });
     const put = vi.spyOn(api, "put");
     renderWithGrants("#config/prompts/system_generic_code", {
       "prompt.read": "*", "prompt.create": "*", "prompt.write": "*",
-    }, { prompts: [template] });
+    }, { prompts: [template, { ...prompt, label: "Default system (copy)" }] });
     expect(screen.queryByRole("button", { name: "Edit prompt" })).toBeNull();
     const icon = screen.getByRole("button", { name: "Create private copy" }).querySelector("path")?.getAttribute("d");
     const fallback = render(<Icon name="dot" />);
@@ -150,16 +153,51 @@ describe("Configuration PBAC", () => {
     fallback.unmount();
     fireEvent.click(screen.getByRole("button", { name: "Create private copy" }));
     await screen.findByRole("button", { name: "Create prompt" });
+    expect(screen.getByRole("heading", { name: "Copy Prompt — Default system" })).toBeDefined();
+    expect(screen.getByText("This saves a prompt to the library. It does not apply it to any agent.")).toBeDefined();
     expect(post).not.toHaveBeenCalled();
-    const label = screen.getByDisplayValue(template.label) as HTMLInputElement;
+    const label = screen.getByDisplayValue(copyLabel) as HTMLInputElement;
     expect(label.readOnly).toBe(false);
     fireEvent.change(screen.getByDisplayValue(template.content), { target: { value: "Private content" } });
     fireEvent.click(screen.getByRole("button", { name: "Create prompt" }));
     await waitFor(() => expect(post).toHaveBeenCalledWith("/api/admin/prompts", {
-      label: template.label, content: "Private content", promptType: "system",
+      label: copyLabel, content: "Private content", promptType: "system",
     }));
+    expect(post).toHaveBeenCalledOnce();
     expect(put).not.toHaveBeenCalled();
     expect(template.content).toBe("Instructions");
+    expect(window.location.hash).toBe("#config/prompts/private-copy");
+    expect(await screen.findByText("Prompt saved to the library. No agents were changed.")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Go to agents" })).toBeNull();
+  });
+
+  it("offers an explicit next step after creating a prompt when agents can be edited", async () => {
+    const newPrompt = { ...prompt, id: "new-prompt", label: "New instructions" };
+    const post = vi.spyOn(api, "post").mockResolvedValue({ prompt: newPrompt });
+    const put = vi.spyOn(api, "put");
+    renderWithGrants("#config/prompts/new", {
+      "prompt.read": "*", "prompt.create": "*", "agent.read": "*", "agent.write": [agent.id],
+    }, { prompts: [prompt, newPrompt] });
+    fireEvent.change(screen.getByRole("textbox", { name: /Label/ }), { target: { value: newPrompt.label } });
+    fireEvent.change(screen.getByRole("textbox", { name: /Content/ }), { target: { value: newPrompt.content } });
+    fireEvent.click(screen.getByRole("button", { name: "Create prompt" }));
+    await screen.findByRole("heading", { name: "Prompt — New instructions" });
+    expect(screen.getByText("Prompt saved to the library. No agents were changed.")).toBeDefined();
+    expect(window.location.hash).toBe("#config/prompts/new-prompt");
+    fireEvent.click(screen.getByRole("button", { name: "Go to agents" }));
+    expect(window.location.hash).toBe("#config/agents");
+    expect(post).toHaveBeenCalledOnce();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("confirms creation without opening a newly saved prompt outside the reader's scope", async () => {
+    vi.spyOn(api, "post").mockResolvedValue({ prompt: { ...prompt, id: "not-readable" } });
+    renderWithGrants("#config/prompts/custom-prompt/copy", {
+      "prompt.read": [prompt.id], "prompt.create": "*",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create prompt" }));
+    expect(await screen.findByText("Prompt saved to the library. No agents were changed.")).toBeDefined();
+    expect(window.location.hash).toBe("#config/prompts");
   });
 
   it("guards edited private copies on navigation and unload, then clears on save", async () => {
@@ -180,7 +218,8 @@ describe("Configuration PBAC", () => {
     expect(window.location.hash).toBe("#config/prompts/custom-prompt/copy");
     expect(screen.getByDisplayValue("Unsaved copy")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Create prompt" }));
-    await screen.findByRole("heading", { name: "Prompts" });
+    await screen.findByText("Prompt saved to the library. No agents were changed.");
+    expect(window.location.hash).toBe("#config/prompts/new-copy");
     confirm.mockClear();
     expect(guardRef.current?.()).toBe(true);
     expect(confirm).not.toHaveBeenCalled();

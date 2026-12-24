@@ -3,6 +3,7 @@ import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions 
 import { Icon } from "../../components/Icon.tsx";
 import { api } from "../../api.ts";
 import { promptLabel } from "./promptLabel.ts";
+import { readableStandardPrompts, type AgentPromptBindings } from "./agentFormPresets.ts";
 import type { ApiAgent, ApiIntegration, ApiMcpServerOption, ApiPlugin, ApiPrompt, ReviewCodeTool, ReviewDepth, ReviewStrategy } from "../../types.ts";
 import {
   loadToolAuthorization,
@@ -45,10 +46,10 @@ interface Props {
   /** Selectable MCP servers; absent until loaded, in which case the agent's selections are left unchanged. */
   mcpServerOptions?: ApiMcpServerOption[] | undefined;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (createdAgentId?: string) => void;
 }
 
-interface AgentForm {
+interface AgentForm extends Record<keyof AgentPromptBindings, string | undefined> {
   name: string;
   type: "coding" | "review";
   reviewStrategy: ReviewStrategy;
@@ -57,10 +58,15 @@ interface AgentForm {
   integrationId: string;
   model: string;
   maxConcurrent: string;
-  systemPromptId: string;
-  instructionsPromptId: string;
-  feedbackInstructionsPromptId: string;
   providerOptions: Record<string, string>;
+}
+
+function normalizeExecution(form: AgentForm, plugin: ApiPlugin | undefined): AgentForm {
+  return {
+    ...normalizeAgentReviewForm(form, plugin),
+    systemPromptId: form.systemPromptId,
+    feedbackInstructionsPromptId: form.feedbackInstructionsPromptId,
+  };
 }
 
 function initialProviderOptions(agent: ApiAgent | undefined): Record<string, string> {
@@ -71,7 +77,7 @@ function initialProviderOptions(agent: ApiAgent | undefined): Record<string, str
   );
 }
 
-export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServerOptions, onClose, onSaved }: Props) {
+export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServerOptions, onClose, onSaved }: Props): React.JSX.Element {
   const isEdit = !!agent;
   const systemPrompts = prompts.filter((prompt) => prompt.promptType === "system");
   const instructionsPrompts = prompts.filter((prompt) => prompt.promptType === "instructions");
@@ -84,11 +90,11 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
     reviewDepth: agent?.reviewDepth ?? "standard",
     reviewCodeTools: agent?.reviewCodeTools ?? [],
     integrationId: agent?.integrationId ?? "",
-    model: (agent?.modelConfig as Record<string, string>)?.["model"] ?? "",
-    maxConcurrent: agent?.maxConcurrent?.toString() ?? "1",
-    systemPromptId: agent?.systemPromptId ?? "",
-    instructionsPromptId: agent?.instructionsPromptId ?? "",
-    feedbackInstructionsPromptId: agent?.feedbackInstructionsPromptId ?? "",
+    model: agent?.model ?? "",
+    maxConcurrent: agent ? agent.maxConcurrent?.toString() ?? "" : "1",
+    systemPromptId: agent ? agent.systemPromptId ?? "" : undefined,
+    instructionsPromptId: agent ? agent.instructionsPromptId ?? "" : undefined,
+    feedbackInstructionsPromptId: agent ? agent.feedbackInstructionsPromptId ?? "" : undefined,
     providerOptions: initialProviderOptions(agent),
   });
 
@@ -109,14 +115,46 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
   );
   const selectedIntegration = agentIntegrations.find((integration) => integration.id === form.integrationId);
   const selectedPlugin = plugins.find((plugin) => plugin.provider === selectedIntegration?.provider);
-  const supportedReasoningEfforts = availableModels.find((model) => model.id === form.model)?.supportedReasoningEfforts ?? [];
+  const selectedModel = availableModels.find((model) => model.id === form.model);
+  const supportedReasoningEfforts = selectedModel?.supportedReasoningEfforts ?? [];
   const agentConfigFields = (selectedPlugin?.agentConfigFields ?? []).map((field) =>
     selectedIntegration?.provider === "copilot" && field.key === "reasoningEffort"
       ? { ...field, options: (field.options ?? []).filter((option) => supportedReasoningEfforts.includes(option.value)) }
       : field
   );
   const reviewStrategies = form.type === "review" ? selectedPlugin?.reviewStrategies ?? [] : [];
-  const nativeReview = form.reviewStrategy === "copilot_native";
+  const nativeReview = form.type === "review" && form.reviewStrategy === "copilot_native";
+  const nativeStrategy = nativeReview ? reviewStrategies.find(({ id }) => id === form.reviewStrategy) : undefined;
+  const standardPrompts = readableStandardPrompts(form.type, prompts);
+  const promptBindings: AgentPromptBindings = {
+    systemPromptId: nativeStrategy?.requiredSystemPromptId ?? form.systemPromptId ?? standardPrompts.systemPromptId,
+    instructionsPromptId: form.instructionsPromptId ?? standardPrompts.instructionsPromptId,
+    feedbackInstructionsPromptId: nativeReview ? "" : form.feedbackInstructionsPromptId ?? standardPrompts.feedbackInstructionsPromptId,
+  };
+  const systemPromptAvailable = systemPrompts.some(({ id }) => id === promptBindings.systemPromptId);
+  const instructionsPrompt = instructionsPrompts.find(({ id }) => id === promptBindings.instructionsPromptId);
+  const feedbackPromptAvailable = instructionsPrompts.some(({ id }) => id === promptBindings.feedbackInstructionsPromptId);
+  const customPrompts = promptBindings.systemPromptId !== standardPrompts.systemPromptId
+    || promptBindings.instructionsPromptId !== standardPrompts.instructionsPromptId
+    || promptBindings.feedbackInstructionsPromptId !== standardPrompts.feedbackInstructionsPromptId;
+  const presetLabel = nativeReview
+    ? `${nativeStrategy?.label ?? "Provider-native"} review`
+    : customPrompts ? "Custom prompts" : `Standard ${form.type}`;
+  const missingRequiredPrompt = !systemPromptAvailable || !instructionsPrompt;
+  const missingFeedbackPrompt = !!promptBindings.feedbackInstructionsPromptId && !feedbackPromptAvailable;
+  const missingBuiltIn = !isEdit && (
+    (form.systemPromptId === undefined && !standardPrompts.systemPromptId)
+    || (form.instructionsPromptId === undefined && !standardPrompts.instructionsPromptId)
+  );
+  const promptProblem = nativeReview && !nativeStrategy
+    ? "This integration does not expose the provider-native strategy. Select a supported integration or switch to VE direct in Advanced settings."
+    : nativeReview && !systemPromptAvailable
+      ? "The provider’s required System Prompt is not available. Ask an administrator for access or switch to VE direct in Advanced settings."
+      : missingRequiredPrompt
+        ? `${missingBuiltIn ? "The required built-in prompts are not available." : "A required prompt is not selected or available."} Choose a readable System Prompt and Instructions Prompt in Advanced settings, or ask an administrator for access.`
+        : missingFeedbackPrompt
+          ? "The selected Feedback Instructions Prompt is not available. Choose another or select None in Advanced settings."
+          : null;
 
   // Rehydrate toolAuth when the selected integration's provider changes, so
   // switching integration resets the tool-authorization form for the new
@@ -151,10 +189,6 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         ? response.models.map((model) => typeof model === "string" ? { id: model, name: model } : model)
         : [];
       setAvailableModels(models);
-      setForm((previous) => previous.integrationId !== integrationId || !previous.model
-        || models.some((model) => model.id === previous.model)
-        ? previous
-        : { ...previous, model: "" });
     } catch (error: unknown) {
       if (requestId !== modelsRequestId.current) return;
       setModelsError(error instanceof Error ? error.message : "Model discovery failed");
@@ -211,7 +245,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
     setAvailableModels([]);
     setModelsLoading(false);
     setModelsError(null);
-    setForm((prev) => normalizeAgentReviewForm({
+    setForm((prev) => normalizeExecution({
       ...prev,
       integrationId,
       model: "",
@@ -220,16 +254,23 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
   };
 
   const setType = (event: React.ChangeEvent<HTMLSelectElement>) => {
-    setForm((prev) => normalizeAgentReviewForm({
+    const type = event.target.value === "review" ? "review" : "coding";
+    setForm((prev) => normalizeExecution({
       ...prev,
-      type: event.target.value as AgentForm["type"],
+      type,
+      ...(!isEdit && type !== prev.type ? {
+        systemPromptId: undefined,
+        instructionsPromptId: undefined,
+        feedbackInstructionsPromptId: undefined,
+      } : {}),
     }, selectedPlugin));
   };
 
   const setReviewStrategy = (event: React.ChangeEvent<HTMLSelectElement>) => {
-    setForm((prev) => normalizeAgentReviewForm({
+    const reviewStrategy = event.target.value === "copilot_native" ? "copilot_native" : "ve_direct";
+    setForm((prev) => normalizeExecution({
       ...prev,
-      reviewStrategy: event.target.value as ReviewStrategy,
+      reviewStrategy,
     }, selectedPlugin));
   };
 
@@ -241,12 +282,11 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
   };
 
   const handleSave = async () => {
+    setError(null);
     if (!form.name.trim()) { setError("Agent name is required"); return; }
     if (!form.integrationId) { setError("Select an agent integration"); return; }
-    if (!form.systemPromptId) { setError("Select a System Prompt"); return; }
-    if (!form.instructionsPromptId) { setError("Select an Instructions Prompt"); return; }
+    if (promptProblem) { setShowAdvanced(true); return; }
     setSaving(true);
-    setError(null);
     try {
       const maxConcurrent = parseInt(form.maxConcurrent, 10);
       const rawExistingOptions = agent?.modelConfig?.["providerOptions"];
@@ -261,7 +301,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         form.providerOptions,
         existingProviderOptions,
       );
-      if (selectedProvider === "copilot"
+      if (selectedProvider === "copilot" && selectedModel
         && !supportedReasoningEfforts.includes(String(providerOptions["reasoningEffort"] ?? ""))) {
         delete providerOptions["reasoningEffort"];
       }
@@ -271,7 +311,7 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
       } else {
         delete providerOptions["toolAuthorization"];
       }
-      const normalizedForm = normalizeAgentReviewForm(form, selectedPlugin);
+      const normalizedForm = normalizeAgentReviewForm({ ...form, ...promptBindings }, selectedPlugin);
       const originalSelections = agent?.mcpServers ?? [];
       const selectionsChanged = mcpSelections.length !== originalSelections.length
         || mcpSelections.some((selection) => !originalSelections.some((original) =>
@@ -295,7 +335,8 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
           providerOptions,
           isEdit,
         }),
-        maxConcurrent: isNaN(maxConcurrent) ? 1 : maxConcurrent,
+        ...(!isEdit || form.maxConcurrent !== (agent.maxConcurrent?.toString() ?? "")
+          ? { maxConcurrent: isNaN(maxConcurrent) ? 1 : maxConcurrent } : {}),
         ...(mcpServerOptions !== undefined && (!isEdit || selectionsChanged || contextChanged)
           ? { mcpServers: isEdit && !contextChanged
               ? mcpSelections
@@ -307,10 +348,11 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
       };
       if (isEdit) {
         await api.put(`/api/admin/agents/${agent!.id}`, payload);
+        onSaved();
       } else {
-        await api.post("/api/admin/agents", payload);
+        const response = await api.post<{ agent: { id: string } }>("/api/admin/agents", payload);
+        onSaved(response?.agent?.id);
       }
-      onSaved();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
     } finally {
@@ -318,36 +360,13 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
     }
   };
 
-  return (
-    <Modal title={isEdit ? `Edit Agent — ${agent!.name}` : "New Agent"} onClose={onClose}>
+  const advancedSettings = showAdvanced && (
       <FormRow>
-        <div data-tour="agent-form-basics" style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-          <Field label="Name" required>
-            <FieldInput value={form.name} placeholder="My coding agent" onChange={set("name")} />
-          </Field>
-
-          <Field label="Type" required>
-            <FieldSelect value={form.type} onChange={setType}>
-              <option value="coding">Coding</option>
-              <option value="review">Review</option>
-            </FieldSelect>
-          </Field>
-        </div>
-
-        <Field label="Agent Integration" required hint="An enabled agent-execution integration (e.g. Copilot, Claude, Aider)">
-          <FieldSelect data-tour="agent-form-integration" value={form.integrationId} onChange={setIntegration}>
-            {agentIntegrations.length === 0 && <option value="">— no agent integrations —</option>}
-            {agentIntegrations.length > 0 && <option value="">— select —</option>}
-            {agentIntegrations.map((i) => (
-              <option key={i.id} value={i.id}>{i.name} ({i.provider})</option>
-            ))}
-          </FieldSelect>
-        </Field>
-
-        {reviewStrategies.length > 0 && (
+        {(reviewStrategies.length > 0 || nativeReview) && (
           <Field label="Review strategy" required hint="Choose how this provider performs code review">
             <FieldSelect value={form.reviewStrategy} onChange={setReviewStrategy}>
               <option value="ve_direct">VE direct</option>
+              {nativeReview && !nativeStrategy && <option value="copilot_native" disabled>Provider-native (unavailable)</option>}
               {reviewStrategies.map((strategy) => (
                 <option key={strategy.id} value={strategy.id}>
                   {strategy.label}{strategy.experimental ? " (experimental)" : ""}
@@ -457,6 +476,123 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
           </Field>
         )}
 
+        <Field label="Max Concurrent" hint={agent?.maxConcurrent === null
+          ? "Leave blank to keep the existing unlimited setting, or specify a cycle limit"
+          : "Maximum simultaneous agent cycles (≥1)"}>
+          <FieldInput data-tour="agent-form-concurrency" type="number" min={1} value={form.maxConcurrent} onChange={set("maxConcurrent")} />
+        </Field>
+
+        <FormRow>
+          <Field label="System Prompt" required hint="Permanent policy appended to the provider's native agent foundation">
+            <FieldSelect value={promptBindings.systemPromptId} onChange={set("systemPromptId")} disabled={nativeReview}>
+              <option value="">— select a prompt —</option>
+              {promptBindings.systemPromptId && !systemPromptAvailable && (
+                <option value={promptBindings.systemPromptId} disabled>— unavailable —</option>
+              )}
+              {systemPrompts.map((p) => (
+                <option key={p.id} value={p.id}>{promptLabel(p, prompts)}</option>
+              ))}
+            </FieldSelect>
+          </Field>
+
+          <Field label="Instructions Prompt" required hint="Task-specific guidance included in the generated user request">
+            <FieldSelect value={promptBindings.instructionsPromptId} onChange={set("instructionsPromptId")}>
+              <option value="">— select a prompt —</option>
+              {promptBindings.instructionsPromptId && !instructionsPrompt && (
+                <option value={promptBindings.instructionsPromptId} disabled>— unavailable —</option>
+              )}
+              {instructionsPrompts.map((p) => (
+                <option key={p.id} value={p.id}>{promptLabel(p, prompts)}</option>
+              ))}
+            </FieldSelect>
+          </Field>
+
+          {(form.type === "coding" || promptBindings.feedbackInstructionsPromptId) && !nativeReview && <Field label="Feedback Instructions Prompt" hint="Replaces the Instructions Prompt on retry cycles">
+            <FieldSelect value={promptBindings.feedbackInstructionsPromptId} onChange={set("feedbackInstructionsPromptId")}>
+              <option value="">— none —</option>
+              {missingFeedbackPrompt && <option value={promptBindings.feedbackInstructionsPromptId} disabled>— unavailable —</option>}
+              {instructionsPrompts.map((p) => (
+                <option key={p.id} value={p.id}>{promptLabel(p, prompts)}</option>
+              ))}
+            </FieldSelect>
+          </Field>}
+        </FormRow>
+
+        {agentConfigFields.length > 0 && (
+          <div data-tour="agent-form-provider-settings" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+            {agentConfigFields.map((field) => {
+              if (nativeReview && field.key === "reasoningEffort") return null;
+              if (field.dependsOn && form.providerOptions[field.dependsOn.field] !== field.dependsOn.value) return null;
+              const rawValue = form.providerOptions[field.key] ?? "";
+              const value = selectedProvider === "copilot" && field.key === "reasoningEffort"
+                && selectedModel && !supportedReasoningEfforts.includes(rawValue) ? "" : rawValue;
+              return field.type === "select" ? (
+                <Field key={field.key} label={field.label} required={field.required} hint={field.description}>
+                  <FieldSelect value={value} onChange={(event) => setProviderOption(field.key, event.currentTarget.value)}>
+                    {!field.required && <option value="">— provider default —</option>}
+                    {value && field.key === "reasoningEffort" && !selectedModel && !field.options?.some((option) => option.value === value) && (
+                      <option value={value}>{value} (current setting)</option>
+                    )}
+                    {field.options?.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </FieldSelect>
+                </Field>
+              ) : (
+                <Field key={field.key} label={field.label} required={field.required} hint={field.description}>
+                  <FieldInput
+                    type={field.type === "number" ? "number" : "text"}
+                    min={field.type === "number" ? 1 : undefined}
+                    value={value}
+                    placeholder={field.placeholder ?? "Provider default"}
+                    onChange={(event) => setProviderOption(field.key, event.currentTarget.value)}
+                  />
+                </Field>
+              );
+            })}
+          </div>
+        )}
+
+        {supportsToolAuthorization(selectedIntegration?.provider) && (
+          <div data-tour="agent-form-tool-authorization">
+            <ToolAuthorizationSection
+              state={toolAuth}
+              onChange={setToolAuth}
+              provider={selectedIntegration?.provider}
+              plugin={selectedPlugin}
+              agentType={form.type}
+            />
+          </div>
+        )}
+      </FormRow>
+  );
+
+  return (
+    <Modal title={isEdit ? `Edit Agent — ${agent!.name}` : "New Agent"} onClose={onClose}>
+      <FormRow>
+        <div data-tour="agent-form-basics" style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+          <Field label="Name" required>
+            <FieldInput value={form.name} placeholder="My coding agent" onChange={set("name")} />
+          </Field>
+
+          <Field label="Type" required hint={isEdit ? undefined : "Changing the type selects its standard prompts"}>
+            <FieldSelect value={form.type} onChange={setType}>
+              <option value="coding">Coding</option>
+              <option value="review">Review</option>
+            </FieldSelect>
+          </Field>
+        </div>
+
+        <Field label="Agent Integration" required hint="An enabled agent-execution integration (e.g. Copilot, Claude, Aider)">
+          <FieldSelect data-tour="agent-form-integration" value={form.integrationId} onChange={setIntegration}>
+            {agentIntegrations.length === 0 && <option value="">— no agent integrations —</option>}
+            {agentIntegrations.length > 0 && <option value="">— select —</option>}
+            {agentIntegrations.map((i) => (
+              <option key={i.id} value={i.id}>{i.name} ({i.provider})</option>
+            ))}
+          </FieldSelect>
+        </Field>
+
         {form.integrationId && !nativeReview && <Field
           label="Model"
           hint={availableModels.length > 0 ? "Select a model or leave on default" : "Leave blank to use default (auto)"}
@@ -474,8 +610,11 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
           )}
         >
           {availableModels.length > 0 ? (
-            <FieldSelect data-tour="agent-form-model" value={form.model} onChange={set("model") as React.ChangeEventHandler<HTMLSelectElement>} disabled={modelsLoading}>
+            <FieldSelect data-tour="agent-form-model" value={form.model} onChange={set("model")} disabled={modelsLoading}>
               <option value="">— default (auto) —</option>
+              {form.model && !availableModels.some(({ id }) => id === form.model) && (
+                <option value={form.model}>{form.model} (not in model catalog)</option>
+              )}
               {availableModels.map((model) => {
                 const label = [model.name, model.vendor, model.version].filter(Boolean).join(" · ");
                 return (
@@ -491,97 +630,42 @@ export function AgentFormModal({ agent, integrations, plugins, prompts, mcpServe
         </Field>}
         {form.integrationId && !nativeReview && modelsError && <FormError msg={modelsError} />}
 
-        <Field label="Max Concurrent" hint="Maximum simultaneous agent cycles (≥1)">
-          <FieldInput data-tour="agent-form-concurrency" type="number" min={1} value={form.maxConcurrent} onChange={set("maxConcurrent")} />
-        </Field>
-
-        <div data-tour="agent-form-prompts" style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-          <Field label="System Prompt" required hint="Permanent policy appended to the provider's native agent foundation">
-            <FieldSelect value={form.systemPromptId} onChange={set("systemPromptId")} disabled={nativeReview}>
-              <option value="">— select a prompt —</option>
-              {systemPrompts.map((p) => (
-                <option key={p.id} value={p.id}>{promptLabel(p, prompts)}</option>
-              ))}
-            </FieldSelect>
-          </Field>
-
-          <Field label="Instructions Prompt" required hint="Task-specific guidance included in the generated user request">
-            <FieldSelect value={form.instructionsPromptId} onChange={set("instructionsPromptId")}>
-              <option value="">— select a prompt —</option>
-              {instructionsPrompts.map((p) => (
-                <option key={p.id} value={p.id}>{promptLabel(p, prompts)}</option>
-              ))}
-            </FieldSelect>
-          </Field>
-
-          {(form.type === "coding" || form.feedbackInstructionsPromptId) && !nativeReview && <Field label="Feedback Instructions Prompt" hint="Replaces the Instructions Prompt on retry cycles">
-            <FieldSelect value={form.feedbackInstructionsPromptId} onChange={set("feedbackInstructionsPromptId")}>
-              <option value="">— none —</option>
-              {instructionsPrompts.map((p) => (
-                <option key={p.id} value={p.id}>{promptLabel(p, prompts)}</option>
-              ))}
-            </FieldSelect>
-          </Field>}
-        </div>
-
-        {agentConfigFields.length > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-            <button
-              type="button"
-              className="btn sm"
-              data-tour="agent-form-provider-settings-toggle"
-              onClick={() => setShowAdvanced((previous) => !previous)}
-              style={{ alignSelf: "flex-start", gap: "6px" }}
-            >
-              <Icon name="config" size={13} />
-              Provider settings
-              <Icon name="chevdown" size={12} style={{ transform: showAdvanced ? "rotate(180deg)" : "none" }} />
-            </button>
-            {showAdvanced && (
-              <div data-tour="agent-form-provider-settings" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-                {agentConfigFields.map((field) => {
-                  if (nativeReview && field.key === "reasoningEffort") return null;
-                  if (field.dependsOn && form.providerOptions[field.dependsOn.field] !== field.dependsOn.value) return null;
-                  const rawValue = form.providerOptions[field.key] ?? "";
-                  const value = selectedProvider === "copilot" && field.key === "reasoningEffort"
-                    && !supportedReasoningEfforts.includes(rawValue) ? "" : rawValue;
-                  return field.type === "select" ? (
-                    <Field key={field.key} label={field.label} required={field.required} hint={field.description}>
-                      <FieldSelect value={value} onChange={(event) => setProviderOption(field.key, event.currentTarget.value)}>
-                        {!field.required && <option value="">— provider default —</option>}
-                        {field.options?.map((option) => (
-                          <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
-                      </FieldSelect>
-                    </Field>
-                  ) : (
-                    <Field key={field.key} label={field.label} required={field.required} hint={field.description}>
-                      <FieldInput
-                        type={field.type === "number" ? "number" : "text"}
-                        min={field.type === "number" ? 1 : undefined}
-                        value={value}
-                        placeholder={field.placeholder ?? "Provider default"}
-                        onChange={(event) => setProviderOption(field.key, event.currentTarget.value)}
-                      />
-                    </Field>
-                  );
-                })}
+        <section data-tour="agent-form-prompts" aria-label="Agent preset">
+          <strong>{presetLabel}</strong>
+          {nativeReview && <p>The provider chooses the model and requires a fixed system prompt.</p>}
+          {form.type === "review" && !nativeReview && form.reviewDepth === "deep" && (
+            <p>Deep review uses staged prompts instead of the selected instructions.</p>
+          )}
+          {instructionsPrompt && (
+            <details>
+              <summary>Preview instructions</summary>
+              <p>{instructionsPrompt.label}</p>
+              <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "16rem", overflow: "auto" }}>
+                {instructionsPrompt.content}
               </div>
+            </details>
+          )}
+          {!isEdit && form.type === "coding" && form.feedbackInstructionsPromptId === undefined
+            && !standardPrompts.feedbackInstructionsPromptId && (
+              <p>Built-in retry instructions are not available. They are optional; choose a readable prompt in Advanced settings if needed.</p>
             )}
-          </div>
-        )}
+        </section>
 
-        {supportsToolAuthorization(selectedIntegration?.provider) && (
-          <div data-tour="agent-form-tool-authorization">
-            <ToolAuthorizationSection
-              state={toolAuth}
-              onChange={setToolAuth}
-              provider={selectedIntegration?.provider}
-              plugin={selectedPlugin}
-              agentType={form.type}
-            />
-          </div>
-        )}
+        <FormError msg={promptProblem} />
+
+        <button
+          type="button"
+          className="btn sm"
+          data-tour="agent-form-provider-settings-toggle"
+          aria-expanded={showAdvanced}
+          onClick={() => setShowAdvanced((previous) => !previous)}
+          style={{ alignSelf: "flex-start", gap: "6px" }}
+        >
+          <Icon name="config" size={13} />
+          Advanced settings
+          <Icon name="chevdown" size={12} style={{ transform: showAdvanced ? "rotate(180deg)" : "none" }} />
+        </button>
+        {advancedSettings}
 
         <FormError msg={error} />
 

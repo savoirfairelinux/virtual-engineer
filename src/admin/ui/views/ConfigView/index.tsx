@@ -237,6 +237,7 @@ export function ConfigView(props: ConfigViewData) {
 
   const effectiveSec = effectiveRoute.section;
   const isFormRoute = ["create", "edit", "copy", "password"].includes(effectiveRoute.mode);
+  const isLibrary = effectiveSec === "agents" || effectiveSec === "prompts";
 
   useEffect(() => {
     onSectionChange?.(effectiveSec);
@@ -367,7 +368,7 @@ export function ConfigView(props: ConfigViewData) {
       {/* main content */}
       <main className="config-main">
         <div
-          key={`${effectiveSec}:${effectiveRoute.mode}`}
+          key={isLibrary ? effectiveSec : `${effectiveSec}:${effectiveRoute.mode}`}
           className="config-content fade-up"
           onChangeCapture={(event) => {
             if (event.target instanceof Element && event.target.closest("[data-config-ignore-dirty]")) return;
@@ -383,7 +384,7 @@ export function ConfigView(props: ConfigViewData) {
             if (target instanceof Element && target.closest("[data-config-dirty]")) setDirty(true);
           }}
         >
-          {effectiveRoute.mode === "list" ? content : <ConfigPageSurface>{content}</ConfigPageSurface>}
+          <ConfigPageSurface isPage={effectiveRoute.mode !== "list"}>{content}</ConfigPageSurface>
         </div>
       </main>
     </div>

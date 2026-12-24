@@ -139,6 +139,7 @@ describe("Config drawers", () => {
     };
     render(<ProjectDrawer item={project} detail={detail} agents={[agent()]} onClose={() => undefined} />);
 
+    expect(screen.getByText("Polls its ticket source for new coding tasks.")).toBeTruthy();
     expect(rowValue("Ticket source")).toBe("Redmine · redmine");
     expect(rowValue("Ticket project")).toBe("platform");
     expect(screen.getByText("platform/core")).toBeTruthy();
@@ -169,6 +170,8 @@ describe("Config drawers", () => {
     };
     render(<ProjectDrawer item={project} detail={detail} agents={[]} onClose={() => undefined} />);
 
+    expect(screen.getByText("Accepts new review tasks for its configured repositories.")).toBeTruthy();
+    expect(screen.queryByText(/Polling ticket source/i)).toBeNull();
     expect(rowValue("Review source")).toBe("GitHub · github");
     expect(rowValue("Repositories")).toBe("org/a, org/b");
     expect(rowValue("Assignment")).toBe("automatic");
@@ -180,7 +183,7 @@ describe("Config drawers", () => {
       id: "proj-3",
       name: "Branch reviews",
       type: "review",
-      enabled: true,
+      enabled: false,
       agentId: null,
       createdAt: "2026-01-01T00:00:00Z",
       updatedAt: "2026-01-02T00:00:00Z",
@@ -197,6 +200,7 @@ describe("Config drawers", () => {
     render(<ProjectDrawer item={project} detail={detail} agents={[]} onClose={() => undefined} />);
 
     expect(rowValue("Branches")).toBe("main, python");
+    expect(screen.getByText("Does not accept new review tasks.")).toBeTruthy();
   });
 
   it("labels install-all skill sources without claiming zero skills", () => {

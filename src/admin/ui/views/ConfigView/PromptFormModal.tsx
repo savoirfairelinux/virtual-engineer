@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Modal, Field, FieldInput, FieldSelect, FormError, FormRow, FormActions, FieldTextarea } from "../../components/Modal.tsx";
 import { api } from "../../api.ts";
 import type { ApiPrompt } from "../../types.ts";
 import { Icon } from "../../components/Icon.tsx";
+import { promptCopyLabel, promptLabel } from "./promptLabel.ts";
 
 const PROMPT_TYPE_LABELS = {
   system: "System Prompt",
@@ -27,48 +28,59 @@ const PROMPT_TYPE_EXAMPLES = {
 interface Props {
   prompt?: ApiPrompt | undefined;
   sourcePrompt?: ApiPrompt | undefined;
+  prompts?: readonly ApiPrompt[] | undefined;
+  saveNotice?: ReactNode;
   /** When true (viewer role), the form is read-only — no save button, disabled inputs. */
   readOnly?: boolean | undefined;
   onEdit?: (() => void) | undefined;
   onCopy?: (() => void) | undefined;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (createdPrompt?: ApiPrompt) => void;
 }
 
-export function PromptFormModal({ prompt, sourcePrompt, readOnly, onEdit, onCopy, onClose, onSaved }: Props) {
-  const isEdit = !!prompt;
+export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice, readOnly, onEdit, onCopy, onClose, onSaved }: Props): React.JSX.Element {
+  const isEdit = prompt !== undefined;
   const initialPrompt = prompt ?? sourcePrompt;
-  const [label, setLabel] = useState(initialPrompt?.label ?? "");
+  const [label, setLabel] = useState(() => sourcePrompt ? promptCopyLabel(sourcePrompt, prompts) : prompt?.label ?? "");
   const [content, setContent] = useState(initialPrompt?.content ?? "");
   const [promptType, setPromptType] = useState<"system" | "instructions">(initialPrompt?.promptType ?? "instructions");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSave = async () => {
-    if (!label.trim()) { setError("Label is required"); return; }
+  const handleSave = async (): Promise<void> => {
+    if (readOnly) return;
+    const trimmedLabel = label.trim();
+    if (!trimmedLabel) { setError("Label is required"); return; }
     if (!content.trim()) { setError("Content is required"); return; }
     setSaving(true);
     setError(null);
     try {
-      if (isEdit) {
-        await api.put(`/api/admin/prompts/${prompt!.id}`, { content });
+      if (prompt) {
+        await api.put(`/api/admin/prompts/${prompt.id}`, { content });
+        onSaved();
       } else {
-        await api.post("/api/admin/prompts", { label, content, promptType });
+        const { prompt: createdPrompt } = await api.post<{ prompt: ApiPrompt }>("/api/admin/prompts", { label: trimmedLabel, content, promptType });
+        onSaved(createdPrompt);
       }
-      onSaved();
-    } catch (e) {
+    } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Save failed");
     } finally {
       setSaving(false);
     }
   };
 
+  const title = prompt
+    ? `${readOnly ? "Prompt" : "Edit Prompt"} — ${promptLabel(prompt, prompts)}`
+    : sourcePrompt ? `Copy Prompt — ${promptLabel(sourcePrompt, prompts)}` : "New Prompt";
+
   return (
     <Modal
-      title={readOnly ? `Prompt — ${prompt!.label}` : isEdit ? `Edit Prompt — ${prompt!.label}` : "New Prompt"}
+      title={title}
+      sub={!readOnly && !isEdit ? "This saves a prompt to the library. It does not apply it to any agent." : undefined}
       onClose={onClose}
       width={700}
     >
+      {saveNotice}
       <FormRow>
         <Field label="Label" required>
           <FieldInput
