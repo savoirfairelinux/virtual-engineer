@@ -121,6 +121,7 @@ describe("AgentsSection MCP options", () => {
         <AgentsSection {...sectionProps("agent-1")} />
       </CurrentUserProvider>,
     );
+    fireEvent.click(await screen.findByRole("button", { name: "Advanced settings" }));
     expect(await screen.findByRole("checkbox", { name: "Use MCP server old" })).toBeTruthy();
 
     rerender(
@@ -129,11 +130,14 @@ describe("AgentsSection MCP options", () => {
       </CurrentUserProvider>,
     );
     await screen.findByText("Edit Agent — Agent Two");
+    fireEvent.click(screen.getByRole("button", { name: "Advanced settings" }));
+    expect(screen.queryByRole("checkbox", { name: "Use MCP server old" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(updates).toHaveLength(1));
 
     expect(updates[0]).not.toHaveProperty("mcpServers");
     expect(optionRequests).toBe(2);
     resolveSecondOptions?.(json({ servers: [newServer] }));
+    expect(await screen.findByRole("checkbox", { name: "Use MCP server new" })).toBeTruthy();
   });
 });

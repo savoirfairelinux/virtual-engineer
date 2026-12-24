@@ -46,8 +46,8 @@ export interface ReviewFormFields {
   /** Code tools are only valid for VE direct review agents. */
   reviewCodeTools?: ReviewCodeTool[] | undefined;
   model: string;
-  systemPromptId: string;
-  feedbackInstructionsPromptId: string;
+  systemPromptId: string | undefined;
+  feedbackInstructionsPromptId: string | undefined;
   providerOptions: Record<string, string>;
 }
 
