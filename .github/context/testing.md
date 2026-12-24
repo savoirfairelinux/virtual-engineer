@@ -14,6 +14,8 @@
 
 ## Layout
 
+Prompt history coverage includes v1 backfill from both the tracked predecessor and a ledgerless adoption fixture (`databaseMigrations.test.ts`), atomic snapshot writes and SQL immutability (`promptStore.test.ts`), authorization and audit (`adminServerRbac.test.ts`), and comparison and explicit confirmation (`admin-ui/promptHistory.test.tsx`).
+
 Copilot unavailable-model regressions in `copilotWorker.test.ts` cover explicit-model discovery, disabled policies, a single safe fallback to `auto`, remaining request budgets, cleanup, and unrelated-error/native-review exclusions. `agentEventTypes.test.ts` checks live warning normalization; `agentCyclePresentation.test.ts` checks persisted warnings for successful/failed cycles, and `admin-ui/workerDiagnostics.test.tsx` checks escaped warning rendering after collapse and reload. Existing stderr-pipeline/review-stderr tests cover their shared event transport.
 
 ```text

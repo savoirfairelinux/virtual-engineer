@@ -1,19 +1,15 @@
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "path";
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
-import type { Prompt, PromptType } from "../../interfaces.js";
-import { prompts } from "../schema.js";
+import type { Prompt, PromptHistoryStore, PromptStore, PromptType } from "../../interfaces.js";
+import { prompts, promptVersions } from "../schema.js";
 import * as schema from "../schema.js";
 import { BUILT_IN_PROMPT_IDS } from "../../domain/prompts.js";
 
-export interface PromptStoreApi {
-  getPrompts(): Promise<Prompt[]>;
-  getPrompt(id: string): Promise<Prompt | null>;
-  upsertPrompt(id: string, content: string): Promise<Prompt>;
-  createPrompt(label: string, content: string, promptType: PromptType, ownerUserId?: string | null): Promise<Prompt>;
-  deletePrompt(id: string): Promise<void>;
+export interface PromptStoreApi extends PromptStore {
+  readonly history: PromptHistoryStore;
   seedBuiltInPrompts(): Promise<void>;
 }
 
@@ -43,10 +39,6 @@ export function createPromptStore(context: PromptStoreContext): PromptStoreApi {
       ownerUserId: row.ownerUserId,
       updatedAt: row.updatedAt,
     };
-  }
-
-  function defaultPromptLabel(id: string): string {
-    return id;
   }
 
   async function getPrompts(): Promise<Prompt[]> {
@@ -138,62 +130,123 @@ export function createPromptStore(context: PromptStoreContext): PromptStoreApi {
     }
   }
 
+  type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+  function latestVersion(tx: Transaction, id: string): number | undefined {
+    return tx.select({ version: promptVersions.version }).from(promptVersions)
+      .where(eq(promptVersions.promptId, id)).orderBy(desc(promptVersions.version)).get()?.version;
+  }
+
+  function insertPrompt(tx: Transaction, row: typeof prompts.$inferInsert): Prompt {
+    const saved = tx.insert(prompts).values(row).returning().get();
+    if (!BUILT_IN_PROMPT_IDS.has(saved.id)) {
+      tx.insert(promptVersions).values({
+        promptId: saved.id, version: 1, source: "create", content: saved.content, createdAt: saved.updatedAt,
+      }).run();
+    }
+    return rowToPrompt(saved);
+  }
+
+  function updateVersionedContent(
+    tx: Transaction,
+    existing: typeof prompts.$inferSelect,
+    content: string,
+    previousVersion: number,
+    restoredFromVersion: number | null,
+  ): Prompt {
+    const now = new Date();
+    const saved = tx.update(prompts).set({ content, updatedAt: now }).where(eq(prompts.id, existing.id)).returning().get();
+    tx.insert(promptVersions).values({
+      promptId: existing.id, version: previousVersion + 1, content, createdAt: now,
+      source: restoredFromVersion === null ? "update" : "rollback", restoredFromVersion,
+    }).run();
+    return rowToPrompt(saved);
+  }
+
+  function saveCustomContent(tx: Transaction, existing: typeof prompts.$inferSelect, content: string): {
+    readonly prompt: Prompt; readonly version: number; readonly changed: boolean;
+  } {
+    let version = latestVersion(tx, existing.id);
+    if (version === undefined) {
+      version = 1;
+      tx.insert(promptVersions).values({
+        promptId: existing.id, version, content: existing.content, createdAt: existing.updatedAt, source: "baseline",
+      }).run();
+    }
+    if (content === existing.content) return { prompt: rowToPrompt(existing), version, changed: false };
+    return { prompt: updateVersionedContent(tx, existing, content, version, null), version: version + 1, changed: true };
+  }
+
+  const history: PromptHistoryStore = {
+    listVersions(id) {
+      return Promise.resolve(db.select({
+        version: promptVersions.version, source: promptVersions.source,
+        createdAt: promptVersions.createdAt, restoredFromVersion: promptVersions.restoredFromVersion,
+      }).from(promptVersions).where(eq(promptVersions.promptId, id)).orderBy(desc(promptVersions.version)));
+    },
+    getVersion(id, version) {
+      return db.query.promptVersions.findFirst({
+        columns: { promptId: false },
+        where: and(eq(promptVersions.promptId, id), eq(promptVersions.version, version)),
+      }).then((row) => row ?? null);
+    },
+    updateContent(id, content) {
+      return Promise.resolve().then(() => db.transaction((tx) => {
+        if (BUILT_IN_PROMPT_IDS.has(id)) return null;
+        const existing = tx.select().from(prompts).where(eq(prompts.id, id)).get();
+        return existing ? saveCustomContent(tx, existing, content) : null;
+      }, { behavior: "immediate" }));
+    },
+    rollback(id, version, expectedVersion) {
+      return Promise.resolve().then(() => db.transaction((tx) => {
+        if (BUILT_IN_PROMPT_IDS.has(id)) return { status: "not-found" } as const;
+        const existing = tx.select().from(prompts).where(eq(prompts.id, id)).get();
+        if (!existing) return { status: "not-found" } as const;
+        if (latestVersion(tx, id) !== expectedVersion) return { status: "stale" } as const;
+        const target = tx.select({ content: promptVersions.content }).from(promptVersions)
+          .where(and(eq(promptVersions.promptId, id), eq(promptVersions.version, version))).get();
+        if (!target) return { status: "not-found" } as const;
+        if (version >= expectedVersion) return { status: "not-historical" } as const;
+        const prompt = updateVersionedContent(tx, existing, target.content, expectedVersion, version);
+        return { status: "restored", prompt, version: expectedVersion + 1 } as const;
+      }, { behavior: "immediate" }));
+    },
+  };
+
   async function upsertPrompt(id: string, content: string): Promise<Prompt> {
     const now = new Date();
-    const existing = await getPrompt(id);
-
-    if (existing) {
-      await db
-        .update(prompts)
-        .set({
-          label: existing.label,
-          content,
-          updatedAt: now,
-        })
-        .where(eq(prompts.id, id));
-    } else {
-      await db.insert(prompts).values({
-        id,
-        label: defaultPromptLabel(id),
-        content,
-        promptType: builtInPromptType(id),
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-
-    if (BUILT_IN_PROMPT_IDS.has(id)) {
-      await writePromptOverride(id, content);
-    }
-
-    const result = await getPrompt(id);
-    if (!result) throw new Error(`Failed to upsert prompt ${id}`);
+    const builtin = BUILT_IN_PROMPT_IDS.has(id);
+    const result = db.transaction((tx) => {
+      const existing = tx.select().from(prompts).where(eq(prompts.id, id)).get();
+      if (!existing) {
+        return insertPrompt(tx, { id, label: id, content, promptType: builtInPromptType(id), createdAt: now, updatedAt: now });
+      }
+      if (!builtin) return saveCustomContent(tx, existing, content).prompt;
+      return rowToPrompt(tx.update(prompts).set({ content, updatedAt: now }).where(eq(prompts.id, id)).returning().get());
+    }, { behavior: "immediate" });
+    if (builtin) await writePromptOverride(id, content);
     return result;
   }
 
-  async function createPrompt(
+  function createPrompt(
     label: string,
     content: string,
     promptType: PromptType,
     ownerUserId?: string | null
   ): Promise<Prompt> {
-    if (!label.trim()) throw new Error("Prompt label must not be empty");
-    const id = `prompt-${randomUUID()}`;
-
-    const now = new Date();
-    await db.insert(prompts).values({
-      id,
-      label,
-      content,
-      promptType,
-      ownerUserId: ownerUserId ?? null,
-      createdAt: now,
-      updatedAt: now,
+    return Promise.resolve().then(() => {
+      if (!label.trim()) throw new Error("Prompt label must not be empty");
+      const id = `prompt-${randomUUID()}`;
+      const now = new Date();
+      return db.transaction((tx) => insertPrompt(tx, {
+        id,
+        label,
+        content,
+        promptType,
+        ownerUserId: ownerUserId ?? null,
+        createdAt: now,
+        updatedAt: now,
+      }));
     });
-
-    const result = await getPrompt(id);
-    if (!result) throw new Error(`Failed to create prompt ${id}`);
-    return result;
   }
 
   async function deletePrompt(id: string): Promise<void> {
@@ -209,6 +262,7 @@ export function createPromptStore(context: PromptStoreContext): PromptStoreApi {
   }
 
   return {
+    history,
     getPrompts,
     getPrompt,
     upsertPrompt,

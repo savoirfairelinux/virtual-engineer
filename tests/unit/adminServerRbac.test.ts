@@ -816,6 +816,11 @@ describe("adminServer PBAC project scoping", () => {
       body: JSON.stringify({ content: "global replacement" }),
     });
     expect(response.status).toBe(409);
+    const versionsUrl = `${baseUrl}/api/admin/prompts/system_generic_code/versions`;
+    expect((await fetch(versionsUrl, authed(admin.token))).status).toBe(404);
+    expect((await fetch(`${versionsUrl}/1/rollback`, {
+      ...authed(admin.token), method: "POST", body: JSON.stringify({ expectedVersion: 2, confirmed: true }),
+    })).status).toBe(409);
     expect((await store.getPrompt("system_generic_code"))?.content).toBe(original?.content);
   });
 
@@ -945,6 +950,10 @@ describe("adminServer PBAC project scoping", () => {
       authed(peer.token)
     )).status).toBe(403);
 
+    const historyUrl = `${baseUrl}/api/admin/prompts/${created.prompt.id}/versions`;
+    expect((await fetch(historyUrl, authed(peer.token))).status).toBe(403);
+    expect((await fetch(`${historyUrl}/1`, authed(peer.token))).status).toBe(403);
+
     const group = await store.createGroup({ name: "Prompt readers" });
     await store.addUserToGroup(group.id, peer.user.id);
     const policy = await store.createPolicy({ name: "Private prompt readers" });
@@ -965,6 +974,35 @@ describe("adminServer PBAC project scoping", () => {
       `${baseUrl}/api/admin/prompts/${created.prompt.id}`,
       authed(peer.token)
     )).status).toBe(200);
+    expect((await fetch(historyUrl, authed(peer.token))).status).toBe(200);
+    expect((await fetch(`${historyUrl}/1`, authed(peer.token))).status).toBe(200);
+    const rollbackUrl = `${historyUrl}/1/rollback`;
+    const rollback = (token: string, confirmed: boolean, expectedVersion: number) =>
+      fetch(rollbackUrl, { ...authed(token), method: "POST", body: JSON.stringify({ confirmed, expectedVersion }) });
+    expect((await rollback(peer.token, true, 1)).status).toBe(403);
+    await store.setPolicyRules(policy.id, [{ permission: "prompt.write", resourceId: created.prompt.id }]);
+    const writeOnly = await rollback(peer.token, true, 1);
+    expect(writeOnly.status).toBe(403);
+    await expect(writeOnly.json()).resolves.toEqual({ error: "forbidden", permission: "prompt.read" });
+    expect((await fetch(`${baseUrl}/api/admin/prompts/${created.prompt.id}`, {
+      ...authed(owner.token), method: "PUT", body: JSON.stringify({ content: "updated shared content" }),
+    })).status).toBe(200);
+    expect((await rollback(owner.token, false, 2)).status).toBe(400);
+    expect((await rollback(owner.token, true, 1)).status).toBe(409);
+    expect((await fetch(`${historyUrl}/999`, authed(owner.token))).status).toBe(404);
+    const restored = await rollback(owner.token, true, 2);
+    expect(restored.status).toBe(200);
+    await expect(restored.json()).resolves.toMatchObject({ version: 3 });
+    expect((await store.listAuditEntries({ action: "prompt.rollback" })).entries).toEqual([
+      expect.objectContaining({
+        actorUserId: owner.user.id,
+        targetId: created.prompt.id,
+        details: { restoredFromVersion: 1, previousVersion: 2, version: 3 },
+      }),
+    ]);
+    expect((await store.listAuditEntries({ action: "prompt.update" })).entries).toEqual([
+      expect.objectContaining({ details: { label: "Private Prompt", version: 2 } }),
+    ]);
   });
 
   it("isolates owned agents and integrations unless shared with a group", async () => {

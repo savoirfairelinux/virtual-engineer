@@ -35,11 +35,12 @@ interface Props {
   readOnly?: boolean | undefined;
   onEdit?: (() => void) | undefined;
   onCopy?: (() => void) | undefined;
+  history?: ReactNode;
   onClose: () => void;
   onSaved: (createdPrompt?: ApiPrompt) => void;
 }
 
-export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice, readOnly, onEdit, onCopy, onClose, onSaved }: Props): React.JSX.Element {
+export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice, readOnly, onEdit, onCopy, history, onClose, onSaved }: Props): React.JSX.Element {
   const isEdit = prompt !== undefined;
   const initialPrompt = prompt ?? sourcePrompt;
   const [label, setLabel] = useState(() => sourcePrompt ? promptCopyLabel(sourcePrompt, prompts) : prompt?.label ?? "");
@@ -48,6 +49,7 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingSharedChange | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
 
   const handleSave = async (): Promise<void> => {
     if (readOnly) return;
@@ -120,7 +122,7 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
         <Field label="Content" required hint={PROMPT_CONTENT_HINTS[promptType]}>
           <FieldTextarea
             data-tour="prompt-form-content"
-            value={content}
+            value={readOnly && prompt ? prompt.content : content}
             placeholder={PROMPT_TYPE_EXAMPLES[promptType]}
             readOnly={readOnly}
             onChange={(e) => setContent(e.target.value)}
@@ -130,9 +132,17 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
         </Field>
 
         <FormError msg={error} />
+        {!readOnly && isEdit && (
+          <p>Saving updates this prompt’s content. Agents already using it can pick up the changes on subsequent runs.</p>
+        )}
 
         <FormActions>
           <button className="btn ghost" onClick={onClose}>{readOnly ? "Close" : "Cancel"}</button>
+          {history && (
+            <button type="button" className="btn" aria-expanded={showHistory} onClick={() => setShowHistory((shown) => !shown)}>
+              {showHistory ? "Hide version history" : "View version history"}
+            </button>
+          )}
           {readOnly && onCopy && (
             <button className="btn primary" onClick={onCopy}><Icon name="layers" size={14} /> Create private copy</button>
           )}
@@ -146,6 +156,7 @@ export function PromptFormModal({ prompt, sourcePrompt, prompts = [], saveNotice
           )}
         </FormActions>
       </FormRow>
+      {showHistory && history}
     </Modal>
   );
 }

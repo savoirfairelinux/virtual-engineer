@@ -265,6 +265,18 @@ export const prompts = sqliteTable(
   })
 );
 
+export const promptVersions = sqliteTable("prompt_versions", {
+  // Kept after prompt deletion; never cascade deletion of immutable snapshots.
+  promptId: text("prompt_id").notNull(),
+  version: integer("version").notNull(),
+  content: text("content").notNull(),
+  source: text("source", { enum: ["baseline", "create", "update", "rollback"] }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  restoredFromVersion: integer("restored_from_version"),
+}, (table) => ({
+  pk: primaryKey({ columns: [table.promptId, table.version] }),
+}));
+
 /**
  * Per-repository change tracking. Tracks Gerrit Change-Ids or GitLab MR IDs per
  * repository for multi-repo tasks with independent review/merge tracking.

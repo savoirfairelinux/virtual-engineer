@@ -39,6 +39,19 @@ function makePromptStore(initial: Prompt[] = []): PromptStore {
   for (const p of initial) data.set(p.id, { ...p });
 
   return {
+    history: {
+      listVersions: vi.fn(async () => []),
+      getVersion: vi.fn(async () => null),
+      rollback: vi.fn(async () => ({ status: "not-found" as const })),
+      updateContent: vi.fn(async (id: string, content: string) => {
+        const existing = data.get(id);
+        if (!existing) return null;
+        const changed = existing.content !== content;
+        const prompt = { ...existing, content, updatedAt: new Date() };
+        data.set(id, prompt);
+        return { prompt, version: 2, changed };
+      }),
+    },
     getPrompts: vi.fn(async () => [...data.values()]),
     getPrompt: vi.fn(async (id: string) => data.get(id) ?? null),
     upsertPrompt: vi.fn(async (id: string, content: string) => {
@@ -422,6 +435,16 @@ describe("Admin API — Prompt routes", () => {
       }
     });
 
+    it("rejects updates when the configured store cannot persist a snapshot", async () => {
+      Object.defineProperty(promptStore, "history", { value: undefined });
+      const { status } = await fetchFromServer(server, "/api/admin/prompts/custom-system", {
+        method: "PUT",
+        body: { content: "unversioned change" },
+      });
+      expect(status).toBe(501);
+      expect(await promptStore.getPrompt("custom-system")).toMatchObject({ content: "Original system" });
+    });
+
     it("accepts multi-line content with newlines preserved in the response", async () => {
       const multiline = "Line 1\nLine 2\n\nLine 4";
       const { status, body } = await fetchFromServer(server, "/api/admin/prompts/custom-system", {
@@ -434,16 +457,17 @@ describe("Admin API — Prompt routes", () => {
       expect(prompt["content"]).toBe(multiline);
     });
 
-    it("calls promptStore.upsertPrompt with the correct id and content", async () => {
+    it("calls the versioned update with the correct id and content", async () => {
       await fetchFromServer(server, "/api/admin/prompts/custom-instructions", {
         method: "PUT",
         body: { content: "New instructions" },
       });
 
-      expect(vi.mocked(promptStore.upsertPrompt)).toHaveBeenCalledWith(
+      expect(promptStore.history?.updateContent).toHaveBeenCalledWith(
         "custom-instructions",
         "New instructions"
       );
+      expect(promptStore.upsertPrompt).not.toHaveBeenCalled();
     });
   });
 
