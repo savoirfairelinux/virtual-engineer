@@ -15,6 +15,7 @@ import type {
   WorkspaceHandle,
 } from "../interfaces.js";
 import type { ResolvedMcpServer } from "../domain/mcpServers.js";
+import { selectCodingInstructions } from "../agents/projectAgentConfig.js";
 import { formatTicketFooter } from "../utils/ticketFooterFormatter.js";
 import type { GitCommitIdentity } from "../vcs/vcsConnector.js";
 
@@ -137,10 +138,11 @@ export async function buildAgentTaskContext(params: BuildAgentTaskContextParams)
     ticketUrl: ticket.webUrl,
     systemPromptId: projectAgentRuntime.config.systemPromptId,
     // On retry cycles, swap in the feedback-specific instructions prompt when one is configured.
-    instructionsPromptId:
-      cycleNumber > 1 && projectAgentRuntime.config.feedbackInstructionsPromptId
-        ? projectAgentRuntime.config.feedbackInstructionsPromptId
-        : projectAgentRuntime.config.instructionsPromptId,
+    instructionsPromptId: selectCodingInstructions(
+      cycleNumber,
+      projectAgentRuntime.config.instructionsPromptId,
+      projectAgentRuntime.config.feedbackInstructionsPromptId,
+    ),
     agentSession: {
       agentContainerImage,
       repoCloneUrl: cloneUrl,

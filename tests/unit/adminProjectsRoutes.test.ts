@@ -117,6 +117,153 @@ describe("Admin API — Project routes (/api/admin/projects)", () => {
     store.close();
   });
 
+  it("shows effective coding selections and retry fallback without serializing secrets or prompt content", async () => {
+    const standing = await store.createPrompt("Project rules", "private-standing-body", "system");
+    const instructions = await store.createPrompt("Agent tasks", "private-instructions-body", "instructions");
+    const agent = await makeAgent(store);
+    await store.updateAgent(agent.id, {
+      modelConfigJson: JSON.stringify({ model: "agent-model", apiKey: "private-agent-key" }),
+      instructionsPromptId: instructions.id,
+    });
+    const project = await store.createProject({
+      name: "Coding project", type: "coding", agentId: agent.id, reactToCiFailures: true,
+      agentOverrideJson: JSON.stringify({
+        model: " project-model ", systemPromptId: standing.id, instructionsPromptId: null,
+        sessionToken: "private-project-token", providerOptions: { unknown: "private-option" },
+      }),
+    });
+    const path = `/api/admin/projects/${project.id}/effective-configuration`;
+    const result = await rest(server, path);
+    const instructionSelection = {
+      status: "resolved", source: "agent", value: { id: instructions.id, label: instructions.label },
+    };
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        effectiveConfiguration: {
+          projectId: project.id, projectType: "coding",
+          agent: { status: "resolved", source: "project", value: { id: agent.id, name: agent.name } },
+          provider: {
+            status: "resolved", source: "integration",
+            value: { id: "agent-copilot", name: "agent-copilot", provider: "copilot" },
+          },
+          model: { status: "resolved", source: "project_override", value: "project-model" },
+          standingRules: {
+            status: "resolved", source: "project_override", value: { id: standing.id, label: standing.label },
+          },
+          taskInstructions: instructionSelection,
+          retry: {
+            instructions: instructionSelection,
+            limits: { status: "resolved", source: "workflow_settings", value: { maxAgentCycles: 3, maxRetryAttempts: 5 } },
+            reactToCiFailures: { status: "resolved", source: "project", value: true },
+          },
+          review: null,
+        },
+      },
+    });
+
+    const feedback = await store.createPrompt("Feedback", "private-feedback-body", "instructions");
+    await store.updateProject(project.id, {
+      agentOverrideJson: JSON.stringify({ model: " ", feedbackInstructionsPromptId: feedback.id }),
+    });
+    expect((await rest(server, path)).body).toMatchObject({
+      effectiveConfiguration: {
+        model: { status: "default", source: "provider_default" },
+        retry: {
+          instructions: { status: "resolved", source: "project_override", value: { id: feedback.id, label: feedback.label } },
+        },
+      },
+    });
+
+    await store.updateProject(project.id, {
+      agentOverrideJson: JSON.stringify({ model: null, feedbackInstructionsPromptId: standing.id }),
+    });
+    expect((await rest(server, path)).body).toMatchObject({
+      effectiveConfiguration: {
+        model: { status: "resolved", source: "agent", value: "agent-model" },
+        retry: { instructions: { status: "unavailable" } },
+      },
+    });
+  });
+
+  it.each([
+    ["copilot", "copilot_native"],
+    ["goose", "goose_native"],
+    ["codex", "codex_native"],
+    ["opencode", "opencode_native"],
+  ] as const)("shows provider-managed %s native review and ignores legacy overrides", async (provider, strategy) => {
+    const standing = await store.createPrompt("Native standing rules", "native", "system");
+    const ignored = await store.createPrompt("Ignored legacy rules", "ignored", "system");
+    const workflow = await store.createPrompt("Project review workflow", "workflow", "instructions");
+    await store.upsertIntegration({ id: "review-provider", name: "Review provider", provider, enabled: true, configJson: "{}" });
+    const agent = await store.createAgent({
+      name: "Reviewer", type: "review", integrationId: "review-provider", enabled: true,
+      modelConfigJson: JSON.stringify({ providerOptions: { reviewStrategy: strategy } }),
+      systemPromptId: standing.id, instructionsPromptId: "instructions_review",
+    });
+    const project = await store.createProject({
+      name: "Review project", type: "review", agentId: agent.id,
+      agentOverrideJson: JSON.stringify({
+        model: "legacy-model", systemPromptId: ignored.id, instructionsPromptId: workflow.id,
+        providerOptions: { reviewStrategy: "ve_direct", reviewDepth: "deep" },
+      }),
+    });
+    const path = `/api/admin/projects/${project.id}/effective-configuration`;
+    const result = await rest(server, path);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({
+      effectiveConfiguration: {
+        model: { status: "default", source: "native_review" },
+        standingRules: { status: "resolved", source: "agent", value: { id: standing.id, label: standing.label } },
+        taskInstructions: { status: "resolved", source: "project_override", value: { id: workflow.id, label: workflow.label } },
+        retry: null,
+        review: {
+          strategy: { status: "resolved", source: "agent", value: strategy },
+          depth: { status: "default", source: "built_in", value: "standard" },
+        },
+      },
+    });
+    expect(JSON.stringify(result.body)).not.toMatch(/legacy-model|Ignored legacy rules/);
+
+    await store.updateAgent(agent.id, { modelConfigJson: "broken-json" });
+    expect((await rest(server, path)).body).toMatchObject({
+      effectiveConfiguration: {
+        model: { status: "unavailable" },
+        review: { strategy: { status: "unavailable" }, depth: { status: "unavailable" } },
+      },
+    });
+  });
+
+  it("uses agent-level direct review defaults and does not fall back from a missing selected prompt", async () => {
+    const agent = await makeAgent(store, "review");
+    const project = await store.createProject({
+      name: "Direct review", type: "review", agentId: agent.id,
+      agentOverrideJson: JSON.stringify({
+        model: "review-model", systemPromptId: "missing-system-prompt",
+        providerOptions: { reviewStrategy: "copilot_native", reviewDepth: "deep" },
+      }),
+    });
+    const path = `/api/admin/projects/${project.id}/effective-configuration`;
+    expect((await rest(server, path)).body).toMatchObject({
+      effectiveConfiguration: {
+        model: { status: "resolved", source: "project_override", value: "review-model" },
+        standingRules: { status: "unavailable" },
+        review: {
+          strategy: { status: "default", source: "built_in", value: "ve_direct" },
+          depth: { status: "default", source: "built_in", value: "standard" },
+        },
+      },
+    });
+    await store.upsertIntegration({ id: "agent-copilot", provider: "copilot", name: "agent-copilot", enabled: false, configJson: "{}" });
+    expect((await rest(server, path)).body).toMatchObject({
+      effectiveConfiguration: {
+        agent: { status: "resolved", value: { id: agent.id } },
+        provider: { status: "unavailable" },
+        model: { status: "unavailable" },
+      },
+    });
+  });
+
   it("rejects an enabled agent whose linked integration no longer exists", async () => {
     const agent = await makeAgent(store);
     vi.spyOn(store, "getIntegration").mockResolvedValue(null);

@@ -122,6 +122,80 @@ describe("adminServer RBAC and session auth", () => {
     return pluginManager;
   }
 
+  it("scopes effective configuration to the project and redacts each unreadable reference", async () => {
+    const pluginManager = await restartWithPluginManager();
+    const connector = vi.spyOn(pluginManager, "getConnectorForIntegration");
+    const decrypt = vi.spyOn(pluginManager, "decryptIntegrationConfig");
+    const admin = await setupAndLogin("root", "Str0ng-Pass-1x", "admin");
+    const reader = await setupAndLogin("reader", "Str0ng-Pass-1x", "viewer", admin);
+    const viewer = (await store.listPolicies()).find((policy) => policy.name === "Viewer");
+    await store.deleteBinding(viewer!.id, "user", reader.user.id);
+    const policy = await store.createPolicy({ name: "Scoped config reader" });
+    await store.createBinding({ policyId: policy.id, principalType: "user", principalId: reader.user.id });
+    const standing = await store.createPrompt("Hidden standing rules", "hidden standing body", "system", admin.user.id);
+    const instructions = await store.createPrompt("Readable task instructions", "hidden instructions body", "instructions", admin.user.id);
+    const feedback = await store.createPrompt("Hidden retry instructions", "hidden retry body", "instructions", admin.user.id);
+    await store.upsertIntegration({
+      id: "hidden-provider-id", name: "Hidden linked integration", provider: "copilot", enabled: true,
+      configJson: JSON.stringify({ token: "hidden integration credential" }), ownerUserId: admin.user.id,
+    });
+    const agent = await store.createAgent({
+      name: "Hidden agent", type: "coding", integrationId: "hidden-provider-id", enabled: true,
+      modelConfigJson: JSON.stringify({ model: "private-model" }),
+      systemPromptId: standing.id, instructionsPromptId: instructions.id,
+      feedbackInstructionsPromptId: feedback.id, ownerUserId: admin.user.id,
+    });
+    const project = await store.createProject({ name: "Scoped config", type: "coding", agentId: agent.id, ownerUserId: admin.user.id });
+    const other = await store.createProject({ name: "Other config", type: "coding", agentId: agent.id, ownerUserId: admin.user.id });
+    const read = (id: string): Promise<Response> => fetch(`${baseUrl}/api/admin/projects/${id}/effective-configuration`, {
+      headers: { authorization: `Bearer ${reader.token}` },
+    });
+    const projectRule = { permission: "project.read", resourceId: project.id } as const;
+    const agentRule = { permission: "agent.read", resourceId: agent.id } as const;
+    const integrationRule = { permission: "integration.read", resourceId: "hidden-provider-id" } as const;
+    const promptRule = { permission: "prompt.read", resourceId: instructions.id } as const;
+    const unavailable = { status: "unavailable" };
+    await store.setPolicyRules(policy.id, [projectRule]);
+
+    expect((await read(other.id)).status).toBe(403);
+    const projectOnly = await read(project.id);
+    expect(projectOnly.status).toBe(200);
+    const hidden = await projectOnly.text();
+    expect(JSON.parse(hidden)).toMatchObject({
+      effectiveConfiguration: {
+        agent: unavailable, provider: unavailable, model: unavailable,
+        standingRules: unavailable, taskInstructions: unavailable, retry: { instructions: unavailable },
+      },
+    });
+    for (const reference of [agent.id, agent.name, "hidden-provider-id", "copilot", "private-model", standing.id]) {
+      expect(hidden).not.toContain(reference);
+    }
+
+    await store.setPolicyRules(policy.id, [projectRule, agentRule, promptRule]);
+    expect(await (await read(project.id)).json()).toMatchObject({
+      effectiveConfiguration: {
+        agent: { value: { id: agent.id } }, provider: unavailable, model: unavailable,
+      },
+    });
+
+    await store.setPolicyRules(policy.id, [projectRule, agentRule, integrationRule, promptRule]);
+    const projected = await (await read(project.id)).text();
+    expect(JSON.parse(projected)).toMatchObject({
+      effectiveConfiguration: {
+        provider: { value: { provider: "copilot" } },
+        model: { status: "resolved", source: "agent", value: "private-model" },
+        standingRules: unavailable,
+        taskInstructions: { value: { id: instructions.id, label: instructions.label } },
+        retry: { instructions: unavailable },
+      },
+    });
+    for (const reference of [standing.id, standing.label, feedback.id, feedback.label, "hidden integration credential", "hidden instructions body"]) {
+      expect(projected).not.toContain(reference);
+    }
+    expect(connector).not.toHaveBeenCalled();
+    expect(decrypt).not.toHaveBeenCalled();
+  });
+
   it("keeps Gerrit preflight authenticated and permission-gated", async () => {
     const pluginManager = await restartWithPluginManager();
     const testConnection = vi.spyOn(pluginManager, "testConnectionConfig");

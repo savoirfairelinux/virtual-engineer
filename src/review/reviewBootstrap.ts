@@ -13,7 +13,9 @@ import { assertPromptRole } from "../utils/promptRole.js";
 import {
   resolveProviderOptions,
 } from "../agents/providerOptions.js";
-import { resolveReviewCodeTools, resolveReviewDepth, resolveReviewStrategy } from "../agents/reviewStrategy.js";
+import {
+  normalizeConfiguredModel, resolveAgentConfig, resolveReviewProjectConfig, selectReviewSystemPrompt,
+} from "../agents/projectAgentConfig.js";
 import { PluginManager } from "../plugins/pluginManager.js";
 import { ReviewOrchestrator } from "./reviewOrchestrator.js";
 import type { WorkspaceRunner } from "../interfaces.js";
@@ -24,7 +26,6 @@ import { buildTicketSourceLabel, parseIntegrationIdFromSourceLabel } from "../ut
 import { makeExternalChangeId } from "../interfaces.js";
 import { ProjectReconfigurationIncompatibleError } from "../domain/projectConfiguration.js";
 import { selectReviewRepository } from "../domain/reviewRepository.js";
-import { resolveAgentConfig } from "../state/stateStore.js";
 import { asOptionalString } from "../bootstrap/runtimeBuilder.js";
 import type {
   AgentAdapter,
@@ -272,47 +273,6 @@ export function getAgentTokenForReview(
 
 // ─── Per-project agent resolution ────────────────────────────────────────────
 
-function parseConfigRecord(json: string | null | undefined): Record<string, unknown> {
-  if (!json) return {};
-  const parsed: unknown = JSON.parse(json);
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Agent configuration must be a JSON object");
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function resolveReviewProjectConfig(
-  agent: import("../interfaces.js").AgentRecord,
-  project: ProjectRecord,
-): { project: ProjectRecord; reviewStrategy: ReviewStrategy; reviewDepth: ReviewDepth; reviewCodeTools: ReviewCodeTool[] } {
-  const agentConfig = parseConfigRecord(agent.modelConfigJson);
-  const reviewStrategy = resolveReviewStrategy(agentConfig);
-  // Agent-level only: a project override never changes the depth or the tools.
-  const reviewDepth = resolveReviewDepth(agentConfig);
-  const reviewCodeTools = resolveReviewCodeTools(agentConfig);
-  if (reviewStrategy === "ve_direct") return { project, reviewStrategy, reviewDepth, reviewCodeTools };
-
-  const override = parseConfigRecord(project.agentOverrideJson);
-  const providerOptions = {
-    ...resolveProviderOptions(agentConfig),
-    ...resolveProviderOptions(override),
-  };
-  delete providerOptions["reviewStrategy"];
-  delete providerOptions["reasoningEffort"];
-  delete override["model"];
-  delete override["systemPromptId"];
-  delete override["reviewStrategy"];
-  delete override["reasoningEffort"];
-  override["providerOptions"] = providerOptions;
-
-  return {
-    project: { ...project, agentOverrideJson: JSON.stringify(override) },
-    reviewStrategy,
-    reviewDepth,
-    reviewCodeTools,
-  };
-}
-
 /**
  * Resolve the adapter/model/token bound to a specific VE project, for use by
  * `ReviewOrchestrator.runReview()`. Returns `null` when the project has no
@@ -375,10 +335,8 @@ async function resolveReviewAgentForProject(
     }
     const resolvedModel = strategyConfig.reviewStrategy === "copilot_native"
       ? undefined
-      : resolved.model?.trim() || undefined;
-    const systemPromptId = strategyConfig.reviewStrategy === "copilot_native"
-      ? agent.systemPromptId
-      : resolved.systemPromptId;
+      : normalizeConfiguredModel(resolved.model);
+    const systemPromptId = selectReviewSystemPrompt(strategyConfig.reviewStrategy, agent.systemPromptId, resolved.systemPromptId);
     const [resolvedSystemPrompt, resolvedInstructionsPrompt] = await Promise.all([
       systemPromptId ? store.getPrompt(systemPromptId) : Promise.resolve(null),
       resolved.instructionsPromptId ? store.getPrompt(resolved.instructionsPromptId) : Promise.resolve(null),

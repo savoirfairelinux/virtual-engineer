@@ -6,9 +6,7 @@ import { dirname } from "path";
 import { getLogger } from "../logger.js";
 import { seedBuiltInPolicies } from "../admin/authorization/seedPolicies.js";
 import type {
-  AgentRecord,
   ProjectRecord,
-  ResolvedAgentConfig,
   StateStore,
 } from "../interfaces.js";
 import type { Task } from "../domain/tasks.js";
@@ -271,69 +269,4 @@ export class SqliteStateStore {
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export interface SqliteStateStore extends StateStore, ComposedStoreApi {}
 
-/**
- * Partial-merge of a project's `agentOverrideJson` over an agent's
- * `modelConfigJson`. Override semantics:
- * - keys *present* in the override (and not `null`) replace the agent value;
- * - absent keys or `null` values fall back to the agent.
- *
- * Prompts: project override `systemPromptId` / `instructionsPromptId` win when
- * non-null; otherwise the agent's prompt is used.
- *
- * You cannot use the override to clear a field that the agent has set.
- */
-export function resolveAgentConfig(agent: AgentRecord, project: ProjectRecord): ResolvedAgentConfig {
-  const agentCfg = parseConfigJson(agent.modelConfigJson);
-  const overrideCfg = project.agentOverrideJson ? parseConfigJson(project.agentOverrideJson) : {};
-
-  const merged: Record<string, unknown> = { ...agentCfg };
-  for (const [key, value] of Object.entries(overrideCfg)) {
-    if (value === null || value === undefined) continue;
-    merged[key] = value;
-  }
-
-  const overridePrompts = overrideCfg as { systemPromptId?: unknown; instructionsPromptId?: unknown; feedbackInstructionsPromptId?: unknown };
-  const sysOverride = typeof overridePrompts.systemPromptId === "string" ? overridePrompts.systemPromptId : null;
-  const insOverride = typeof overridePrompts.instructionsPromptId === "string" ? overridePrompts.instructionsPromptId : null;
-  const fbOverride = typeof overridePrompts.feedbackInstructionsPromptId === "string" ? overridePrompts.feedbackInstructionsPromptId : null;
-  const systemPromptId = (sysOverride ?? agent.systemPromptId)?.trim() || null;
-  const instructionsPromptId = (insOverride ?? agent.instructionsPromptId)?.trim() || null;
-  if (!systemPromptId) {
-    throw new Error(`Agent '${agent.id}' has no system prompt configured`);
-  }
-  if (!instructionsPromptId) {
-    throw new Error(`Agent '${agent.id}' has no instructions prompt configured`);
-  }
-
-  const known = new Set(["model", "apiKey", "sessionToken", "systemPromptId", "instructionsPromptId", "feedbackInstructionsPromptId"]);
-  const extra: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(merged)) {
-    if (!known.has(key)) extra[key] = value;
-  }
-
-  return {
-    model: typeof merged["model"] === "string" ? (merged["model"]) : undefined,
-    apiKey: typeof merged["apiKey"] === "string" ? (merged["apiKey"]) : undefined,
-    encryptedSessionToken: typeof merged["sessionToken"] === "string"
-      ? (merged["sessionToken"])
-      : undefined,
-    systemPromptId,
-    instructionsPromptId,
-    feedbackInstructionsPromptId:
-      (fbOverride ?? agent.feedbackInstructionsPromptId)?.trim() || null,
-    extra,
-  };
-}
-
-/** Safely parse a JSON string into a plain object; returns `{}` on invalid input. */
-function parseConfigJson(json: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(json);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
+export { resolveAgentConfig } from "../agents/projectAgentConfig.js";
