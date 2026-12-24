@@ -14,6 +14,7 @@ The `agent_execution` capability has eight engines: **Copilot** (`copilotAdapter
 
 ## Runtime wiring
 
+- `src/agents/projectAgentConfig.ts` owns pure project model and prompt selection, including native review override handling. Runtime assembly and the [effective configuration API](admin.md#effective-project-configuration) use the same selectors; the API does not resolve runtime credentials.
 - `src/bootstrap/runtimeBuilder.ts` discovers every active `agent_execution` adapter by integration id and returns the first as the shared runner default.
 - `src/index.ts` configures every discovered adapter with the shared `PromptStore` and `WorkspaceRunner` at startup and after integration hot-refresh. This is required when multiple active integrations use the same provider; project-bound execution still resolves its exact integration adapter through `PluginManager`, and review passes that adapter in `ReviewWorkspaceInput` so the sandbox runner cannot fall back to the process-wide default.
 - `computeCycleCost()` deduplicates `assistant.usage` events by provider call ID or content signature. Deep-review fallback signatures include both `stageId` and `attempt`, so repeated emissions within a stage attempt deduplicate while an identical usage event from a retry is counted separately.

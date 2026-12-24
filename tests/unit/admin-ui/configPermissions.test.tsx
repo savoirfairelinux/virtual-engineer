@@ -13,6 +13,7 @@ import type { ConfigSectionId } from "../../../src/admin/ui/views/ConfigView/con
 import type { ApiAgent, ApiIntegration, ApiMe, ApiProject, ApiPrompt } from "../../../src/admin/ui/types.js";
 import { api } from "../../../src/admin/ui/api.js";
 import { Icon } from "../../../src/admin/ui/components/Icon.js";
+import type { EffectiveProjectConfigurationResponse } from "../../../src/admin/effectiveProjectConfiguration.js";
 
 const integration: ApiIntegration = {
   id: "integration-1",
@@ -427,7 +428,7 @@ describe("Configuration PBAC", () => {
     expect(screen.getByRole("heading", { name: "Prompts" })).toBeDefined();
     const navigation = screen.getByRole("complementary", { name: "Configuration sections" });
     expect(within(navigation).getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual([
-      "Setup & workflow",
+      "Library",
     ]);
     expect(within(navigation).getByRole("button", { name: /Prompts/ })).toBeDefined();
     expect(within(navigation).queryByRole("button", { name: /Projects/ })).toBeNull();
@@ -475,6 +476,30 @@ describe("Configuration PBAC", () => {
     expect(screen.getByRole("button", { name: "Edit" })).toBeDefined();
     expect(screen.getByRole("switch", { name: "Project Scoped project enabled" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+  });
+
+  it("shows masked preview fields but no edit links to a scoped project reader", async () => {
+    const unavailable = { status: "unavailable" } as const;
+    const preview: EffectiveProjectConfigurationResponse = {
+      effectiveConfiguration: {
+        projectId: project.id, projectType: "coding", agent: unavailable, provider: unavailable,
+        model: unavailable, standingRules: unavailable, taskInstructions: unavailable, review: null,
+        retry: {
+          instructions: unavailable,
+          limits: { status: "resolved", source: "workflow_settings", value: { maxAgentCycles: 3, maxRetryAttempts: 5 } },
+          reactToCiFailures: { status: "resolved", source: "project", value: true },
+        },
+      },
+    };
+    vi.spyOn(api, "get").mockImplementation((path) => Promise.resolve(
+      path.endsWith("/effective-configuration") ? preview : { project },
+    ));
+    renderWithGrants(`#config/projects/${project.id}`, { "project.read": [project.id], "project.write": ["other-project"] });
+    const content = within(screen.getByRole("region", { name: "What will run" }));
+    expect(await content.findAllByText("Unavailable")).toHaveLength(6);
+    expect(screen.queryByText(agent.name)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
   });
 
   it("gates agent, prompt, and System mutations by exact permission", () => {

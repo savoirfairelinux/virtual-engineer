@@ -56,9 +56,19 @@ const CONFIG_GROUPS: ReadonlyArray<{
   sections: readonly ConfigSectionId[];
 }> = [
   {
-    id: "setup",
-    label: "Setup & workflow",
-    sections: ["integrations", "agents", "projects", "prompts"],
+    id: "projects",
+    label: "Project workflows",
+    sections: ["projects"],
+  },
+  {
+    id: "connections",
+    label: "Connections",
+    sections: ["integrations"],
+  },
+  {
+    id: "library",
+    label: "Library",
+    sections: ["agents", "prompts"],
   },
   {
     id: "runtime",

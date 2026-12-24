@@ -39,6 +39,7 @@ import {
 import { clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { normalizeAgentResult, getModifiedFileCount } from "../agents/agentEventTypes.js";
 import { resolveProviderOptions } from "../agents/providerOptions.js";
+import { normalizeConfiguredModel } from "../agents/projectAgentConfig.js";
 import { getProviderDescriptor } from "../plugins/registry.js";
 import { normalizeGitIdentityValue, type GitCommitIdentity, type VcsConnector } from "../vcs/vcsConnector.js";
 import { VcsConnectorFactory } from "../vcs/vcsFactory.js";
@@ -862,7 +863,7 @@ export class Orchestrator {
         await this.handleFatalError(task, err);
         return;
       }
-      const resolvedCopilotModel = projectAgentRuntime.config.model?.trim() || undefined;
+      const resolvedCopilotModel = normalizeConfiguredModel(projectAgentRuntime.config.model);
       const providerOptions = resolveProviderOptions(projectAgentRuntime.config.extra);
       if (!resolvedCopilotModel) {
         log.warn(

@@ -41,6 +41,10 @@ function gerritIntegration(id: string, name: string): ApiIntegration {
   };
 }
 
+function chooseCoding(): void {
+  fireEvent.change(screen.getByRole("combobox", { name: /^Type/ }), { target: { value: "coding" } });
+}
+
 describe("ProjectFormModal repository integration resolution", () => {
   beforeEach(() => {
     sessionStorage.clear();
@@ -110,6 +114,7 @@ describe("ProjectFormModal repository integration resolution", () => {
           onSaved={vi.fn()}
         />,
       );
+      chooseCoding();
       fireEvent.change(screen.getByRole("combobox", { name: /^Agent/ }), { target: { value: codingAgent.id } });
 
       expect(screen.getByText("Additional Skills")).toBeTruthy();
@@ -366,6 +371,7 @@ describe("ProjectFormModal repository integration resolution", () => {
       />,
     );
 
+    chooseCoding();
     const cloneUrl = screen.getByLabelText(/Clone URL/);
     fireEvent.change(cloneUrl, { target: { value: "https://gerrit.example.com/platform/runtime.git" } });
     fireEvent.blur(cloneUrl);
@@ -419,6 +425,7 @@ describe("ProjectFormModal repository integration resolution", () => {
       />,
     );
 
+    chooseCoding();
     const cloneUrl = screen.getByLabelText(/Clone URL/);
     fireEvent.change(cloneUrl, { target: { value: "https://gerrit.example.com/platform/runtime.git" } });
     fireEvent.blur(cloneUrl);
@@ -454,11 +461,12 @@ describe("ProjectFormModal repository integration resolution", () => {
       />,
     );
 
+    chooseCoding();
     const cloneUrl = screen.getByLabelText(/Clone URL/);
     fireEvent.change(cloneUrl, { target: { value: "https://gerrit.example.com/platform/runtime.git" } });
     fireEvent.blur(cloneUrl);
 
-    expect(await screen.findByText("Match found in disabled integration Primary Gerrit; select it explicitly to continue")).toBeTruthy();
+    expect(await screen.findByText("Match found in disabled integration Primary Gerrit; enable it before selecting it")).toBeTruthy();
     expect(screen.getByLabelText(/VCS Integration/)).toHaveProperty("value", "");
   });
 
@@ -1309,6 +1317,8 @@ describe("ProjectFormModal repository integration resolution", () => {
         status: 502, headers: { "content-type": "application/json" },
       })));
       render(<ProjectFormModal agents={[codingAgent]} integrations={[ticketingIntegration("t1"), ticketingIntegration("t2")]} onClose={vi.fn()} onSaved={vi.fn()} />);
+      chooseCoding();
+      fireEvent.click(screen.getByText("Advanced ticket workflow"));
 
       expect(screen.queryByText("Ticket Project Key")).toBeNull();
       expect(screen.queryByText("Ticket URL in Commits")).toBeNull();
@@ -1343,6 +1353,7 @@ describe("ProjectFormModal repository integration resolution", () => {
         onSaved={vi.fn()}
       />);
 
+      chooseCoding();
       expect(screen.queryByText("Repository Key")).toBeNull();
       expect(screen.queryByText("Target Branch")).toBeNull();
       expect(screen.queryByText("Custom Gerrit Topic")).toBeNull();
@@ -1396,6 +1407,8 @@ describe("ProjectFormModal repository integration resolution", () => {
         { ...codingAgent, id: "claude-agent", integrationId: "claude-1" },
       ];
       render(<ProjectFormModal agents={agents} integrations={integrations} onClose={vi.fn()} onSaved={vi.fn()} />);
+      chooseCoding();
+      fireEvent.click(screen.getByText("Advanced project settings"));
       const agent = screen.getByRole("combobox", { name: /^Agent/ });
 
       expect(screen.queryByText("Additional Skills")).toBeNull();
@@ -1448,6 +1461,8 @@ describe("ProjectFormModal repository integration resolution", () => {
       const gerrit = gerritIntegration("gerrit-1", "Gerrit");
       const gitlab: ApiIntegration = { ...gerrit, id: "gitlab-1", name: "GitLab", provider: "gitlab" };
       render(<ProjectFormModal agents={[codingAgent]} integrations={[gerrit, gitlab]} onClose={vi.fn()} onSaved={vi.fn()} />);
+      chooseCoding();
+      fireEvent.click(screen.getByText("Advanced ticket workflow"));
       const vcs = screen.getByLabelText(/VCS Integration/);
       fireEvent.change(vcs, { target: { value: gerrit.id } });
       fireEvent.change(screen.getByLabelText("Custom Gerrit Topic"), { target: { value: "topic" } });
@@ -1458,7 +1473,7 @@ describe("ProjectFormModal repository integration resolution", () => {
       fireEvent.change(screen.getByLabelText("Custom Gerrit Topic"), { target: { value: "again" } });
       fireEvent.click(screen.getByRole("button", { name: "Add repository" }));
       const firstCard = screen.getByText("Repository #1").parentElement?.parentElement;
-      fireEvent.click(within(firstCard!).getByRole("button", { name: "" }));
+      fireEvent.click(within(firstCard!).getByRole("button", { name: "Remove repository 1" }));
       expect(screen.queryByText("Custom Gerrit Topic")).toBeNull();
     });
   });

@@ -825,6 +825,27 @@ body.ve-drawer-open .app {
 .detail-val { color: var(--text-dim); flex: 1; min-width: 0; word-break: break-all; }
 .detail-val.mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--text); }
 
+.project-setting-edit {
+  align-self: flex-start;
+  margin: 8px 12px;
+  text-decoration: none;
+}
+
+.project-effective-preview,
+.project-advanced-settings { grid-column: 1 / -1; }
+
+.project-effective-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.project-effective-preview h2 { font-size: 16px; margin: 0; }
+.project-effective-preview p { color: var(--text-dim); margin: 0; }
+.project-effective-preview .btn { align-self: flex-start; }
+.project-advanced-settings summary { cursor: pointer; font-weight: 600; }
+.project-advanced-settings[open] summary { margin-bottom: 10px; }
+
 .project-statistics {
   grid-column: 1 / -1;
   display: flex;

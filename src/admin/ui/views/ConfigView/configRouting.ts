@@ -1,3 +1,5 @@
+import { parseProjectSettingFocus, type ProjectSettingFocus } from "./projectSettingFocus.ts";
+
 export const CONFIG_SECTIONS = [
   "overview",
   "integrations",
@@ -26,7 +28,9 @@ export type ConfigRoute =
   | { section: ConfigSectionId; mode: "list" }
   | { section: "exports"; mode: "analytics" | "audit" }
   | { section: ConfigEntitySection; mode: "create" }
-  | { section: ConfigStandardEntitySection; mode: "detail" | "edit"; id: string }
+  | { section: ConfigStandardEntitySection; mode: "detail"; id: string }
+  | { section: Exclude<ConfigStandardEntitySection, "projects">; mode: "edit"; id: string }
+  | { section: "projects"; mode: "edit"; id: string; focus?: ProjectSettingFocus }
   | { section: "projects"; mode: "statistics"; id: string }
   | { section: "prompts"; mode: "copy"; id: string }
   | { section: "users"; mode: "password" | "link"; id: string }
@@ -97,8 +101,14 @@ export function parseConfigHash(hash: string): ConfigRoute {
   if (rawSection === "prompts" && segments[3] === "copy") {
     return { section: "prompts", mode: "copy", id };
   }
-  if (segments[3] === "edit") {
-    return { section: rawSection as ConfigStandardEntitySection, mode: "edit", id };
+  if (rawSection === "projects") {
+    const suffix = segments[3] ?? "";
+    if (suffix === "edit" || suffix.startsWith("edit?")) {
+      const focus = parseProjectSettingFocus(suffix.slice("edit?".length));
+      return { section: rawSection, mode: "edit", id, ...(focus ? { focus } : {}) };
+    }
+  } else if (segments[3] === "edit") {
+    return { section: rawSection as Exclude<ConfigStandardEntitySection, "projects">, mode: "edit", id };
   }
   if (rawSection === "users" && (segments[3] === "password" || segments[3] === "link")) {
     return { section: "users", mode: segments[3], id };
@@ -118,5 +128,8 @@ export function formatConfigHash(route: ConfigRoute): string {
   const itemRoot = `${root}/${encodeURIComponent(route.id)}`;
   if (route.mode === "detail") return itemRoot;
   if (route.mode === "statistics") return `${itemRoot}/statistics`;
+  if (route.section === "projects" && route.mode === "edit" && route.focus) {
+    return `${itemRoot}/edit?focus=${route.focus}`;
+  }
   return `${itemRoot}/${route.mode}`;
 }

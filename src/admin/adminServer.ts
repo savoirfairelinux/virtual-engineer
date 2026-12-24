@@ -12,6 +12,7 @@ import type { PluginManager } from "../plugins/pluginManager.js";
 import type { ProviderAuthService } from "../agents/providerAuthService.js";
 import { type AgentsRouteStore, registerAgentRoutes } from "./adminAgentsRoutes.js";
 import { type ProjectsRouteDeps, type ProjectsRouteStore, registerProjectRoutes } from "./adminProjectsRoutes.js";
+import { registerEffectiveProjectConfigurationRoutes } from "./adminEffectiveProjectConfigurationRoutes.js";
 import {
   handleWebhookRequest,
   isWebhookPath,
@@ -641,6 +642,11 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     stateStore: dependencies.stateStore,
     projectStore: dependencies.projectStore,
     concurrency: dependencies.concurrency,
+  });
+  registerEffectiveProjectConfigurationRoutes(router, {
+    projectStore: dependencies.projectStore,
+    integrationStore: dependencies.integrationStore,
+    workflowLimits: dependencies.config,
   });
   registerConcurrencyRoutes(router, {
     concurrency: dependencies.concurrency,
