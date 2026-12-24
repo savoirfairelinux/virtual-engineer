@@ -13,6 +13,7 @@ import { ConfigPageSurface } from "./ConfigPageSurface.tsx";
 import { ProjectDrawer } from "./ConfigDrawers.tsx";
 import { ProjectStatisticsView } from "./ProjectStatisticsView.tsx";
 import { projectListConfig } from "./configListConfigs.ts";
+import { buildDuplicateProjectDraft, type DuplicateProjectDraft } from "./projectSetupDraft.ts";
 import { EMPTY_LIST_FILTER, applyListFilter } from "./listFilters.ts";
 import { FieldSelect, Modal } from "../../components/Modal.tsx";
 import type { ApiAgent, ApiIntegration, ApiMe, ApiProject, ApiProjectDetail } from "../../types.ts";
@@ -40,6 +41,7 @@ export function ProjectsSection({
   const listConfig = useMemo(() => projectListConfig(projects, agents), [projects, agents]);
   const visibleProjects = useMemo(() => applyListFilter(projects, listFilter, listConfig), [projects, listFilter, listConfig]);
   const detailId = route.section === "projects" && route.mode === "detail" ? route.id : null;
+  const copyId = route.section === "projects" && route.mode === "copy" ? route.id : null;
   const editingId = route.section === "projects" && route.mode === "edit" ? route.id : null;
   const statisticsId = route.section === "projects" && route.mode === "statistics" ? route.id : null;
   const listedDetail = detailId ? projects.find((project) => project.id === detailId) : undefined;
@@ -67,16 +69,17 @@ export function ProjectsSection({
   const [failedDetailId, setFailedDetailId] = useState<string | null>(null);
   const detailItem = listedDetail ?? (projectDetail?.id === detailId ? projectDetail : undefined);
   const detailUpdatedAt = listedDetail?.updatedAt;
+  const lookupId = detailId ?? copyId;
   useEffect(() => {
     setProjectDetail(null);
     setFailedDetailId(null);
-    if (!detailId) return;
+    if (!lookupId) return;
     let cancelled = false;
-    void api.get<{ project: ApiProjectDetail }>(`/api/admin/projects/${detailId}`)
+    void api.get<{ project: ApiProjectDetail }>(`/api/admin/projects/${encodeURIComponent(lookupId)}`)
       .then(({ project }) => { if (!cancelled) setProjectDetail(project); })
-      .catch(() => { if (!cancelled) setFailedDetailId(detailId); });
+      .catch(() => { if (!cancelled) setFailedDetailId(lookupId); });
     return () => { cancelled = true; };
-  }, [detailId, detailUpdatedAt]);
+  }, [lookupId, detailUpdatedAt]);
 
   async function toggleEnabled(id: string, enabled: boolean) {
     setBusy(id);
@@ -147,6 +150,9 @@ export function ProjectsSection({
           item={detailItem}
           detail={projectDetail?.id === detailItem.id ? projectDetail : null}
           onClose={() => navigate({ section: "projects", mode: "list" })}
+          {...(can("project.create") && can("project.read", detailItem.id, detailItem.ownerUserId ?? null)
+            ? { onDuplicate: () => navigate({ section: "projects", mode: "copy", id: detailItem.id }) }
+            : {})}
           {...(can("project.owner", detailItem.id, detailItem.ownerUserId ?? null)
             ? { onAccess: () => setAccessProject(detailItem) }
             : {})}
@@ -161,6 +167,21 @@ export function ProjectsSection({
         />
       </>
     );
+  }
+
+  if (copyId !== null) {
+    const source = projectDetail?.id === copyId ? projectDetail : null;
+    if (failedDetailId === copyId || (source && !can("project.read", source.id, source.ownerUserId ?? null))) {
+      return <ProjectMissing onBack={() => navigate({ section: "projects", mode: "list" })} />;
+    }
+    if (!source) return <div role="status" className="placeholder config-page-loading">Loading project…</div>;
+    return <ProjectSetup
+      key={copyId}
+      duplicate={buildDuplicateProjectDraft(source, agents.filter((agent) => can("agent.read", agent.id, agent.ownerUserId ?? null)))}
+      agents={agents} integrations={integrations} plugins={plugins} prompts={prompts}
+      onClose={() => navigate({ section: "projects", mode: "detail", id: copyId })}
+      onSaved={handleSaved} onDraftChange={() => setDirty(true)} onRefresh={onRefresh}
+    />;
   }
 
   if (route.mode === "create") {
@@ -297,12 +318,13 @@ type DependencySetup =
   | { readonly kind: "connection"; readonly capability: SetupCapability; readonly select: (integration: ApiIntegration) => void };
 
 type ProjectSetupProps = Pick<ConfigSectionProps, "agents" | "integrations" | "plugins" | "prompts" | "onRefresh"> & {
+  readonly duplicate?: DuplicateProjectDraft | undefined;
   readonly onClose: () => void;
   readonly onSaved: (project?: ApiProjectDetail) => void;
   readonly onDraftChange: () => void;
 };
 
-function ProjectSetup({ agents, integrations, plugins, prompts, onClose, onSaved, onDraftChange, onRefresh }: ProjectSetupProps): JSX.Element {
+function ProjectSetup({ agents, integrations, plugins, prompts, duplicate, onClose, onSaved, onDraftChange, onRefresh }: ProjectSetupProps): JSX.Element {
   const { can, user } = useCurrentUser();
   const [dependency, setDependency] = useState<DependencySetup | null>(null);
   const [newAgents, setNewAgents] = useState<readonly ApiAgent[]>([]);
@@ -334,6 +356,7 @@ function ProjectSetup({ agents, integrations, plugins, prompts, onClose, onSaved
   return <>
     <div hidden={dependency !== null}>
       <ProjectFormModal
+        duplicate={duplicate}
         agents={availableAgents} integrations={availableIntegrations} onClose={onClose}
         onSaved={onSaved} onDraftChange={onDraftChange}
         {...(canCreateAgent ? { onCreateAgent: (purpose, select) => setDependency({ kind: "agent", purpose, select }) } : {})}

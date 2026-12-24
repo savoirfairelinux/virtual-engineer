@@ -368,6 +368,8 @@ The Overview activity feed opens the selected task rather than just the Tasks ta
 
 Project forms offer enabled agents of the matching workflow type and keep an unavailable current binding visible but unselectable. Missing setup actions respect both Configuration read permissions and the dirty-form navigation guard. Changing the agent asks before clearing additional skill sources from the draft. When a save receives `ACTIVE_TASKS_CONFIRMATION_REQUIRED`, it retries with the task IDs from the latest accepted prompt; cancel leaves the draft unsaved. Project details distinguish coding ticket polling from review intake rather than implying paused projects stop tasks already in progress. See the [project configuration guide](../../../docs/guides/configure-project.md).
 
+Project creation offers coding and review starters in guided setup. The project detail's **Duplicate project** action (`#config/projects/:id/copy`) uses scoped source read access and project create permission, reuses the guided draft and preview, and posts `enabled: false` only after confirmation. Scope is selected again; no credentials, grants, scripts, or private overrides are carried over. Both flows use the existing project APIs.
+
 ### Centralized exports
 
 The export catalog spans the full available content width. Analytics keeps its bottom actions visually unseparated from the filters (no footer divider). Audit places its date pair in a dedicated second row below the four selectors; start/end share that row on desktop and stack on screens up to 600px.
