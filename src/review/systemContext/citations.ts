@@ -21,7 +21,7 @@ interface CitedRepo {
 
 /**
  * Files cited by a review, read from the workspace before it is destroyed. A `null` entry
- * records a cited file that does not exist in the checkout.
+ * records a cited file that could not be read; an absent entry was not checked.
  */
 export interface CitationSources {
   repos: CitedRepo[];
@@ -104,7 +104,7 @@ export async function loadCitationSources(texts: readonly string[], map: SystemM
 
 function citationResolves(citation: SystemCitation, lines: readonly string[]): boolean {
   const count = lines.at(-1) === "" ? lines.length - 1 : lines.length;
-  return citation.start <= count;
+  return citation.end <= count;
 }
 
 function renderExcerpt(citation: SystemCitation, lines: readonly string[], repo: CitedRepo | undefined): string {
@@ -121,10 +121,8 @@ function renderExcerpt(citation: SystemCitation, lines: readonly string[], repo:
 }
 
 /**
- * Check every system citation in the comments against the files read from the workspace. A
- * comment whose citations all point to missing files or lines is dropped: its cross-repository
- * claim has no basis in the checked-out system. Other comments get excerpts of the cited code
- * so that reviewers can check the claim without opening the other repositories.
+ * Drop a comment only if all of its citations were checked and failed. Annotate comments
+ * with verified excerpts so reviewers can check the claim without opening other repositories.
  */
 export function verifySystemCitations(comments: readonly InlineReviewComment[], sources: CitationSources): CitationVerification {
   const keys = sources.repos.map((repo) => repo.key);
@@ -134,29 +132,28 @@ export function verifySystemCitations(comments: readonly InlineReviewComment[], 
   let broken = 0;
   let annotated = 0;
   for (const comment of comments) {
-    const citations = findSystemCitations(comment.message, keys)
-      .filter((citation) => sources.files.has(sourceKey(citation.repo, citation.path)));
-    if (citations.length === 0) {
-      kept.push(comment);
-      continue;
-    }
-    const valid = citations.filter((citation) => {
+    const citations = findSystemCitations(comment.message, keys);
+    const valid: Array<{ citation: SystemCitation; lines: string[] }> = [];
+    let failed = 0;
+    for (const citation of citations) {
       const lines = sources.files.get(sourceKey(citation.repo, citation.path));
-      return lines !== null && lines !== undefined && citationResolves(citation, lines);
-    });
+      if (lines === undefined) continue;
+      if (lines !== null && citationResolves(citation, lines)) valid.push({ citation, lines });
+      else failed += 1;
+    }
     verified += valid.length;
-    broken += citations.length - valid.length;
+    broken += failed;
     if (valid.length === 0) {
-      dropped.push(comment);
+      if (failed > 0 && failed === citations.length) dropped.push(comment);
+      else kept.push(comment);
       continue;
     }
     const seen = new Set<string>();
     const excerpts: string[] = [];
-    for (const citation of valid) {
+    for (const { citation, lines } of valid) {
       const id = `${sourceKey(citation.repo, citation.path)}:${citation.start}`;
       if (seen.has(id)) continue;
       seen.add(id);
-      const lines = sources.files.get(sourceKey(citation.repo, citation.path)) ?? [];
       excerpts.push(renderExcerpt(citation, lines, sources.repos.find((repo) => repo.key === citation.repo)));
       if (excerpts.length >= MAX_EXCERPTS_PER_COMMENT) break;
     }

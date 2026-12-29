@@ -313,6 +313,7 @@ export function RepositoryKeysField({
   value,
   onChange,
   required,
+  allowManualKeys = false,
 }: {
   label: string;
   hint?: string;
@@ -321,6 +322,7 @@ export function RepositoryKeysField({
   value: string[];
   onChange: (nextValue: string[]) => void;
   required?: boolean;
+  allowManualKeys?: boolean;
 }) {
   const { repositories, loading } = useRepositoryOptions(integrationId, integrations);
   const [search, setSearch] = useState("");
@@ -342,19 +344,24 @@ export function RepositoryKeysField({
   }, [open]);
 
   useEffect(() => {
-    if (repositories.length > 0) {
+    if (!allowManualKeys && repositories.length > 0) {
       const next = value.filter((key) => repositories.some((repo) => repo.key === key));
       if (next.length !== value.length) onChange(next);
     }
-  }, [onChange, repositories, value]);
+  }, [allowManualKeys, onChange, repositories, value]);
 
-  const normalizedSearch = search.trim().toLowerCase();
+  const options = allowManualKeys
+    ? [...repositories, ...value.filter((key) => !repositories.some((repo) => repo.key === key)).map((key) => ({ key, name: key }))]
+    : repositories;
+  const manualKey = search.trim();
+  const canAddManualKey = allowManualKeys && manualKey !== "" && !options.some((repo) => repo.key === manualKey);
+  const normalizedSearch = manualKey.toLowerCase();
   const filteredRepositories = normalizedSearch.length > 0
-    ? repositories.filter((repo) => {
+    ? options.filter((repo) => {
       const label = repositoryLabel(repo).toLowerCase();
       return repo.key.toLowerCase().includes(normalizedSearch) || label.includes(normalizedSearch);
     })
-    : repositories;
+    : options;
 
   const filteredKeys = filteredRepositories.map((repo) => repo.key);
   const selectedFilteredCount = filteredKeys.filter((key) => value.includes(key)).length;
@@ -372,7 +379,7 @@ export function RepositoryKeysField({
 
   return (
     <Field label={label} required={required} hint={hint ?? (repositories.length > 0 ? `${value.length} of ${repositories.length} selected` : "Enter repository keys manually if discovery is unavailable")}>
-      {repositories.length > 0 ? (
+      {allowManualKeys || repositories.length > 0 ? (
         <div ref={containerRef} style={{ position: "relative" }}>
           <button
             type="button"
@@ -445,11 +452,16 @@ export function RepositoryKeysField({
                 <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {repositoryLabel(repo)}
                 </span>
-                <span className="mono" style={{ fontSize: "10px", color: "var(--text-faint)", flexShrink: 0 }}>{repo.key}</span>
+                {(!allowManualKeys || repo.name !== repo.key) && <span className="mono" style={{ fontSize: "10px", color: "var(--text-faint)", flexShrink: 0 }}>{repo.key}</span>}
               </label>
             );
             })}
-            {filteredRepositories.length === 0 && (
+            {canAddManualKey && (
+              <button type="button" className="btn ghost" onClick={() => onChange([...value, manualKey])} disabled={loading}>
+                {`Add repository key "${manualKey}"`}
+              </button>
+            )}
+            {filteredRepositories.length === 0 && !canAddManualKey && (
               <div style={{ padding: "8px 6px", color: "var(--text-faint)", fontSize: "12px" }}>
                 No repositories match this search.
               </div>

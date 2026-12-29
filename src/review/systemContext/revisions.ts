@@ -170,14 +170,10 @@ export function movedSubmodules(files: ReadonlyArray<{ path: string; patch: stri
   return moved;
 }
 
-/**
- * Read the pins declared in the checkouts. `repos` are the reviewed repository first, then the
- * other members; only pins designating another member are kept.
- */
-export async function readRevisionPins(input: {
+/** Read the reviewed repository's direct gitlinks before moving any members. */
+export async function readSubmodulePins(input: {
   handle: WorkspaceHandle;
   reviewed: string;
-  targetBranch: string;
   repos: ReadonlyArray<{ key: string; dir: string }>;
   changedFiles: ReadonlyArray<{ path: string; patch: string }>;
   execGit?: ExecGit | undefined;
@@ -206,6 +202,18 @@ export async function readRevisionPins(input: {
     }
   }
 
+  return pins;
+}
+
+/** Read manifest and recipe pins in the resulting checkouts and rank all pins together. */
+export async function readRevisionPins(input: {
+  reviewed: string;
+  targetBranch: string;
+  repos: ReadonlyArray<{ key: string; dir: string }>;
+  submodulePins: readonly RevisionPin[];
+}): Promise<RevisionPin[]> {
+  const keys = input.repos.map((repo) => repo.key);
+  const pins = [...input.submodulePins];
   for (const repo of input.repos) {
     const files = await listTextFiles(repo.dir);
     const manifests = relevantManifests(files.filter((path) => path.endsWith(".xml")), input.targetBranch);

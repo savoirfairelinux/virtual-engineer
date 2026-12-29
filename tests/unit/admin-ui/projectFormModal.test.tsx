@@ -1196,7 +1196,7 @@ describe("ProjectFormModal repository integration resolution", () => {
     expect(screen.getByLabelText("Reviewer assignment")).toHaveProperty("value", "automatic");
   });
 
-  it("hydrates, edits, and submits the review branch list for review projects", async () => {
+  it("saves review branches and preserves manual system context keys alongside discovery", async () => {
     const reviewAgent: ApiAgent = { ...codingAgent, id: "review-agent-1", name: "Review agent", type: "review" };
     const reviewIntegration: ApiIntegration = {
       id: "gerrit-review",
@@ -1232,7 +1232,7 @@ describe("ProjectFormModal repository integration resolution", () => {
             repos: ["platform/api"],
             assignmentMode: "manual",
             branches: ["main"],
-            systemContext: { enabled: true, include: ["tools/ci"], exclude: [] },
+            systemContext: { enabled: true, include: ["tools/ci", "custom/existing"], exclude: ["custom/excluded"] },
           },
         }}
         onClose={vi.fn()}
@@ -1244,11 +1244,22 @@ describe("ProjectFormModal repository integration resolution", () => {
     expect(branches).toHaveProperty("value", "main");
     fireEvent.change(branches, { target: { value: "main, python, " } });
     expect(branches).toHaveProperty("value", "main, python, ");
+    for (const [label, key] of [["Also include", "other/needed"], ["Exclude", "other/unrelated"]] as const) {
+      const field = within(screen.getByText(label).parentElement!);
+      fireEvent.click(field.getByRole("button"));
+      fireEvent.change(field.getByPlaceholderText("Search repositories by name or key"), { target: { value: key } });
+      fireEvent.click(field.getByRole("button", { name: `Add repository key "${key}"` }));
+      expect(field.getByRole("checkbox", { name: key })).toHaveProperty("checked", true);
+    }
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => expect(savedReviewConfig).toBeDefined());
     expect(savedReviewConfig?.["branches"]).toEqual(["main", "python"]);
-    expect(savedReviewConfig?.["systemContext"]).toEqual({ enabled: true, include: ["tools/ci"], exclude: [] });
+    expect(savedReviewConfig?.["systemContext"]).toEqual({
+      enabled: true,
+      include: ["tools/ci", "custom/existing", "other/needed"],
+      exclude: ["custom/excluded", "other/unrelated"],
+    });
   });
 
   describe("dependent fields", () => {

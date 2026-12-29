@@ -992,7 +992,8 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
                       integrations={integrations}
                       value={systemContextInclude}
                       onChange={setSystemContextInclude}
-                      hint="Optional. Repositories outside the reviewed repository's namespace that belong to the system."
+                      allowManualKeys
+                      hint="Optional. Repositories outside the reviewed repository's namespace. Enter a key if it isn't listed."
                     />
                     <RepositoryKeysField
                       label="Exclude"
@@ -1000,7 +1001,8 @@ export function ProjectFormModal({ agents, integrations, project, onClose, onSav
                       integrations={integrations}
                       value={systemContextExclude}
                       onChange={setSystemContextExclude}
-                      hint="Optional. Discovered repositories that are not part of the system."
+                      allowManualKeys
+                      hint="Optional. Repositories that are not part of the system. Enter a key if it isn't listed."
                     />
                   </>
                 )}

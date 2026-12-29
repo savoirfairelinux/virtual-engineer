@@ -83,12 +83,23 @@ describe("verifySystemCitations", () => {
 
   it("keeps a comment that has at least one valid citation", async () => {
     const dir = await workspace({ "ve-review-context/seapath/vm_manager/setup.py": "a\nb\nc\n" });
-    const comments = [comment("seapath/vm_manager/setup.py:2-3 vs seapath/vm_manager/setup.py:99")];
+    const comments = [comment("seapath/vm_manager/setup.py:2-99 vs seapath/vm_manager/setup.py:2-3")];
     const checked = verifySystemCitations(comments, await loadCitationSources([comments[0]!.message], map, dir));
 
     expect(checked.dropped).toEqual([]);
     expect(checked).toMatchObject({ verified: 1, broken: 1, annotated: 1 });
     expect(checked.comments[0]?.message).toContain("seapath/vm_manager/setup.py:2-3 @ 963dbff01234\n```\n2  b\n3  c\n```");
+  });
+
+  it("counts broken citations without dropping comments that also cite an unchecked file", async () => {
+    const dir = await workspace({ "ve-review-context/seapath/vm_manager/setup.py": "a\nb\nc\n" });
+    const finding = comment("See seapath/vm_manager/missing.py:1 and seapath/vm_manager/setup.py:2.");
+    const otherCitations = Array.from({ length: 39 }, (_, i) => `seapath/vm_manager/other${i}.py:1`);
+    const sources = await loadCitationSources(["seapath/vm_manager/missing.py:1", ...otherCitations, finding.message], map, dir);
+
+    expect(verifySystemCitations([finding], sources)).toEqual({
+      comments: [finding], dropped: [], verified: 0, broken: 1, annotated: 0,
+    });
   });
 
   it("finds citations right after an escaped newline once the messages are decoded", async () => {

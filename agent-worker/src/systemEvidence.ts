@@ -271,10 +271,10 @@ export function peers(input: {
   const levels = cuts.map((cut, depth) => ({
     prefix: symbol.slice(0, cut + 1),
     minimum: 2 + depth,
-    pattern: new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(symbol.slice(0, cut + 1))}[A-Za-z0-9_]+(?![A-Za-z0-9_])`, 'g'),
+    pattern: new RegExp(`(?<![\\w.-])${escapeRegExp(symbol.slice(0, cut + 1))}[\\w.-]*\\w`, 'g'),
     gaps: [] as { where: string; repo: string; names: string[] }[],
   }));
-  const self = termPattern(symbol);
+  const self = new RegExp(`(?<![\\w.-])${escapeRegExp(symbol)}(?![.-]*\\w)`);
   const present: string[] = [];
   for (const { repo, files } of input.files) {
     for (const path of files) {

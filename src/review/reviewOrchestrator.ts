@@ -843,11 +843,15 @@ export class ReviewOrchestrator {
       // may be shared across several projects (one per review integration), so the
       // per-project agent must be resolved here — per task — rather than once when
       // the orchestrator was built. A missing runtime is fatal for this task.
+      const { name: engine } = projectAgentRuntime.adapter;
+      if (reviewConfig.systemContext?.enabled === true && (engine === "aider" || engine === "goose")) {
+        throw new Error(`${engine} cannot read system context files; choose a review engine with file-read tools or disable system context`);
+      }
       const reviewInstructions = projectAgentRuntime.instructionsPrompt;
       const reviewSystemPrompt = buildReviewSystemPrompt(
         projectAgentRuntime.systemPrompt,
         this.deps.reviewProvider.kind,
-        projectAgentRuntime.adapter.name,
+        engine,
       );
 
       const { cloneUrl, sshKeyPath, sshAgentPubKeyPath, sshKnownHostsPath } = this.deps.buildCloneTarget(details);

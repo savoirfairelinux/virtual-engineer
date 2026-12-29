@@ -98,6 +98,16 @@ describe("system evidence tools", () => {
     expect(out).toContain("- branches (2): `main`, `ci-integration`");
     expect(out).toContain("- pin: `s/vm_manager` at `963dbff04c35`");
   });
+
+  it.each(["-", "."])("counts complete peer names separated by %s", (separator) => {
+    const siblings = ["one", "two", "three"].map((suffix) => ["prefix", "old", suffix].join(separator));
+    const symbol = ["prefix", "new", "option"].join(separator);
+    siblings.push(`${symbol}${separator}extra`);
+    const { root, index, files } = system({ "options.txt": siblings.map((name) => `${name}.`).join("\n") });
+
+    expect(peers({ workspaceRoot: root, index, files, symbol }))
+      .toContain(`- options.txt (s/ansible): 4: ${siblings.sort().join(", ")}`);
+  });
 });
 
 describe("system evidence MCP wiring", () => {

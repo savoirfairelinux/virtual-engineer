@@ -11,6 +11,7 @@ import {
   parseGitmodules,
   parseManifestPins,
   readRevisionPins,
+  readSubmodulePins,
   relevantManifests,
   type ExecGit,
   type RevisionPin,
@@ -142,19 +143,20 @@ describe("readRevisionPins", () => {
       "ve-review-context/s/meta-seapath/vm.bb": `SRC_URI = "git://github.com/seapath/vm_manager.git;branch=main"\nSRCREV = "${PIN}"\n`,
     });
     const { execGit } = fakeGit();
-    const pins = await readRevisionPins({
+    const repos = [
+      { key: "s/ansible", dir: root },
+      { key: "s/repo-manifest", dir: join(root, "ve-review-context/s/repo-manifest") },
+      { key: "s/meta-seapath", dir: join(root, "ve-review-context/s/meta-seapath") },
+      { key: "s/vm_manager", dir: join(root, "ve-review-context/s/vm_manager") },
+    ];
+    const submodulePins = await readSubmodulePins({
       handle,
       reviewed: "s/ansible",
-      targetBranch: "kirkstone",
-      repos: [
-        { key: "s/ansible", dir: root },
-        { key: "s/repo-manifest", dir: join(root, "ve-review-context/s/repo-manifest") },
-        { key: "s/meta-seapath", dir: join(root, "ve-review-context/s/meta-seapath") },
-        { key: "s/vm_manager", dir: join(root, "ve-review-context/s/vm_manager") },
-      ],
+      repos,
       changedFiles: [{ path: "files/vm_manager", patch: `-Subproject commit ${OLD}\n+Subproject commit ${PIN}` }],
       execGit,
     });
+    const pins = await readRevisionPins({ reviewed: "s/ansible", targetBranch: "kirkstone", repos, submodulePins });
     expect(pins.map((pin) => [pin.kind, pin.repo, pin.revision, pin.by, pin.previous])).toEqual([
       ["submodule", "s/vm_manager", PIN, "s/ansible", OLD],
       ["manifest", "s/ansible", "kirkstone", "s/repo-manifest", undefined],
@@ -203,6 +205,42 @@ describe("applySubmodulePins", () => {
 });
 
 describe("prepareSystemContext pins", () => {
+  it("reads a submodule member's manifest at its pinned checkout", async () => {
+    const manifest = (revision: string) => `<manifest><project name="s/ansible" revision="${revision}"/></manifest>\n`;
+    const memberManifest = "ve-review-context/s/vm_manager/main.xml";
+    const root = await tree({
+      ".gitmodules": "[submodule \"vm\"]\n\tpath = files/vm_manager\n\turl = https://github.com/s/vm_manager\n",
+      [memberManifest]: manifest("branch-tip-revision"),
+    });
+    const details = { project: "s/ansible", targetBranch: "main", subject: "", description: "" } as ReviewChangeDetails;
+    const plan = planSystemContext({
+      config: { enabled: true, include: [], exclude: [] },
+      discovered: ["s/vm_manager"],
+      details,
+      changeText: "",
+      projectId: "p" as never,
+      integrationId: "i",
+      buildCloneTarget: () => ({ cloneUrl: "file:///x", sshKeyPath: null, sshKnownHostsPath: null }),
+    });
+    const { execGit } = fakeGit();
+    const prepared = await prepareSystemContext({
+      handle: { ...handle, hostWorkspacePath: root },
+      details,
+      plan,
+      execGit: async (...args) => {
+        if (args[1][0] === "checkout" && args[2] === "ve-review-context/s/vm_manager") {
+          await writeFile(join(root, memberManifest), manifest("pinned-revision"));
+        }
+        return execGit(...args);
+      },
+    });
+
+    expect(prepared.map.pins).toContain(
+      `\`s/ansible\` at \`pinned-revision\` (manifest in ${memberManifest}:1)`,
+    );
+    expect(prepared.map.pins).not.toEqual(expect.arrayContaining([expect.stringContaining("branch-tip-revision")]));
+  });
+
   it("alerts on a moved submodule pin that is not on the member's branch", async () => {
     const root = await tree({
       ".gitmodules": "[submodule \"vm\"]\n\tpath = files/vm_manager\n\turl = https://github.com/seapath/vm_manager\n",

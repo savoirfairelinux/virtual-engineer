@@ -1843,6 +1843,32 @@ describe("ReviewOrchestrator.runReview â happy path", () => {
     });
   });
 
+  it.each(["aider", "goose"] as const)("rejects system context on %s before cloning", async (name) => {
+    const initial = makeTask({ state: "REVIEW_PENDING", projectId: makeProjectId("proj-1") });
+    const mocks = makeMocks(initial);
+    mocks.store.getProjectReviewConfig = vi.fn(async () => ({
+      integrationId: "gerrit-1",
+      repos: ["p"],
+      assignmentMode: "manual" as const,
+      systemContext: { enabled: true, include: [], exclude: [] },
+    }));
+    const { runner } = makeWorkspaceRunner();
+    const deps = makeDeps(mocks, runner);
+    const orch = new ReviewOrchestrator({
+      ...deps,
+      resolveAgentForProject: async (project) => {
+        const runtime = await deps.resolveAgentForProject(project);
+        if (runtime === null) throw new Error("Missing test agent");
+        return { ...runtime, adapter: { ...runtime.adapter, name } };
+      },
+    });
+
+    await expect(orch.runReview(initial.taskId)).rejects.toThrow(`${name} cannot read system context files`);
+    expect(runner.prepareProjectWorkspace).not.toHaveBeenCalled();
+    expect(runner.runReviewInDocker).not.toHaveBeenCalled();
+    expect(mocks.store.transition).toHaveBeenCalledWith(initial.taskId, "REVIEW_FAILED");
+  });
+
   it("weights hosted system context by the outcomes of earlier findings, never Gerrit's", async () => {
     const outcomes = [1, 2, 3].map((n) => ({ message: `Breaks cli-tools/run.sh:${n}`, assessed: true, fixed: n !== 3 }));
     const run = async (kind: "github" | "gerrit") => {

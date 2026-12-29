@@ -42,6 +42,7 @@ import {
   describePin,
   type ListRepositoryBranches,
   readRevisionPins,
+  readSubmodulePins,
 } from "./revisions.js";
 import { isLinkFreeDir, readBoundedText, writeContainedFile } from "./safeFs.js";
 
@@ -200,12 +201,10 @@ export async function prepareSystemContext(input: {
     return text;
   };
   const localPathOf = (repo: string): string => members.find((member) => member.key === repo)?.localPath ?? repo;
-  // Pins move clones, so they are applied before anything is read from the checkouts.
-  const pins = members.length > 0
-    ? await readRevisionPins({
+  const submodulePins = members.length > 0
+    ? await readSubmodulePins({
       handle: input.handle,
       reviewed: input.details.project,
-      targetBranch: input.details.targetBranch,
       repos,
       changedFiles: input.plan.changedFiles,
       execGit: input.execGit,
@@ -214,7 +213,7 @@ export async function prepareSystemContext(input: {
     : [];
   await applySubmodulePins({
     handle: input.handle,
-    pins,
+    pins: submodulePins,
     localPathOf: (repo) => members.find((member) => member.key === repo)?.localPath,
     execGit: input.execGit,
     fetchRef: fetchRef === undefined ? undefined : async (repo, ref, depth): Promise<void> => {
@@ -232,7 +231,7 @@ export async function prepareSystemContext(input: {
     },
     signal: input.signal,
   });
-  for (const pin of pins) {
+  for (const pin of submodulePins) {
     const member = members.find((candidate) => candidate.key === pin.repo);
     if (pin.checkedOut === true && member !== undefined) {
       member.commit = pin.revision;
@@ -240,6 +239,9 @@ export async function prepareSystemContext(input: {
       member.revisionSource = `submodule pin in \`${input.details.project}\``;
     }
   }
+  const pins = members.length > 0
+    ? await readRevisionPins({ reviewed: input.details.project, targetBranch: input.details.targetBranch, repos, submodulePins })
+    : [];
   const edges = await scanSystemEdges(repos, readText);
   const contracts = members.length > 0
     ? await indexContracts({
