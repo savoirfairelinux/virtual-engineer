@@ -353,7 +353,7 @@ describe("GerritStreamEventsManager", () => {
     child.stdout.write(
       JSON.stringify({
         type: "comment-added",
-        change: { id: "Ireview" },
+        change: { id: "Ireview", project: "team/api" },
         author: { username: "alice", email: "alice@example.com" },
         comment: "Patch Set 1:\n\nPlease add documentation for each function",
         eventCreatedOn: 1710000500,
@@ -370,7 +370,8 @@ describe("GerritStreamEventsManager", () => {
         message: "Please add documentation for each function",
         reviewSystem: "gerrit",
         unresolved: true,
-      })]
+      })],
+      "team/api",
     );
   });
 
@@ -454,7 +455,8 @@ describe("GerritStreamEventsManager", () => {
     expect(orchestrator.triggerFeedbackForChange).toHaveBeenCalledWith(
       "gerrit-a",
       "Ifailed",
-      [expect.objectContaining({ id: expect.stringMatching(/^ci-failure-/) })]
+      [expect.objectContaining({ id: expect.stringMatching(/^ci-failure-/) })],
+      undefined,
     );
   });
 

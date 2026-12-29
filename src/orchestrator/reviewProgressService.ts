@@ -5,18 +5,31 @@ import type { ChangePerRepository, Task, TaskState } from "../domain/tasks.js";
 import type {
   FeedbackItem,
   IntegrationBindingContext,
+  ReviewChangeStatus,
   ReviewComment,
   ReviewConnector,
 } from "../interfaces.js";
 import { getLogger } from "../logger.js";
 import type { VcsConnector } from "../vcs/vcsConnector.js";
-import { isCiFeedbackComment, pendingRetryFeedback, retryFeedbackMetadata } from "./feedbackProcessor.js";
+import {
+  isCiFeedbackComment,
+  pendingRetryFeedback,
+  retryFeedbackMetadata,
+  type ReviewFeedbackScope,
+} from "./feedbackProcessor.js";
 
 const log = getLogger("review-progress");
 
 type ReviewProgressConnector = ReviewConnector | VcsConnector;
 
 type ChangeCommentScope = Pick<ChangePerRepository, "changeId" | "integrationId" | "repoKey">;
+
+export interface StreamFeedback {
+  integrationId: string;
+  changeId: string;
+  repoKey: string | undefined;
+  comments: ReviewComment[];
+}
 
 /** Comments processed for one change row, resolved later on that row's own connector. */
 interface ProcessedChangeComments {
@@ -65,7 +78,7 @@ function matchesChangeRow(change: ChangePerRepository, eventChangeId: string): b
 export interface ReviewProgressDependencies {
   getChangesForTask(taskId: TaskId): Promise<ChangePerRepository[]>;
   transition(taskId: TaskId, state: TaskState, metadata?: Record<string, unknown>): Promise<Task>;
-  updateChangeStatus(taskId: TaskId, changeRowId: string, status: string): Promise<void>;
+  updateChangeStatus(taskId: TaskId, changeRowId: string, status: ReviewChangeStatus): Promise<void>;
   getTask(taskId: TaskId): Promise<Task | null>;
   resolveReviewConnector(task: Pick<Task, "taskId" | "projectId" | "externalChangeId">): Promise<ReviewConnector>;
   resolveVcsConnector(
@@ -78,7 +91,8 @@ export interface ReviewProgressDependencies {
   extractNewFeedback(
     taskId: TaskId,
     changeId: ExternalChangeId,
-    comments: ReviewComment[]
+    comments: ReviewComment[],
+    scope?: ReviewFeedbackScope,
   ): Promise<readonly [FeedbackItem[], ReviewComment[]]>;
   reactsToCiFailures(task: Task): Promise<boolean>;
   getMaxAgentCycles(): number;
@@ -112,18 +126,14 @@ export class ReviewProgressService {
     }
   }
 
-  async check(
-    task: Task,
-    streamChangeId?: string,
-    streamComments?: ReviewComment[]
-  ): Promise<void> {
+  async check(task: Task, stream?: StreamFeedback): Promise<void> {
     const perRepoChanges = await this.dependencies.getChangesForTask(task.taskId);
     if (perRepoChanges.length > 0) {
-      await this.checkMultiRepository(task, perRepoChanges, streamChangeId, streamComments);
+      await this.checkMultiRepository(task, perRepoChanges, stream);
       return;
     }
 
-    await this.checkSingleRepository(task, streamComments);
+    await this.checkSingleRepository(task, stream?.comments);
   }
 
   async markChangeMerged(
@@ -193,7 +203,7 @@ export class ReviewProgressService {
 
     const reviewConnector = await this.dependencies.resolveReviewConnector(task);
 
-    let status: string;
+    let status: ReviewChangeStatus;
     try {
       status = await reviewConnector.getChangeStatus(changeId);
     } catch (err) {
@@ -282,8 +292,7 @@ export class ReviewProgressService {
   private async checkMultiRepository(
     task: Task,
     perRepoChanges: ChangePerRepository[],
-    streamChangeId?: string,
-    streamComments?: ReviewComment[]
+    stream?: StreamFeedback,
   ): Promise<void> {
     const activeChanges = perRepoChanges.filter(
       (change) => change.status !== "NO_CHANGE" && change.status !== "ORPHANED"
@@ -308,6 +317,24 @@ export class ReviewProgressService {
     const allFeedback: FeedbackItem[] = [];
     const processedByChange: ProcessedChangeComments[] = [];
 
+    // Without a project, the integration and Change-Id must still identify exactly one row.
+    let streamTarget: ChangePerRepository | undefined;
+    if (stream) {
+      const matches = activeChanges.filter((change) =>
+        change.integrationId === stream.integrationId
+        && change.changeId === stream.changeId
+        && (stream.repoKey === undefined || change.repoKey === stream.repoKey)
+      );
+      if (matches.length === 1) {
+        streamTarget = matches[0];
+      } else {
+        log.warn(
+          { taskId: task.taskId, integrationId: stream.integrationId, changeId: stream.changeId, matchCount: matches.length },
+          "ignoring stream comments: expected one matching change row"
+        );
+      }
+    }
+
     for (const change of activeChanges) {
       if (change.status === "MERGED") continue;
       if (change.status === "ABANDONED") {
@@ -327,11 +354,7 @@ export class ReviewProgressService {
       }
 
       try {
-        const currentStatus = await this.getChangeStatus(
-          changeConnector,
-          change.changeId,
-          getFallbackReviewConnector
-        );
+        const currentStatus = await changeConnector.getChangeStatus(change.changeId as ExternalChangeId);
 
         if (currentStatus !== change.status) {
           await this.dependencies.updateChangeStatus(
@@ -352,15 +375,14 @@ export class ReviewProgressService {
           allMerged = false;
         }
 
-        if (currentStatus === "OPEN" || currentStatus === "NEW") {
+        if (currentStatus === "OPEN") {
           await this.collectFeedback({
             task,
             change,
             changeConnector,
             getFallbackReviewConnector,
             reactToCiFailures,
-            streamChangeId,
-            streamComments,
+            streamComments: change === streamTarget ? stream?.comments : undefined,
             allFeedback,
             processedByChange,
           });
@@ -430,7 +452,6 @@ export class ReviewProgressService {
     changeConnector: ReviewProgressConnector;
     getFallbackReviewConnector: () => Promise<ReviewConnector>;
     reactToCiFailures: boolean;
-    streamChangeId: string | undefined;
     streamComments: ReviewComment[] | undefined;
     allFeedback: FeedbackItem[];
     processedByChange: ProcessedChangeComments[];
@@ -456,19 +477,15 @@ export class ReviewProgressService {
         );
       }
 
-      const extraComments = input.streamChangeId === input.change.changeId
-        && input.streamComments
-        && input.streamComments.length > 0
-        ? input.streamComments
-        : [];
-      const allComments = [...extraComments, ...comments, ...ciComments];
+      const allComments = [...(input.streamComments ?? []), ...comments, ...ciComments];
       const scopedComments = input.reactToCiFailures
         ? allComments
         : allComments.filter((comment) => !isCiFeedbackComment(comment));
       const [feedback, processed] = await this.dependencies.extractNewFeedback(
         input.task.taskId,
         input.change.changeId as ExternalChangeId,
-        scopedComments
+        scopedComments,
+        { integrationId: input.change.integrationId, repoKey: input.change.repoKey },
       );
       for (const item of feedback) {
         input.allFeedback.push({
@@ -530,17 +547,6 @@ export class ReviewProgressService {
       return this.dependencies.resolveVcsConnector(change.integrationId, { repoKey: change.repoKey });
     }
     return this.dependencies.getDefaultVcsConnector() ?? getFallbackReviewConnector();
-  }
-
-  private async getChangeStatus(
-    connector: ReviewProgressConnector,
-    changeId: string,
-    getFallbackReviewConnector: () => Promise<ReviewConnector>
-  ): Promise<string> {
-    if ("getChangeStatus" in connector) {
-      return connector.getChangeStatus(changeId as ExternalChangeId);
-    }
-    return (await getFallbackReviewConnector()).getChangeStatus(changeId as ExternalChangeId);
   }
 
   private async getUnresolvedComments(

@@ -5,6 +5,7 @@ import type {
   FeedbackItem,
   Integration,
   IntegrationBindingContext,
+  ReviewComment,
   ReviewConnector,
   TicketConnector,
   StateStore,
@@ -35,6 +36,7 @@ import { ConcurrencyDrainError } from "./concurrencyTracker.js";
 import {
   ReviewProgressService,
   type ReviewProgressDependencies,
+  type StreamFeedback,
 } from "./reviewProgressService.js";
 import { clearTaskEventBuffer } from "../agents/agentEventBus.js";
 import { normalizeAgentResult, getModifiedFileCount } from "../agents/agentEventTypes.js";
@@ -211,8 +213,8 @@ export class Orchestrator {
         this.projectConnectorResolver.resolveRepositoryReviewConnector(integrationId, repoKey),
       getDefaultVcsConnector: (): ReturnType<ReviewProgressDependencies["getDefaultVcsConnector"]> =>
         this.vcsConnector,
-      extractNewFeedback: (taskId, changeId, comments): ReturnType<ReviewProgressDependencies["extractNewFeedback"]> =>
-        this.feedbackProcessor.extractNewFeedback(taskId, changeId, comments),
+      extractNewFeedback: (taskId, changeId, comments, scope): ReturnType<ReviewProgressDependencies["extractNewFeedback"]> =>
+        this.feedbackProcessor.extractNewFeedback(taskId, changeId, comments, scope),
       reactsToCiFailures: (task): ReturnType<ReviewProgressDependencies["reactsToCiFailures"]> =>
         this.projectReactsToCiFailures(task),
       getMaxAgentCycles: (): ReturnType<ReviewProgressDependencies["getMaxAgentCycles"]> =>
@@ -412,7 +414,12 @@ export class Orchestrator {
    * no-ops for unknown or terminal tasks; the polling loop remains the
    * source-of-truth fallback.
    */
-  async triggerFeedbackForChange(integrationId: string, externalChangeId: string, streamComments?: import("../interfaces.js").ReviewComment[]): Promise<void> {
+  async triggerFeedbackForChange(
+    integrationId: string,
+    externalChangeId: string,
+    streamComments?: ReviewComment[],
+    gerritProject?: string,
+  ): Promise<void> {
     const tasks = await this.findTasksForExternalChange(integrationId, externalChangeId);
     if (tasks.length === 0) {
       log.info({ integrationId, externalChangeId }, "webhook feedback: no task for change (likely a human-authored change, ignoring)");
@@ -426,7 +433,21 @@ export class Orchestrator {
         return;
       }
       log.info({ taskId: current.taskId, integrationId, externalChangeId }, "webhook feedback: triggering review progress check");
-      await this.checkReviewProgress(current, externalChangeId, streamComments);
+      let stream: StreamFeedback | undefined;
+      if (streamComments?.length) {
+        const repoKey = gerritProject === undefined
+          ? undefined
+          : await this.resolveGerritRepoKey(current, integrationId, gerritProject);
+        if (repoKey === null) {
+          log.warn(
+            { taskId: current.taskId, integrationId, externalChangeId, gerritProject },
+            "ignoring stream comments: Gerrit project did not resolve to one push target"
+          );
+        } else {
+          stream = { integrationId, changeId: externalChangeId, repoKey, comments: streamComments };
+        }
+      }
+      await this.checkReviewProgress(current, stream);
     }));
   }
 
@@ -1192,8 +1213,8 @@ export class Orchestrator {
     return project?.reactToCiFailures ?? false;
   }
 
-  private async checkReviewProgress(task: Task, streamChangeId?: string, streamComments?: import("../interfaces.js").ReviewComment[]): Promise<void> {
-    await this.reviewProgressService.check(task, streamChangeId, streamComments);
+  private async checkReviewProgress(task: Task, stream?: StreamFeedback): Promise<void> {
+    await this.reviewProgressService.check(task, stream);
   }
 
   /**

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { Orchestrator } from "../../src/orchestrator/orchestrator.js";
+import { Orchestrator, type ProjectModeDeps } from "../../src/orchestrator/orchestrator.js";
 import { SqliteStateStore } from "../../src/state/stateStore.js";
 import { gitlabMergeRequestWebhookHandler } from "../../src/webhooks/handlers/gitlab-merge-request.js";
 import { getLogger } from "../../src/logger.js";
@@ -14,6 +14,7 @@ import type { ChangePerRepository } from "../../src/domain/tasks.js";
 import type {
   Integration,
   ProjectId,
+  ReviewComment,
   StateStore,
   Task,
   WorkspaceRunner,
@@ -117,7 +118,8 @@ function makeReview(overrides: Partial<ReviewConnector> = {}): ReviewConnector {
 function makeOrchestrator(
   stateStore: StateStore,
   review: ReviewConnector = makeReview(),
-  pushTargets: unknown[] = [{ integrationId: "gerrit-int" }]
+  pushTargets: unknown[] = [{ integrationId: "gerrit-int" }],
+  vcs: Pick<ProjectModeDeps, "resolveVcsForIntegration"> = {},
 ): Orchestrator {
   const redmine = {
     getAssignedTickets: vi.fn().mockResolvedValue([]),
@@ -143,6 +145,7 @@ function makeOrchestrator(
     undefined,
     undefined,
     {
+      ...vcs,
       projectStore: {
         getProjectById: vi.fn().mockResolvedValue(null),
         listProjectPushTargets: vi.fn().mockResolvedValue(pushTargets),
@@ -421,7 +424,7 @@ describe("Orchestrator — webhook entry points (Phase 5)", () => {
     });
   });
 
-  describe("repository-qualified hosted events (real state store)", () => {
+  describe("repository-scoped events (real state store)", () => {
     let store: SqliteStateStore;
 
     beforeEach(async () => {
@@ -430,6 +433,54 @@ describe("Orchestrator — webhook entry points (Phase 5)", () => {
 
     afterEach(() => {
       store.close();
+    });
+
+    it.each([
+      { integration: "g1", project: undefined, expected: "api" },
+      { integration: "g2", project: "team/api", expected: "mirror" },
+      { integration: "g2", project: "team/ui", expected: "ui" },
+      { integration: "g2", project: undefined, expected: null },
+      { integration: "g1", project: "team/ui", expected: null },
+    ])("routes a shared Gerrit Change-Id only to its origin: $integration/$project", async ({
+      integration, project, expected,
+    }) => {
+      const taskId = makeTaskId("stream-task");
+      await store.createTask(taskId, makeTicketId("stream-ticket"));
+      (store as unknown as { raw: Database.Database }).raw
+        .prepare("UPDATE tasks SET state = 'IN_REVIEW', project_id = 'proj-1' WHERE task_id = ?")
+        .run(taskId);
+      const targets = [
+        { integrationId: "g1", repoKey: "api", cloneUrl: "ssh://first/team/api.git" },
+        { integrationId: "g2", repoKey: "mirror", cloneUrl: "ssh://second/team/api.git" },
+        { integrationId: "g2", repoKey: "ui", cloneUrl: "ssh://second/team/ui.git" },
+      ];
+      for (const target of targets) {
+        await store.saveChangePerRepository(taskId, target.repoKey, "Ishared", null, "OPEN", target.integrationId, "gerrit");
+      }
+      const comment: ReviewComment = {
+        id: "gerrit-msg-1", message: "Add tests", author: "alice", patchset: 1,
+        updatedAt: new Date(0), unresolved: true, reviewSystem: "gerrit",
+      };
+      const review = makeReview();
+      const orch = makeOrchestrator(store, review, targets, { resolveVcsForIntegration: vi.fn().mockResolvedValue(review) });
+      const runAgentCycle = vi.fn().mockResolvedValue(undefined);
+      Object.assign(orch, { runAgentCycle });
+
+      await orch.triggerFeedbackForChange(integration, "Ishared", [comment], project);
+
+      expect(review.getUnresolvedComments).toHaveBeenCalledTimes(3);
+      if (expected === null) {
+        expect(runAgentCycle).not.toHaveBeenCalled();
+        expect((await store.getProcessedCommentIds(taskId)).size).toBe(0);
+        return;
+      }
+      expect(runAgentCycle).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ state: "RETRY_CYCLE" }),
+        [expect.objectContaining({ content: `[${expected}] Add tests` })],
+      );
+      expect(await store.getProcessedCommentIds(taskId)).toEqual(
+        new Set([JSON.stringify([integration, expected, "Ishared", comment.id])]),
+      );
     });
 
     async function trackHostedChange(
