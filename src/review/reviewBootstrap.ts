@@ -4,14 +4,17 @@
  * Handles review-bundle construction (review provider resolution, orchestrator
  * wiring) and building the review trigger used by stream-events and webhooks.
  */
+import { parseDiscoveredRepositories } from "../workspace/integrationBindingResolver.js";
 import { getConfig } from "../config.js";
+import { resolveAgentMcpServers, type AgentMcpServerSource } from "../agents/agentMcpServers.js";
+import type { ResolvedMcpServer } from "../domain/mcpServers.js";
 import { getLogger } from "../logger.js";
 import { decryptRequiredManagedCredential, decryptManagedCredential } from "../utils/encryption.js";
 import { assertPromptRole } from "../utils/promptRole.js";
 import {
   resolveProviderOptions,
 } from "../agents/providerOptions.js";
-import { resolveReviewStrategy } from "../agents/reviewStrategy.js";
+import { resolveReviewCodeTools, resolveReviewDepth, resolveReviewStrategy } from "../agents/reviewStrategy.js";
 import { PluginManager } from "../plugins/pluginManager.js";
 import { ReviewOrchestrator } from "./reviewOrchestrator.js";
 import type { WorkspaceRunner } from "../interfaces.js";
@@ -30,6 +33,8 @@ import type {
   ProviderId,
   ProjectReviewConfig,
   ProjectRecord,
+  ReviewCodeTool,
+  ReviewDepth,
   ReviewStrategy,
   ReviewTriggerCause,
   Task,
@@ -280,10 +285,13 @@ function parseConfigRecord(json: string | null | undefined): Record<string, unkn
 function resolveReviewProjectConfig(
   agent: import("../interfaces.js").AgentRecord,
   project: ProjectRecord,
-): { project: ProjectRecord; reviewStrategy: ReviewStrategy } {
+): { project: ProjectRecord; reviewStrategy: ReviewStrategy; reviewDepth: ReviewDepth; reviewCodeTools: ReviewCodeTool[] } {
   const agentConfig = parseConfigRecord(agent.modelConfigJson);
   const reviewStrategy = resolveReviewStrategy(agentConfig);
-  if (reviewStrategy === "ve_direct") return { project, reviewStrategy };
+  // Agent-level only: a project override never changes the depth or the tools.
+  const reviewDepth = resolveReviewDepth(agentConfig);
+  const reviewCodeTools = resolveReviewCodeTools(agentConfig);
+  if (reviewStrategy === "ve_direct") return { project, reviewStrategy, reviewDepth, reviewCodeTools };
 
   const override = parseConfigRecord(project.agentOverrideJson);
   const providerOptions = {
@@ -301,6 +309,8 @@ function resolveReviewProjectConfig(
   return {
     project: { ...project, agentOverrideJson: JSON.stringify(override) },
     reviewStrategy,
+    reviewDepth,
+    reviewCodeTools,
   };
 }
 
@@ -314,12 +324,16 @@ function resolveReviewProjectConfig(
  */
 async function resolveReviewAgentForProject(
   pluginManager: PluginManager,
-  store: StateStore & PromptStore,
+  store: StateStore & PromptStore & Partial<AgentMcpServerSource>,
   project: ProjectRecord,
   bundleLog: ReturnType<typeof getLogger>,
 ): Promise<{
   adapter: AgentAdapter;
+  concurrency: import("../orchestrator/concurrencyTracker.js").ConcurrencyLimits;
   reviewStrategy: ReviewStrategy;
+  reviewDepth: ReviewDepth;
+  resolveMcpServers?: () => Promise<ResolvedMcpServer[]>;
+  reviewCodeTools: ReviewCodeTool[];
   model: string | undefined;
   token: string;
   systemPrompt: string;
@@ -355,6 +369,8 @@ async function resolveReviewAgentForProject(
     const resolved = resolveAgentConfig(agent, strategyConfig.project);
     const providerOptions = resolveProviderOptions(resolved.extra);
     delete providerOptions["reviewStrategy"];
+    delete providerOptions["reviewDepth"];
+    delete providerOptions["reviewCodeTools"];
     if (strategyConfig.reviewStrategy === "copilot_native") {
       delete providerOptions["reasoningEffort"];
     }
@@ -431,9 +447,17 @@ async function resolveReviewAgentForProject(
       }
     }
 
+    const getAgentMcpServers = store.getAgentMcpServers?.bind(store);
+
     return {
       adapter,
+      concurrency: { integrationKey: agent.integrationId, perIntegration: Math.max(1, Math.floor(agent.maxConcurrent)) },
       reviewStrategy: strategyConfig.reviewStrategy,
+      reviewDepth: strategyConfig.reviewDepth,
+      ...(getAgentMcpServers !== undefined && strategyConfig.reviewStrategy === "ve_direct"
+        ? { resolveMcpServers: () => resolveAgentMcpServers({ getAgentMcpServers }, { id: agent.id, type: "review" }, getConfig().adminAuthSecret) }
+        : {}),
+      reviewCodeTools: strategyConfig.reviewCodeTools,
       model: resolvedModel,
       token,
       systemPrompt: resolvedSystemPrompt.content,
@@ -528,6 +552,13 @@ export async function buildReviewBundle(
     integrationId: integration.id,
     workspaceRunner,
     buildCloneTarget: reviewer.buildCloneTarget,
+    // Read at review time so repositories discovered after startup are included.
+    listSystemRepositories: (): Promise<string[]> => Promise.resolve(
+      parseDiscoveredRepositories(pluginManager.getActiveIntegrationById(integration.id) ?? integration).map((repo) => repo.key),
+    ),
+    ...(descriptor?.discoverBranches !== undefined
+      ? { listSystemBranches: (repoKey: string): Promise<string[]> => descriptor.discoverBranches!(rawConfig, repoKey) }
+      : {}),
     ...(reviewer.applyPatchset !== undefined ? { applyPatchset: reviewer.applyPatchset } : {}),
     sourceLabel: buildIntegrationSourceLabel(integration),
     // Resolved per-task in runReview() — this orchestrator instance is shared

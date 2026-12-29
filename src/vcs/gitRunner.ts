@@ -11,6 +11,12 @@ export interface GitRunOptions {
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
   maxBufferBytes?: number | undefined;
+  /**
+   * Return successful stdout verbatim instead of URL-redacted. Only for
+   * commands whose output is repository data (e.g. blob contents), never for
+   * output that may echo remote URLs. Failure output is always redacted.
+   */
+  rawStdout?: boolean | undefined;
 }
 
 export interface GitCommandResult {

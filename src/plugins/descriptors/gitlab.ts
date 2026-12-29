@@ -47,8 +47,8 @@ export const gitlabConfigSchema = z.object({
   inReviewLabel: z.string().min(1).default(DEFAULT_GITLAB_IN_REVIEW_LABEL),
   webhookSecret: z.string().min(1).optional(),
   targetBranch: z.string().min(1).optional(),
-  gitAuthorName: z.string().min(1).default("Virtual Engineer"),
-  gitAuthorEmail: z.string().min(1).default("ve@virtual-engineer.local"),
+  gitAuthorName: z.string().trim().optional(),
+  gitAuthorEmail: z.string().trim().optional(),
 });
 
 export type GitLabPluginConfig = z.infer<typeof gitlabConfigSchema>;
@@ -76,6 +76,8 @@ export const gitlabDescriptor: ProviderDescriptor = {
       required: false,
       placeholder: "Auto-generated when empty",
     },
+    { key: "gitAuthorName", label: "Git author name", type: "text", required: false, placeholder: "Virtual Engineer" },
+    { key: "gitAuthorEmail", label: "Git author email", type: "text", required: false, placeholder: "ve@virtual-engineer.local" },
   ],
   oauth: createGitLabOAuthConfig("gitlab", "GitLab Authentication"),
   resolveOAuthConfig: resolveGitLabOAuthConfig,

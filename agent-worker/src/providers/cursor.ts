@@ -54,16 +54,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
   buildSubmissionMcpConfig,
 } from '../mcpSubmission.js';
 
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 const CURSOR_MCP_SETUP_TIMEOUT_MS = 30_000;
 const CURSOR_MCP_TERMINATION_GRACE_MS = 2_000;
 
@@ -83,7 +80,7 @@ function resolveCursorHome(): string {
  * Environment Variable Allowlist (Security): the subprocess receives only
  * whitelisted env vars to prevent secrets leakage.
  */
-function buildCursorEnv(): Record<string, string> {
+function buildCursorEnv(mode: AgentRunOptions['mode']): Record<string, string> {
   const allowlist = [
     'PATH',
     'HOME',
@@ -93,10 +90,6 @@ function buildCursorEnv(): Record<string, string> {
     'USER',
     'LANG',
     'LC_ALL',
-    'GIT_AUTHOR_NAME',
-    'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_NAME',
-    'GIT_COMMITTER_EMAIL',
     'CURSOR_API_KEY',
   ];
   const env: Record<string, string> = {};
@@ -106,11 +99,7 @@ function buildCursorEnv(): Record<string, string> {
       env[key] = value;
     }
   }
-  env['GIT_AUTHOR_NAME'] = GIT_AUTHOR_NAME;
-  env['GIT_AUTHOR_EMAIL'] = GIT_AUTHOR_EMAIL;
-  env['GIT_COMMITTER_NAME'] = GIT_COMMITTER_NAME;
-  env['GIT_COMMITTER_EMAIL'] = GIT_COMMITTER_EMAIL;
-  return env;
+  return { ...env, ...nativeGitIdentityEnv(mode) };
 }
 
 /**
@@ -357,7 +346,7 @@ export async function runCursorAgent(
   const submission = buildSubmissionMcpConfig(mode, submissionSchema);
   const fullAgentInstructions = appendSubmissionInstruction(agentInstructions, submission.toolName);
 
-  const env = buildCursorEnv();
+  const env = buildCursorEnv(mode);
   const home = resolveCursorHome();
   try {
     assertNoProjectSubmissionMcpCollision(cwd);

@@ -902,7 +902,10 @@ describe("Orchestrator", () => {
     expect(runAgentCycle).toHaveBeenCalled();
     expect(gerritConnector.resolveComments).toHaveBeenCalledWith(task.externalChangeId, [comment]);
     expect(stateStore.transition).toHaveBeenNthCalledWith(1, task.taskId, "FEEDBACK_PROCESSING");
-    expect(stateStore.transition).toHaveBeenNthCalledWith(2, task.taskId, "RETRY_CYCLE");
+    expect(stateStore.transition).toHaveBeenNthCalledWith(2, task.taskId, "RETRY_CYCLE", {
+      feedback: [expect.objectContaining({ source: "review_comment", content: comment.message })],
+      commentResolution: { scope: "task", changeId: task.externalChangeId, comments: [comment] },
+    });
   });
 
   it("does not resolve Gerrit comments when feedback retry abandons with no changes", async () => {

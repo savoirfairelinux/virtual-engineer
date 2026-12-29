@@ -1,3 +1,6 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildCopilotCliArgs,
@@ -5,6 +8,7 @@ import {
 } from "../../agent-worker/src/copilotCliArgs.js";
 import {
   buildCopilotSessionConfig,
+  disableBuiltinGitHubMcp,
   extractToolName,
   initializeCopilotClient,
 } from "../../agent-worker/src/providers/copilot.js";
@@ -22,6 +26,27 @@ describe("Copilot worker provider", () => {
     );
 
     expect(config).not.toHaveProperty("gitHubToken");
+  });
+
+  it("registers review code tools next to the submission server, limited to their listed tools", () => {
+    const local = { command: "node", args: ["history.js"], env: {} };
+    const options = {
+      model: "gpt-5-mini",
+      agentInstructions: "Return structured review JSON.",
+      cwd: "/sandbox/review",
+      timeoutMs: 1_000,
+      reviewOutputSchema: { type: "object" },
+      mcpServers: [{ name: "ve-git-history", description: "", ...local, tools: ["git_log"] }],
+    };
+
+    const review = buildCopilotSessionConfig({ ...options, mode: "review" });
+    expect(review.mcpServers).toEqual({
+      "ve-git-history": { type: "stdio", ...local, tools: ["git_log"] },
+      "ve-submission": expect.objectContaining({ tools: ["ve_submit_review"] }),
+    });
+
+    const native = buildCopilotSessionConfig({ ...options, mode: "review", reviewStrategy: "copilot_native" });
+    expect(Object.keys(native.mcpServers ?? {})).toEqual(["ve-submission"]);
   });
 
   it("tells the local CLI which environment variable contains its auth token", () => {
@@ -86,6 +111,24 @@ describe("Copilot worker provider", () => {
     [{ functionName: "apply_patch" }, "apply_patch"],
   ])("extracts a precise tool name from SDK event shapes", (event, expected) => {
     expect(extractToolName(event)).toBe(expected);
+  });
+
+  it("turns off the built-in GitHub MCP server only for offline replays", () => {
+    const home = mkdtempSync(join(tmpdir(), "copilot-home-"));
+    try {
+      const settings = join(home, ".copilot", "settings.json");
+      disableBuiltinGitHubMcp({ HOME: home });
+      expect(existsSync(settings)).toBe(false);
+      mkdirSync(join(home, ".copilot"));
+      writeFileSync(settings, JSON.stringify({ model: "x", disabledMcpServers: ["other"] }));
+      disableBuiltinGitHubMcp({ HOME: home, COPILOT_DISABLE_BUILTIN_MCPS: "1" });
+      expect(JSON.parse(readFileSync(settings, "utf8"))).toEqual({
+        model: "x",
+        disabledMcpServers: ["other", "github-mcp-server"],
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("does not invent an unknown tool name when the SDK omits it", () => {

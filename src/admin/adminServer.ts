@@ -28,11 +28,13 @@ import { registerStreamRoutes } from "./adminStreamRoutes.js";
 import { registerConcurrencyRoutes } from "./adminConcurrencyRoutes.js";
 import { registerProjectStatisticsRoutes } from "./adminProjectStatisticsRoutes.js";
 import { registerRuntimePolicyRoutes } from "./adminRuntimePolicyRoutes.js";
+import { registerMcpServerRoutes } from "./adminMcpServerRoutes.js";
 import { registerDenialRoutes } from "./adminDenialRoutes.js";
 import { registerSettingsRoutes, type SettingsController } from "./adminSettingsRoutes.js";
 import { registerWebhookRoutes } from "./adminWebhookRoutes.js";
 import { registerIntegrationRoutes } from "./adminIntegrationRoutes.js";
 import { registerAgentEngineRoutes } from "./adminAgentEngineRoutes.js";
+import { registerUpdateRoutes } from "./adminUpdateRoutes.js";
 import type { AgentEngineStateStore } from "../agents/agentEngines.js";
 import { registerAuthRoutes, type AuthRouteAuditStore, type AuthRouteUserStore } from "./adminAuthRoutes.js";
 import { registerAuthSourceRoutes } from "./adminAuthSourceRoutes.js";
@@ -205,6 +207,8 @@ export interface AdminServerDependencies {
   settings?: SettingsController | undefined;
   /** When provided, mounts runtime-policy CRUD + binding routes. */
   runtimePolicyStore?: import("../state/stores/runtimePolicyStore.js").RuntimePolicyStoreApi | undefined;
+  /** When provided, mounts MCP server routes and agent MCP server selections. */
+  mcpServerStore?: import("../state/stores/mcpServerStore.js").McpServerStoreApi | undefined;
   /** When provided, mounts the policy-denial audit-log routes. */
   denialStore?: import("../state/stores/denialStore.js").DenialStoreApi | undefined;
   /** Build metadata surfaced at GET /api/admin/status; defaults to getBuildInfo(). */
@@ -216,6 +220,11 @@ export interface AdminServerDependencies {
    * creating/enabling agent integrations whose engine image is not installed.
    */
   agentEngines?: AgentEngineStateStore | undefined;
+  /**
+   * When provided, mounts `GET/POST /api/admin/system/update`: release checks
+   * and update requests carried out by the host updater service.
+   */
+  updates?: import("./adminUpdateRoutes.js").UpdateRouteDeps["updates"];
 }
 
 /** Derive provider-specific URLs from active plugin manager integrations. */
@@ -537,6 +546,16 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     stateStore: dependencies.stateStore,
     projectStore: dependencies.projectStore,
     isTaskWaiting: (taskId) => dependencies.concurrency?.isWaiting?.(taskId) ?? false,
+    async refreshAuthorization(req) {
+      const original = getAuthContext(req);
+      if (!original) return null;
+      const token = extractBearerToken(req);
+      const current = authRuntime.authService
+        ? token && await authRuntime.authService.validateSession(token, { touch: false })
+        : original;
+      if (!current || current.userId !== original.userId) return null;
+      return authRuntime.resolvePermissions(current);
+    },
   });
   const auditStore = extractAuditStore(dependencies.stateStore) ?? undefined;
   const identityStore = extractUserIdentityStore(dependencies.stateStore) ?? undefined;
@@ -589,6 +608,11 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     integrationStore: dependencies.integrationStore,
     auditStore,
   });
+  registerUpdateRoutes(router, {
+    updates: dependencies.updates,
+    buildInfo: () => dependencies.buildInfo ?? getBuildInfo(),
+    auditStore,
+  });
   registerAgentRoutes(router, {
     pluginManager: dependencies.pluginManager,
     agentStore: dependencies.agentStore,
@@ -600,6 +624,7 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
     auditStore,
     adminAuthSecret: dependencies.config.adminAuthSecret,
     providerAuthService: dependencies.providerAuthService,
+    mcpServerStore: dependencies.mcpServerStore,
   });
   registerProjectRoutes(router, {
     projectStore: dependencies.projectStore,
@@ -624,6 +649,11 @@ function buildApiRouter(dependencies: AdminServerDependencies, authRuntime: Admi
   });
   registerSettingsRoutes(router, { settings: dependencies.settings });
   registerRuntimePolicyRoutes(router, { runtimePolicyStore: dependencies.runtimePolicyStore, gateway: dependencies.runtimeGateway });
+  registerMcpServerRoutes(router, {
+    mcpServerStore: dependencies.mcpServerStore,
+    auditStore,
+    adminAuthSecret: dependencies.config.adminAuthSecret,
+  });
   registerDenialRoutes(router, { denialStore: dependencies.denialStore });
   registerWebhookRoutes(router, {
     integrationStore: dependencies.integrationStore,

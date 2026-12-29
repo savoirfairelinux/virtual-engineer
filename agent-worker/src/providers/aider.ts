@@ -24,12 +24,9 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 
 // Git identity forwarded into the aider subprocess environment.
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 interface AiderNativeOptions {
   chatMode?: 'code' | 'architect';
@@ -116,7 +113,7 @@ const CONVENTIONAL_COMMIT_PROMPT =
  * cloud credentials (Azure / AWS / Vertex / Gemini) are intentionally excluded
  * to minimise the blast radius if such secrets ever leak into the host env.
  */
-function buildAiderEnv(): Record<string, string> {
+function buildAiderEnv(mode: AgentRunOptions['mode']): Record<string, string> {
   const allowlist = [
     'PATH',
     'HOME',
@@ -127,11 +124,6 @@ function buildAiderEnv(): Record<string, string> {
     'XDG_RUNTIME_DIR',
     'LANG',
     'LC_ALL',
-    // Git identity (Aider attributes commits).
-    'GIT_AUTHOR_NAME',
-    'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_NAME',
-    'GIT_COMMITTER_EMAIL',
     // Aider model + backend auth (litellm env vars) — supported backends only.
     'AIDER_MODEL',
     'OPENAI_API_KEY',      // openai, openai_compat
@@ -149,12 +141,7 @@ function buildAiderEnv(): Record<string, string> {
       env[key] = value;
     }
   }
-  // Always provide git identity defaults so Aider can commit.
-  env['GIT_AUTHOR_NAME'] = GIT_AUTHOR_NAME;
-  env['GIT_AUTHOR_EMAIL'] = GIT_AUTHOR_EMAIL;
-  env['GIT_COMMITTER_NAME'] = GIT_COMMITTER_NAME;
-  env['GIT_COMMITTER_EMAIL'] = GIT_COMMITTER_EMAIL;
-  return env;
+  return { ...env, ...nativeGitIdentityEnv(mode) };
 }
 
 /** Resolve the aider binary path. Falls back to `aider` on PATH. */
@@ -221,6 +208,8 @@ function buildAiderArgs(
   // Coding mode: git + auto-commits with conventional-commit prompt.
   return [
     ...baseArgs,
+    '--no-attribute-author',
+    '--no-attribute-committer',
     '--no-stream',
     nativeOptions.git ? '--git' : '--no-git',
     '--no-gitignore',
@@ -279,7 +268,7 @@ export async function runAiderAgent(
   if (modelSettingsFile) {
     args.push('--model-settings-file', modelSettingsFile);
   }
-  const env = buildAiderEnv();
+  const env = buildAiderEnv(mode);
   if (model) {
     args.push('--model', model);
   }

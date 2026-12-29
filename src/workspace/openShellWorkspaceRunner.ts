@@ -14,9 +14,9 @@
  * each sandbox as an ephemeral Pod on the cluster (k3s).
  */
 
-import { mkdir, writeFile, unlink } from "fs/promises";
+import { cp, mkdir, writeFile, unlink } from "fs/promises";
 import { tmpdir } from "os";
-import { join, basename } from "path";
+import { join, basename, relative, sep } from "path";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REVIEW_ATTACHMENT_DIR,
@@ -31,6 +31,7 @@ import {
   type TaskId,
   type WorkspaceHandle,
   type WorkspaceRunner,
+  type WorkspaceFetchOptions,
 } from "../interfaces.js";
 import { getLogger } from "../logger.js";
 import { credentialFreeUrl, type HostGitExecutor } from "./hostGitExecutor.js";
@@ -60,6 +61,7 @@ function providerFromAdapterName(name: string): AgentProvider | undefined {
 // repo upload/exec/download all target `/sandbox`.
 const SANDBOX_WORKSPACE = "/sandbox";
 const SANDBOX_PROMPT_FILE = "/tmp/user-prompt.txt";
+const SANDBOX_MCP_SERVERS_FILE = "/tmp/ve-mcp-servers.json";
 const MAX_DENIAL_FINGERPRINTS_PER_SANDBOX = 1_000;
 const AGENT_CREDENTIAL_PROVIDER_TYPES: Readonly<Record<string, string>> = {
   GITHUB_TOKEN: "copilot",
@@ -104,13 +106,22 @@ interface ManagedProviderSpec {
   credentials: Record<string, string>;
 }
 
+/** MCP header values (see `mcpHeaderEnvName`) get their own generic provider, apart from the agent's. */
+const MCP_HEADER_ENV_NAME = /^VE_MCP_\d+_HEADER_\d+_TOKEN$/;
+
 function splitManagedProviderEnv(
   sandboxName: string,
   source: Readonly<Record<string, string>>,
-): { env: Record<string, string>; provider?: ManagedProviderSpec | undefined } {
+): { env: Record<string, string>; providers: ManagedProviderSpec[] } {
   const env: Record<string, string> = {};
   let provider: ManagedProviderSpec | undefined;
+  let mcpProvider: ManagedProviderSpec | undefined;
   for (const [key, value] of Object.entries(source)) {
+    if (MCP_HEADER_ENV_NAME.test(key)) {
+      mcpProvider ??= { name: `${sandboxName}-mcp`, type: "generic", credentials: {} };
+      mcpProvider.credentials[key] = value;
+      continue;
+    }
     const type = AGENT_CREDENTIAL_PROVIDER_TYPES[key];
     if (type === undefined) {
       if (SECRET_ENV_NAME.test(key)) {
@@ -135,7 +146,7 @@ function splitManagedProviderEnv(
       credentials: { [key]: value },
     };
   }
-  return { env, ...(provider !== undefined ? { provider } : {}) };
+  return { env, providers: [provider, mcpProvider].filter((item): item is ManagedProviderSpec => item !== undefined) };
 }
 
 /** Adapter shape that resolves prompts (SYSTEM/USER) at container-spec build time. */
@@ -215,7 +226,7 @@ function changeRef(revisionNumber: number, patchset: number): string {
 export class OpenShellWorkspaceRunner implements WorkspaceRunner {
   private readonly dirs = new Map<string, string>();
   private readonly sandboxNames = new Map<string, string>();
-  private readonly providerNames = new Map<string, string>();
+  private readonly providerNames = new Map<string, string[]>();
   private readonly removedSandboxes = new Set<string>();
   private readonly trustedRemotes = new Map<string, Map<string, string>>();
   private readonly postCloneScripts = new Map<string, string>();
@@ -238,6 +249,35 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     this.dirs.set(handle.containerId, ws.dir);
     this.sandboxNames.set(handle.containerId, sandboxName);
     return handle;
+  }
+
+  async forkReviewWorkspace(seed: WorkspaceHandle, signal?: AbortSignal): Promise<WorkspaceHandle> {
+    const seedDir = this.dirs.get(seed.containerId) ?? seed.hostWorkspacePath;
+    const fork = await this.createWorkspace(seed.taskId, signal);
+    try {
+      const attachmentDir = REVIEW_ATTACHMENT_DIR.split("/").join(sep);
+      await cp(seedDir, fork.hostWorkspacePath, {
+        recursive: true,
+        force: true,
+        verbatimSymlinks: true,
+        filter: (source) => {
+          signal?.throwIfAborted();
+          const path = relative(seedDir, source);
+          return path !== attachmentDir && !path.endsWith(`${sep}${attachmentDir}`);
+        },
+      });
+      signal?.throwIfAborted();
+      const remotes = this.trustedRemotes.get(seed.containerId);
+      if (remotes !== undefined) this.trustedRemotes.set(fork.containerId, new Map(remotes));
+      const postCloneScript = this.postCloneScripts.get(seed.containerId);
+      if (postCloneScript !== undefined) this.postCloneScripts.set(fork.containerId, postCloneScript);
+      return fork;
+    } catch (err) {
+      await this.destroyWorkspace(fork).catch((destroyErr: unknown) =>
+        log.warn({ err: destroyErr, taskId: String(seed.taskId) }, "failed to destroy partial review workspace fork")
+      );
+      throw err;
+    }
   }
 
   private attemptKey(taskId: string, runtimeHandleId?: string): string {
@@ -265,6 +305,7 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     postCloneScript?: string,
     sshKnownHostsPath?: string,
     signal?: AbortSignal,
+    options?: { historyDepth?: number | undefined },
   ): Promise<CloneResult> {
     const ordered = [...pushTargets].sort((a, b) => a.commitOrder - b.commitOrder);
     const root = ordered.find((t) => t.localPath === ".") ?? ordered[0];
@@ -280,6 +321,7 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
         root.sshKeyPath,
         isSshRemoteUrl(root.cloneUrl) ? root.sshKnownHostsPath ?? sshKnownHostsPath : undefined,
         signal,
+        options?.historyDepth,
       );
       this.rememberTrustedRemote(handle.containerId, root.localPath, root.cloneUrl);
       for (const target of ordered) {
@@ -361,6 +403,19 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     return this.deps.git.execGit(handle.hostWorkspacePath, args, subPath, signal);
   }
 
+  async fetchRefInVolume(handle: WorkspaceHandle, options: WorkspaceFetchOptions): Promise<void> {
+    await this.deps.git.fetchRef(
+      handle.hostWorkspacePath,
+      options.remoteUrl,
+      options.ref,
+      options.subPath,
+      options.sshKeyPath ?? null,
+      options.sshKnownHostsPath ?? null,
+      options.signal,
+      options.depth,
+    );
+  }
+
   private resolvePolicy(taskId: string, mode: "coding" | "review"): Promise<string | undefined> {
     return Promise.resolve(this.deps.resolvePolicy?.({ taskId, mode }));
   }
@@ -370,6 +425,32 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
    * OpenShell is deny-by-default; without this the agent's CLI cannot reach the
    * model API (CONNECT is rejected with 403). No-op when the spec declares none.
    */
+  /** Record each provider before creating it, so restart recovery can remove it if VE stops mid-run. */
+  private async createManagedProviders(
+    key: string,
+    sandboxName: string,
+    taskId: string,
+    providers: readonly ManagedProviderSpec[],
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (providers.length === 0) return;
+    const names: string[] = [];
+    this.providerNames.set(key, names);
+    for (const provider of providers) {
+      names.push(provider.name);
+      await this.deps.managedProviderStore.recordManagedOpenShellProvider({
+        providerName: provider.name,
+        sandboxName,
+        taskHash: sandboxTaskHash(taskId),
+        createdAt: new Date(),
+      });
+      await this.deps.client.createProvider({
+        ...provider,
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    }
+  }
+
   private async applyEgress(
     name: string,
     egress: AgentSpec["egress"],
@@ -397,21 +478,21 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     return `${SANDBOX_WORKSPACE}/${basename(localPath)}`;
   }
 
-  /** Write the prompt to a host temp file, upload it into the sandbox, return the sandbox path. */
-  private async uploadPrompt(name: string, content: string, signal?: AbortSignal): Promise<string> {
+  /** Write content to a host temp file and upload it into the sandbox. */
+  private async uploadContent(name: string, content: string, dest: string, signal?: AbortSignal): Promise<string> {
     const tmp = join(tmpdir(), `ve-prompt-${randomUUID()}.txt`);
     await writeFile(tmp, content, "utf8");
     try {
       await this.deps.client.uploadToSandbox({
         name,
         localPath: tmp,
-        dest: SANDBOX_PROMPT_FILE,
+        dest,
         ...(signal !== undefined ? { signal } : {}),
       });
     } finally {
       await unlink(tmp).catch(() => undefined);
     }
-    return SANDBOX_PROMPT_FILE;
+    return dest;
   }
 
   private execTimeout(): { timeout: number } | Record<string, never> {
@@ -503,27 +584,17 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
     }
     const spec = adapter.buildReviewContainerSpec(input);
     const providerEnv = splitManagedProviderEnv(name, spec.env);
+    const mcpServers = providerEnv.env["VE_MCP_SERVERS"];
+    delete providerEnv.env["VE_MCP_SERVERS"];
 
     const policyYaml = (await this.resolvePolicy(taskId, "review")) ?? buildDefaultPolicyYaml();
     try {
-      if (providerEnv.provider !== undefined) {
-        this.providerNames.set(handle.containerId, providerEnv.provider.name);
-        await this.deps.managedProviderStore.recordManagedOpenShellProvider({
-          providerName: providerEnv.provider.name,
-          sandboxName: name,
-          taskHash: sandboxTaskHash(taskId),
-          createdAt: new Date(),
-        });
-        await this.deps.client.createProvider({
-          ...providerEnv.provider,
-          ...(input.abortSignal !== undefined ? { signal: input.abortSignal } : {}),
-        });
-      }
+      await this.createManagedProviders(handle.containerId, name, taskId, providerEnv.providers, input.abortSignal);
       await this.deps.client.createSandbox({
         name,
         from: spec.image,
         env: providerEnv.env,
-        ...(providerEnv.provider !== undefined ? { providers: [providerEnv.provider.name] } : {}),
+        ...(providerEnv.providers.length > 0 ? { providers: providerEnv.providers.map((provider) => provider.name) } : {}),
         labels: sandboxOwnershipLabels(taskId),
         policyYaml,
         beforeRetryCleanup: () => this.collectPolicyDenials(name, taskId, input.projectId),
@@ -543,7 +614,10 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       const repoDir = this.sandboxRepoPath(dir);
       await this.runPostCloneScript(name, handle.containerId, repoDir, input.abortSignal);
       const env = {
-        USER_PROMPT_FILE: await this.uploadPrompt(name, input.prompt, input.abortSignal),
+        USER_PROMPT_FILE: await this.uploadContent(name, input.prompt, SANDBOX_PROMPT_FILE, input.abortSignal),
+        ...(mcpServers !== undefined
+          ? { VE_MCP_SERVERS_FILE: await this.uploadContent(name, mcpServers, SANDBOX_MCP_SERVERS_FILE, input.abortSignal) }
+          : {}),
       };
       const result = await this.deps.client.execInSandbox({
         name,
@@ -591,27 +665,17 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       ? await adapter.buildContainerSpecWithPrompts(context, authEnv)
       : adapter.buildContainerSpec(context, authEnv);
     const providerEnv = splitManagedProviderEnv(name, spec.env);
+    const mcpServers = providerEnv.env["VE_MCP_SERVERS"];
+    delete providerEnv.env["VE_MCP_SERVERS"];
 
     const policyYaml = (await this.resolvePolicy(taskId, "coding")) ?? buildDefaultPolicyYaml();
     try {
-      if (providerEnv.provider !== undefined) {
-        this.providerNames.set(attemptKey, providerEnv.provider.name);
-        await this.deps.managedProviderStore.recordManagedOpenShellProvider({
-          providerName: providerEnv.provider.name,
-          sandboxName: name,
-          taskHash: sandboxTaskHash(taskId),
-          createdAt: new Date(),
-        });
-        await this.deps.client.createProvider({
-          ...providerEnv.provider,
-          ...(context.abortSignal !== undefined ? { signal: context.abortSignal } : {}),
-        });
-      }
+      await this.createManagedProviders(attemptKey, name, taskId, providerEnv.providers, context.abortSignal);
       await this.deps.client.createSandbox({
         name,
         from: spec.image,
         env: providerEnv.env,
-        ...(providerEnv.provider !== undefined ? { providers: [providerEnv.provider.name] } : {}),
+        ...(providerEnv.providers.length > 0 ? { providers: providerEnv.providers.map((provider) => provider.name) } : {}),
         labels: sandboxOwnershipLabels(taskId),
         policyYaml,
         beforeRetryCleanup: () => this.collectPolicyDenials(name, taskId, context.projectId),
@@ -631,7 +695,10 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       await this.runPostCloneScript(name, attemptKey, repoDir, context.abortSignal);
       const env: Record<string, string> = {};
       if (spec.userPromptContent !== undefined) {
-        env["USER_PROMPT_FILE"] = await this.uploadPrompt(name, spec.userPromptContent, context.abortSignal);
+        env["USER_PROMPT_FILE"] = await this.uploadContent(name, spec.userPromptContent, SANDBOX_PROMPT_FILE, context.abortSignal);
+      }
+      if (mcpServers !== undefined) {
+        env["VE_MCP_SERVERS_FILE"] = await this.uploadContent(name, mcpServers, SANDBOX_MCP_SERVERS_FILE, context.abortSignal);
       }
       const result = await this.deps.client.execInSandbox({
         name,
@@ -675,16 +742,23 @@ export class OpenShellWorkspaceRunner implements WorkspaceRunner {
       ? handle.containerId.slice("openshell:".length)
       : this.sandboxName(String(handle.taskId));
     const managedSandboxName = sandboxName.startsWith("ve-") ? sandboxName : `ve-${sandboxName}`;
-    const providerName = this.providerNames.get(handle.containerId);
+    const providerNames = this.providerNames.get(handle.containerId) ?? [];
     try {
       if (!this.removedSandboxes.has(handle.containerId)) {
         await this.deps.client.removeSandbox(managedSandboxName);
         this.removedSandboxes.add(handle.containerId);
       }
-      if (providerName !== undefined) {
-        await this.deps.client.removeProvider(providerName);
-        await this.deps.managedProviderStore.deleteManagedOpenShellProvider(providerName);
+      const failures: unknown[] = [];
+      for (const providerName of providerNames) {
+        try {
+          await this.deps.client.removeProvider(providerName);
+          await this.deps.managedProviderStore.deleteManagedOpenShellProvider(providerName);
+        } catch (error) {
+          failures.push(error);
+        }
       }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, "Failed to clean up managed providers");
     } finally {
       await this.deps.git.destroyWorkspace(handle.hostWorkspacePath);
       this.dirs.delete(handle.containerId);

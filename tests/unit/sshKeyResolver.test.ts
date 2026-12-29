@@ -54,6 +54,19 @@ describe("sshKeyResolver", () => {
     expect(isGeneratedSshFilePath(join(tmpdir(), "ve-ssh-key-0123456789abcdef.pem"))).toBe(false);
   });
 
+  it("keeps each key version in its own file so a stale snapshot cannot overwrite a rotated key", () => {
+    const rotatedKey = resolveKeyFromPem("rotated-key", "integration-rotation");
+    const staleKey = resolveKeyFromPem("original-key", "integration-rotation");
+    const rotatedPub = resolveAgentPubKeyPath("ssh-ed25519 AAAA rotated", "integration-rotation");
+    const stalePub = resolveAgentPubKeyPath("ssh-ed25519 AAAA original", "integration-rotation");
+
+    expect(staleKey).not.toBe(rotatedKey);
+    expect(readFileSync(rotatedKey, "utf8")).toBe("rotated-key");
+    expect(stalePub).not.toBe(rotatedPub);
+    expect(readFileSync(rotatedPub, "utf8")).toBe("ssh-ed25519 AAAA rotated\n");
+    expect(resolveKeyFromPem("private-key", "integration-a")).not.toBe(resolveKeyFromPem("private-key", "integration-b"));
+  });
+
   it("repairs generated file permissions before returning an existing path", () => {
     const keyPath = resolveKeyFromPem("private-key", "integration-mode");
     chmodSync(keyPath, 0o644);

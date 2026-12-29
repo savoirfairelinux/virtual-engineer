@@ -718,7 +718,9 @@ export class GerritStreamEventsManager implements IntegrationEventStreamManager 
         // querying SSH here would return nothing for general review feedback.
         const streamComment = extractStreamComment(payload, handle.config.sshUser);
         if (streamComment) {
-          await this.options.orchestrator.triggerFeedbackForChange(handle.integration.id, changeId, [streamComment]);
+          await this.options.orchestrator.triggerFeedbackForChange(
+            handle.integration.id, changeId, [streamComment], extractChangeProject(payload) ?? undefined,
+          );
         } else {
           await this.options.orchestrator.triggerFeedbackForChange(handle.integration.id, changeId);
         }

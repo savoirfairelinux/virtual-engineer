@@ -21,6 +21,20 @@ function wrap(json: unknown): string {
 }
 
 describe("review output contracts", () => {
+  it("supports structured existing thread references for hosted consolidation", () => {
+    expect(getReviewOutputJsonSchema("github", true)).toMatchObject({
+      required: expect.arrayContaining(["existingThreadFindings"]),
+      properties: { existingThreadFindings: { type: "array" } },
+    });
+    const result = parseReviewResult(wrap({
+      comments: [], summary: "Still blocked", changeOverview: "Updates validation.",
+      requiredAction: "Fix validation.", priorFindingAssessments: [],
+      reviewAction: "REQUEST_CHANGES", replies: [],
+      existingThreadFindings: [{ threadId: "thread-1", severity: "error" }],
+    }), "github");
+    expect(result.existingThreadFindings).toEqual([{ threadId: "thread-1", severity: "error" }]);
+  });
+
   it("uses the native decision field for each review integration", () => {
     const gerrit = getReviewOutputContract("gerrit");
     const github = getReviewOutputContract("github");

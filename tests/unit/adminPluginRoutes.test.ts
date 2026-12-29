@@ -685,6 +685,34 @@ describe("Admin API — Plugin & Integration routes", () => {
   });
 
   describe("PUT /api/admin/integrations/:id", () => {
+    it("hides legacy GitHub author defaults and clears them when editing only the author name", async () => {
+      await integrationStore.upsertIntegration({
+        id: "github-legacy-author",
+        provider: "github",
+        name: "GitHub",
+        enabled: false,
+        configJson: JSON.stringify({
+          gitAuthorName: "Virtual Engineer",
+          gitAuthorEmail: "ve@virtual-engineer.local",
+        }),
+      });
+
+      const { body: listing } = await fetchFromServer(server, "/api/admin/integrations");
+      expect(listing["integrations"]).toContainEqual(expect.objectContaining({
+        id: "github-legacy-author",
+        config: {},
+      }));
+
+      const { status } = await fetchFromServer(server, "/api/admin/integrations/github-legacy-author", {
+        method: "PUT",
+        body: { config: { gitAuthorName: "Custom Bot" } },
+      });
+
+      expect(status).toBe(200);
+      const stored = await integrationStore.getIntegration("github-legacy-author");
+      expect(JSON.parse(stored!.configJson)).toEqual({ gitAuthorName: "Custom Bot" });
+    });
+
     it("updates an integration", async () => {
       const { body: createBody } = await fetchFromServer(server, "/api/admin/integrations", {
         method: "POST",

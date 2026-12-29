@@ -42,6 +42,7 @@ There is no `PUBLIC_BASE_URL` env var in `ConfigSchema`; a `publicBaseUrl` value
 | `MAX_RETRY_ATTEMPTS` | `5` | **DB-managed** seed only. Per-ticket cap; polling skips tickets once exceeded. |
 | `MAX_COMMITS_PER_CYCLE` | `10` | Upper bound on commits the agent may create in one cycle. |
 | `AGENT_TIMEOUT_MS` | `3_600_000` | **DB-managed** seed only. Host-side agent timeout (60 min); the live value lives in `app_settings` and is edited at runtime via admin UI → System Settings. |
+| `SHUTDOWN_DRAIN_TIMEOUT_MS` | `900_000` | On SIGTERM/SIGINT, how long running agent workflows may finish (15 min), measured from shutdown initiation. No new cycle starts while draining; queued tasks can resume after restart. `0` skips the workflow wait but still shuts down intake; a second signal abandons the wait. `scripts/start.sh` derives the container's `--stop-timeout` from it (plus 30 s), stops the running orchestrator before gateway changes or container replacement, and passes the same effective value to the container with `-e`. |
 | `TICKET_CLOSE_MAX_RETRIES` | `5` | **DB-managed** seed only. `pRetry` retry count for `closeTicket()`'s ticket-closing call after MERGED; the live value lives in `app_settings` and is edited at runtime via admin UI → System Settings. |
 | `TICKET_CLOSE_RETRY_MIN_TIMEOUT_MS` | `5000` | **DB-managed** seed only. `pRetry` minimum backoff (ms) between ticket-close retries; the live value lives in `app_settings` and is edited at runtime via admin UI → System Settings. |
 | `MAX_REVIEW_COMMENTS` | `20` | Max inline comments posted per review pass; the rest are folded into the summary. |
@@ -67,6 +68,7 @@ These are read directly from `process.env` and are **not** part of `AppConfig`:
 | `OPENSHELL_GATEWAY` / `OPENSHELL_GATEWAY_ENDPOINT` | — | `src/runtime/runtimeStartup.ts` (`resolveOpenShellGateway`) | Gateway endpoint used for the startup health probe; `OPENSHELL_GATEWAY` wins. |
 | `OPENSHELL_OIDC_CLIENT_SECRET` | — | `src/index.ts` | Presence enables the OpenShell client-credentials re-login path. |
 | `VE_GIT_SHA` / `VE_BUILD_DATE` | — | `src/version.ts` | Build metadata reported at startup, by `GET /api/admin/status`, and in the admin top bar. `scripts/start.sh` passes them as orchestrator image build args. Without `VE_GIT_SHA`, a local checkout uses `git rev-parse --short HEAD`. The version always comes from the root `package.json`. |
+| `COPILOT_DISABLE_BUILTIN_MCPS` | — | `src/agents/copilotAdapter.ts`, `agent-worker/src/providers/copilot.ts` (`disableBuiltinGitHubMcp`) | When `1`, the Copilot adapter forwards it to review sandboxes and the worker adds `github-mcp-server` to `disabledMcpServers` in `$HOME/.copilot/settings.json` before starting the CLI, so the agent cannot read live GitHub content. Intended for offline replays and benchmarks of past changes; leave unset in production. |
 | `SSH_AUTH_SOCK` | — | `src/admin/adminIntegrationRoutes.ts`, `src/admin/skillSourceDiscovery.ts` | Host-side SSH agent for admin-side discovery/validation only; never forwarded into a sandbox. |
 
 ### Docker launcher
@@ -78,6 +80,17 @@ These launcher settings are not part of `AppConfig`:
 |---|---|---|
 | `AGENT_ENGINES` | _(empty)_ | Extra engine images to build on top of the admin selection: comma-separated engine ids or `all`. Unknown ids abort the launcher. |
 | `REVIEW_DIFF_TMPFS_SIZE` | `2g` | Size limit for the orchestrator's `/tmp/ve-review-diffs` tmpfs, shared by concurrent Gerrit diff fetches. Accepts a positive integer followed by `m` (MiB) or `g` (GiB); empty uses the default, zero and malformed values fail before startup side effects. |
+| `VE_IMAGE_TAG` | _(empty)_ | Release version (`X.Y.Z` or `vX.Y.Z`). When set, the launcher pulls the published orchestrator and agent-engine images for that release and tags them under the local names instead of building this checkout; an image already present is reused offline. `scripts/update.sh` sets it. Empty builds locally. |
+| `VE_IMAGE_REPO` | `docker.io/sflinux/virtual-engineer` | Orchestrator image repository for `VE_IMAGE_TAG`. |
+| `VE_AGENT_IMAGE_REPO` | `docker.io/sflinux/virtual-engineer-workspace` | Agent image repository for `VE_IMAGE_TAG`, shared by every engine: Copilot is tagged `<version>`, other engines `<version>-<engine>`. |
+
+`scripts/update.sh` (see [architecture.md](architecture.md#deployment)) reads the
+same `.env` plus `VE_UPDATE_REMOTE` (Git remote with release tags, default
+`origin`), `VE_UPDATE_HEALTH_TIMEOUT` (seconds, default 300),
+`VE_UPDATE_KEEP_BACKUPS` (default 3) and `VE_RELEASES_API` (latest-release
+endpoint, default the GitHub API). `VE_RELEASES_API` also configures the
+release checker used by the Admin API and Updates panel; shell environment
+values override `.env` for the host updater.
 
 This remains RAM-backed storage (potentially swapped), not a disk quota. Size it
 for available memory and concurrent reviews; Git shallow fetches can still be

@@ -130,6 +130,23 @@ describe("NodeGitRunner", () => {
     expect((error as GitCommandError).stdout.length).toBeLessThanOrEqual(128);
   });
 
+  it("returns successful stdout verbatim with rawStdout but still redacts failures", async () => {
+    const data = "- [ ] Authorization: not applicable\n- [ ] token: n/a\n- [ ] Docs updated\n";
+    const success = await runner.run([
+      "-e",
+      `process.stdout.write(${JSON.stringify(data)}); process.stderr.write("Authorization: Bearer s3cret")`,
+    ], { cwd: process.cwd(), rawStdout: true });
+    expect(success.stdout).toBe(data);
+    expect(success.stderr).not.toContain("s3cret");
+
+    const error = await runner.run([
+      "-e",
+      "process.stdout.write('https://oauth2:raw-secret@git.example.test/r.git'); process.exit(2)",
+    ], { cwd: process.cwd(), rawStdout: true }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GitCommandError);
+    expect((error as GitCommandError).stdout).not.toContain("raw-secret");
+  });
+
   it("redacts successful output and never includes credential-bearing args in errors", async () => {
     const credential = "https://oauth2:another-secret@git.example.test/group/repo.git";
     const success = await runner.run([

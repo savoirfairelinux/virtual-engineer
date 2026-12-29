@@ -322,6 +322,28 @@ describe("normalizeAgentEvent", () => {
     expect(result.message).toBe("📝 Review not needed: clean merge");
   });
 
+  it("labels deep review stage events with their stage", () => {
+    const label = (type: string, data: Record<string, unknown>): string =>
+      normalizeAgentEvent({ ...baseEvent, type, data }).message;
+    expect(label("review.stage_started", { stageId: "logic", attempt: 2 })).toBe("📝 Deep review stage logic retrying (attempt 2)…");
+    expect(label("review.stage_completed", { stageId: "rank", comments: 1, durationMs: 5 })).toBe("📝 Deep review stage rank completed (1 comment)");
+    expect(label("review.stage_failed", { stageId: "state", attempt: 1, error: "boom" })).toBe("📝 Deep review stage state failed: boom");
+  });
+
+  it("labels review code tool events", () => {
+    const event = (type: string, data: Record<string, unknown>) => normalizeAgentEvent({ ...baseEvent, type, data });
+    expect(event("review.code_tool_ready", { tool: "code_graph", durationMs: 2850 })).toEqual(expect.objectContaining({
+      category: "review",
+      message: "🧭 code_graph ready (2.9s)",
+    }));
+    expect(event("review.code_tool_failed", { tool: "code_graph", error: "init timed out" }).message)
+      .toBe("⚠️ code_graph unavailable: init timed out");
+    expect(event("review.code_tool_unsupported", { tool: "git_history" }).message)
+      .toBe("⚠️ git_history is not supported by this agent engine");
+    expect(event("review.code_tools_prepared", { servers: ["ve-code-graph", "ve-git-history"] }).message)
+      .toBe("🧭 Code tools available: ve-code-graph, ve-git-history");
+  });
+
 });
 
 // ── Deep-search in SDK event structures ─────────────────────────────────────

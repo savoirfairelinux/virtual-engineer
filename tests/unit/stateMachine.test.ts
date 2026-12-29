@@ -82,6 +82,7 @@ describe("validateTransition", () => {
     it("allows the canonical review happy path", () => {
       expect(validateTransition("REVIEW_PENDING", "REVIEW_RUNNING")).toBe("valid");
       expect(validateTransition("REVIEW_RUNNING", "REVIEW_COMMENTING")).toBe("valid");
+      expect(validateTransition("REVIEW_RUNNING", "REVIEW_PENDING")).toBe("valid");
       expect(validateTransition("REVIEW_COMMENTING", "REVIEW_WATCHING")).toBe("valid");
       expect(validateTransition("REVIEW_WATCHING", "REVIEW_DONE")).toBe("valid");
     });

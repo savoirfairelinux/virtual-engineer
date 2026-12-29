@@ -912,12 +912,13 @@ function mergeIntegrationConfig(integration: Integration, updates: Record<string
     }
   }
 
-  return merged;
+  return descriptor.normalizeStoredConfig?.(merged) ?? merged;
 }
 
 /** Return the integration's stored config with schema-unknown keys stripped. */
 function getStoredIntegrationConfig(integration: Integration): Record<string, unknown> {
-  return stripUnknownIntegrationConfig(integration.provider, parseConfig(integration.configJson));
+  const config = stripUnknownIntegrationConfig(integration.provider, parseConfig(integration.configJson));
+  return getProviderDescriptor(integration.provider)?.normalizeStoredConfig?.(config) ?? config;
 }
 
 /**

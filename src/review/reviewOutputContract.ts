@@ -42,6 +42,10 @@ const HostedPayloadShape = {
   changeOverview: z.string().trim().min(1),
   requiredAction: z.string(),
   priorFindingAssessments: z.array(PriorFindingAssessmentSchema),
+  existingThreadFindings: z.array(z.object({
+    threadId: z.string().min(1),
+    severity: z.enum(["error", "warning", "info"]),
+  }).strict()).optional(),
 };
 
 const DecisionSchema = z.union([z.literal(-1), z.literal(0), z.literal(1)]);
@@ -222,11 +226,33 @@ export function getReviewOutputContract(kind: string): string {
   return CONTRACTS[kind];
 }
 
-export function getReviewOutputJsonSchema(kind: string): Record<string, unknown> {
+export function getReviewOutputJsonSchema(kind: string, includeExistingThreadFindings = false): Record<string, unknown> {
   if (!isReviewOutputContractKind(kind)) {
     throw new Error(`Unsupported review output contract: ${kind}`);
   }
-  return REVIEW_OUTPUT_JSON_SCHEMAS[kind];
+  if (!includeExistingThreadFindings || kind === "gerrit") return REVIEW_OUTPUT_JSON_SCHEMAS[kind];
+  const decision = kind === "github" ? "reviewAction" : "approvalAction";
+  return {
+    type: "object",
+    properties: {
+      ...HOSTED_JSON_SCHEMA_PROPERTIES,
+      [decision]: { type: "string", enum: kind === "github" ? ["APPROVE", "REQUEST_CHANGES", "COMMENT"] : ["APPROVE", "UNAPPROVE", "COMMENT"] },
+      existingThreadFindings: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            threadId: { type: "string", minLength: 1 },
+            severity: { type: "string", enum: ["error", "warning", "info"] },
+          },
+          required: ["threadId", "severity"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["comments", "summary", "replies", "changeOverview", "requiredAction", "priorFindingAssessments", decision, "existingThreadFindings"],
+    additionalProperties: false,
+  };
 }
 
 export function appendReviewOutputContract(systemPrompt: string, kind: string): string {

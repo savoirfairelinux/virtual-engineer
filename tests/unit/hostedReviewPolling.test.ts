@@ -98,13 +98,17 @@ function splitRepository(repoKey: string): { owner: string; repo: string } {
   return { owner, repo };
 }
 
-function makeVcsConnector(provider: Provider, repoKey: string): VcsConnector {
+function makeVcsConnector(provider: Provider, context?: IntegrationBindingContext): VcsConnector {
+  const { repoKey = "", targetBranch } = context ?? {};
+  const branchConfig = targetBranch === undefined ? {} : { targetBranch };
   const identity = { token: "test-token", gitAuthorName: "VE", gitAuthorEmail: "ve@example.test" };
   return provider === "github"
     ? new GitHubVcsConnector({
-      apiBaseUrl: "https://api.github.com", host: "github.com", ...splitRepository(repoKey), ...identity,
+      apiBaseUrl: "https://api.github.com", host: "github.com", ...splitRepository(repoKey), ...identity, ...branchConfig,
     }, gitRunner())
-    : new GitLabVcsConnector({ baseUrl: "https://gitlab.example.test", projectId: repoKey, ...identity }, gitRunner());
+    : new GitLabVcsConnector({
+      baseUrl: "https://gitlab.example.test", projectId: repoKey, ...identity, ...branchConfig,
+    }, gitRunner());
 }
 
 function makeReviewConnector(provider: Provider, repoKey: string): ReviewConnector {
@@ -123,7 +127,7 @@ function makeTarget(provider: Provider): ProjectPushTargetRecord {
     integrationId: `${provider}-1`,
     repoKey: PROVIDERS[provider].repoKey,
     cloneUrl: `https://git.example.test/${PROVIDERS[provider].repoKey}.git`,
-    targetBranch: "main",
+    targetBranch: "staging",
     role: "primary",
     commitOrder: 1,
     localPath: ".",
@@ -140,7 +144,7 @@ function makeOrchestrator(
   repositories: RepositoryConnectors[] = [{
     integrationId: `${provider}-1`,
     repoKey: PROVIDERS[provider].repoKey,
-    vcs: makeVcsConnector(provider, PROVIDERS[provider].repoKey),
+    vcs: makeVcsConnector(provider, makeTarget(provider)),
     review: makeReviewConnector(provider, PROVIDERS[provider].repoKey),
   }],
 ): Orchestrator {
@@ -211,7 +215,7 @@ describe.each(["github", "gitlab"] as const)("%s repository-scoped review feedba
     store.close();
   });
 
-  it("processes and resolves colliding native comment IDs on their exact integration and repository", async () => {
+  it.each(["immediate", "resumed"])("routes colliding native comment IDs through %s retries", async (retry) => {
     const sources = [
       { integrationId: "hosted-1", repoKey: "team/api", host: "primary.example.test", commentId: 101 },
       { integrationId: "hosted-1", repoKey: "team/ui", host: "primary.example.test", commentId: 202 },
@@ -312,9 +316,18 @@ describe.each(["github", "gitlab"] as const)("%s repository-scoped review feedba
       await store.transition(task.taskId, "AGENT_RUNNING");
       await store.transition(task.taskId, "IN_REVIEW");
     });
-    Object.assign(orchestrator, { runAgentCycle });
+    const interrupted = vi.fn().mockResolvedValue(undefined);
+    Object.assign(orchestrator, { runAgentCycle: retry === "resumed" ? interrupted : runAgentCycle });
 
     await orchestrator.handleReviewEvent(makeExternalChangeId("42"), TASK_ID);
+
+    if (retry === "resumed") {
+      expect(interrupted).toHaveBeenCalledOnce();
+      expect(resolved).toEqual([]);
+      const restarted = makeOrchestrator(store, provider, repositories);
+      Object.assign(restarted, { runAgentCycle });
+      await restarted.resumeStalledCodeGenTask(TASK_ID);
+    }
 
     expect(runAgentCycle).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ taskId: TASK_ID, state: "RETRY_CYCLE" }),
@@ -337,13 +350,16 @@ describe.each(["github", "gitlab"] as const)("%s repository-scoped review feedba
 
 describe.each(["github", "gitlab"] as const)("%s native review polling", (provider) => {
   const { repoKey } = PROVIDERS[provider];
+  const target = makeTarget(provider);
   let store: SqliteStateStore;
   let review: { state: ReviewState };
+  let fetchMock: ReturnType<typeof providerApi>;
 
   beforeEach(async () => {
     store = await SqliteStateStore.create(":memory:");
     review = { state: "open" };
-    vi.stubGlobal("fetch", providerApi(provider, review));
+    fetchMock = providerApi(provider, review);
+    vi.stubGlobal("fetch", fetchMock);
     await store.createTask(TASK_ID, makeTicketId("ticket-1"), "Add feature");
     (store as unknown as { raw: Database.Database }).raw
       .prepare("UPDATE tasks SET state = 'IN_REVIEW', project_id = 'proj-1' WHERE task_id = ?")
@@ -352,13 +368,13 @@ describe.each(["github", "gitlab"] as const)("%s native review polling", (provid
       stateStore: store,
       workspaceRunner: { listTrustedRepoPaths: () => ["."], execGitInVolume: vi.fn().mockResolvedValue("1\n") },
       resolveVcsConnectorForTarget: (_integrationId, context) =>
-        Promise.resolve(makeVcsConnector(provider, context?.repoKey ?? "")),
+        Promise.resolve(makeVcsConnector(provider, context)),
       resolvePushRef: (_task, compute) => Promise.resolve(compute()),
     });
     await pushService.pushProjectChanges(
       { taskId: TASK_ID, ticketTitle: "Add feature", pushRef: null },
       { taskId: TASK_ID, containerId: "sandbox-1", hostWorkspacePath: "/tmp/workspace" },
-      [makeTarget(provider)],
+      [target],
       "feat: add feature",
       [{ repoKey, sha: "sha-1", subject: "feat: add feature", body: "", changeId: `I${"1".repeat(40)}`, files: [] }],
     );
@@ -377,6 +393,15 @@ describe.each(["github", "gitlab"] as const)("%s native review polling", (provid
     await new PollingLoop({ ticketIntervalMs: 30_000, maxRetryAttempts: 5 }, orchestrator, store).pollInReviewTasks();
     return { runAgentCycle };
   }
+
+  it("creates the review against the configured push target branch", () => {
+    const url = provider === "github" ? `${GITHUB_API}/pulls` : GITLAB_MR_API;
+    const field = provider === "github" ? "base" : "target_branch";
+    const request = fetchMock.mock.calls.find(([input, init]) => input === url && init?.method === "POST");
+    const body = request?.[1]?.body;
+    if (typeof body !== "string") throw new Error("Missing review creation request body");
+    expect(JSON.parse(body)).toMatchObject({ [field]: target.targetBranch });
+  });
 
   it("records only the native per-repository change, without a task-level id", async () => {
     expect((await store.getTask(TASK_ID))?.externalChangeId).toBeNull();

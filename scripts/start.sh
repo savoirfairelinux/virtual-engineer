@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # start.sh — One-shot setup + launch for Virtual Engineer.
-#   Builds the agent + orchestrator images, starts an OpenShell gateway using
+#   Builds the agent + orchestrator images (or pulls published release images
+#   when VE_IMAGE_TAG is set), starts an OpenShell gateway using
 #   its Docker compute driver by default, and runs the orchestrator. The
 #   experimental Kubernetes driver remains available as an explicit opt-in.
 #
@@ -10,11 +11,17 @@
 #
 # Optional environment variables:
 #   DATA_DIR       (default: ./data)
+#   UPDATER_STATE_DIR (default: $XDG_STATE_HOME/virtual-engineer/updater or
+#                      $HOME/.local/state/virtual-engineer/updater)
 #   OPENSHELL_STATE_DIR (default: $XDG_STATE_HOME/virtual-engineer or
 #                        $HOME/.local/state/virtual-engineer) persistent local
 #                        OpenShell/Keycloak bootstrap state
 #   OPENSHELL_COMPUTE_DRIVER (default: docker; kubernetes is experimental)
 #   AGENT_ENGINES  extra agent engine images to build (e.g. "claude,aider" or "all")
+#   VE_IMAGE_TAG   release version (e.g. 0.4.0): pull published images instead
+#                  of building from this checkout (set by scripts/update.sh)
+#   VE_IMAGE_REPO / VE_AGENT_IMAGE_REPO  published image repositories
+#                  (default: docker.io/sflinux/virtual-engineer[-workspace])
 #   K3S_KUBECONFIG (default: /etc/rancher/k3s/k3s.yaml)  k3s admin kubeconfig path
 #   OPENSHELL_OIDC_ISSUER external Keycloak realm issuer URL; omit with the
 #     client secret to use the managed local Keycloak
@@ -24,6 +31,8 @@
 #   K3S_VERSION (default: v1.32.3+k3s1) fresh-install pin and minimum supported version
 #   AGENT_SANDBOX_VERSION (default: v0.5.1) pinned controller manifest version
 #   AGENT_SANDBOX_MANIFEST_SHA256 verified manifest digest for that version
+#   SHUTDOWN_DRAIN_TIMEOUT_MS (default: 900000) how long a restart waits for
+#     running agent cycles before stopping the orchestrator
 
 set -euo pipefail
 
@@ -65,7 +74,7 @@ while [[ $# -gt 0 ]]; do
     --no-k3s-install)
       K3S_INSTALL=false; shift ;;
     --help|-h)
-      sed -n '2,18p' "$0"; exit 0 ;;
+      sed -n '2,/^$/p' "$0"; exit 0 ;;
     *)
       error "Unknown argument: $1. Run ./scripts/start.sh --help" ;;
   esac
@@ -73,8 +82,20 @@ done
 DATA_DIR="${DATA_DIR:-$ROOT_DIR/data}"
 K3S_KUBECONFIG="${K3S_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 OPENSHELL_GW_LOCAL_PORT="${OPENSHELL_GW_LOCAL_PORT:-30808}"
+# The container gets this exact value (-e below) so its drain matches the
+# docker stop timeout even when the setting comes from the shell, not .env.
+SHUTDOWN_DRAIN_TIMEOUT_MS="${SHUTDOWN_DRAIN_TIMEOUT_MS:-$DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS}"
+ORCH_STOP_TIMEOUT=$(orchestrator_stop_timeout "$SHUTDOWN_DRAIN_TIMEOUT_MS") \
+  || error "Invalid shutdown drain timeout."
 REVIEW_DIFF_TMPFS_SIZE=$(normalize_review_diff_tmpfs_size "${REVIEW_DIFF_TMPFS_SIZE:-}") \
   || error "Invalid review diff tmpfs size."
+VE_IMAGE_TAG="${VE_IMAGE_TAG:-}"
+if [[ -n "$VE_IMAGE_TAG" ]]; then
+  VE_IMAGE_TAG=$(normalize_release_version "$VE_IMAGE_TAG") || error "Invalid VE_IMAGE_TAG."
+  VE_IMAGE_REPO="${VE_IMAGE_REPO:-$DEFAULT_VE_IMAGE_REPO}"
+  VE_AGENT_IMAGE_REPO="${VE_AGENT_IMAGE_REPO:-$DEFAULT_VE_AGENT_IMAGE_REPO}"
+  info "Using published release images ${VE_IMAGE_TAG} instead of local builds."
+fi
 
 # ─── Ensure a directory exists and is owned by the current user ───────────────
 ensure_dir() {
@@ -103,6 +124,21 @@ reclaim_root_owned_tree() {
 
 ensure_dir "$DATA_DIR"    755
 DATA_DIR="$(cd "$DATA_DIR" && pwd)"
+UPDATER_STATE_DIR=$(resolve_updater_state_dir \
+  "${UPDATER_STATE_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:-}") \
+  || error "Cannot resolve the host updater state directory."
+[[ "$UPDATER_STATE_DIR" == /* ]] || UPDATER_STATE_DIR="$ROOT_DIR/$UPDATER_STATE_DIR"
+UPDATER_STATE_DIR=$(realpath -m -- "$UPDATER_STATE_DIR") \
+  || error "Cannot resolve the host updater state directory."
+CANONICAL_DATA_DIR=$(realpath -e -- "$DATA_DIR") \
+  || error "Cannot resolve DATA_DIR."
+if [[ "$UPDATER_STATE_DIR" == "$CANONICAL_DATA_DIR" \
+    || "$UPDATER_STATE_DIR/" == "$CANONICAL_DATA_DIR/"* ]]; then
+  error "UPDATER_STATE_DIR must be outside the container-writable data directory."
+fi
+ensure_dir "$UPDATER_STATE_DIR" 700
+ensure_dir "$UPDATER_STATE_DIR/shared" 755
+ensure_dir "$UPDATER_STATE_DIR/logs" 700
 OPENSHELL_PORT_FORWARD_PID="${DATA_DIR}/.openshell-port-forward.pid"
 OPENSHELL_CONFIG_DIR="${DATA_DIR}/openshell-cli-config"
 ensure_dir "$OPENSHELL_CONFIG_DIR" 700
@@ -440,22 +476,47 @@ for engine in "${AGENT_ENGINES_TO_BUILD[@]}"; do
     marker="${DATA_DIR}/.agent-image-hash-${engine}"
   fi
   image=$(agent_engine_image "$AGENT_BASE_IMAGE" "$engine")
-  if [[ "$(cat "$marker" 2>/dev/null || true)" == "$AGENT_HASH" ]] \
+  # The marker records what the runtime holds: build inputs for local builds,
+  # the image id for published images.
+  if [[ -n "$VE_IMAGE_TAG" ]]; then
+    use_published_image \
+      "$(published_agent_image "$VE_AGENT_IMAGE_REPO" "$VE_IMAGE_TAG" "$engine")" "$image" \
+      || error "Could not pull the ${engine} agent image for release ${VE_IMAGE_TAG}."
+    expected_marker="image:$(docker image inspect "$image" --format '{{.Id}}')"
+  else
+    expected_marker="$AGENT_HASH"
+  fi
+  if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+    docker image inspect "$image" >/dev/null 2>&1 \
+      || error "Saved rollback agent image ${image} is unavailable."
+    if [[ "$OPENSHELL_COMPUTE_DRIVER" != "docker" ]] \
+       && ! agent_image_present_in_k3s "$image"; then
+      info "Importing saved rollback image ${image} into k3s containerd..."
+      if ! docker save "$image" | sudo k3s ctr -n k8s.io images import - >/dev/null; then
+        error "Could not import saved rollback agent image ${image} into k3s."
+      fi
+    fi
+    info "Reusing saved rollback agent image ${image}."
+    continue
+  fi
+  if [[ "$(cat "$marker" 2>/dev/null || true)" == "$expected_marker" ]] \
      && agent_image_present_in_runtime "$image"; then
     info "Agent image ${image} up to date — skipping build."
     continue
   fi
-  info "Building agent image ${image}..."
-  docker build -f Dockerfile.agent --target "$target" -t "$image" .
+  if [[ -z "$VE_IMAGE_TAG" ]]; then
+    info "Building agent image ${image}..."
+    docker build -f Dockerfile.agent --target "$target" -t "$image" .
+  fi
   if [[ "$OPENSHELL_COMPUTE_DRIVER" == "docker" ]]; then
-    echo "$AGENT_HASH" > "$marker"
+    echo "$expected_marker" > "$marker"
   elif agent_image_present_in_k3s "$image"; then
     info "The exact agent image ${image} is already present in k3s; skipping import."
-    echo "$AGENT_HASH" > "$marker"
+    echo "$expected_marker" > "$marker"
   else
     info "Importing ${image} into k3s containerd (k8s.io namespace)..."
     if docker save "$image" | sudo k3s ctr -n k8s.io images import - >/dev/null; then
-      echo "$AGENT_HASH" > "$marker"
+      echo "$expected_marker" > "$marker"
     else
       error "Could not import agent image ${image} into k3s."
     fi
@@ -499,7 +560,17 @@ ORCH_HASH=$(printf '%s\n%s\n%s\n%s\n' "$OPENSHELL_VERSION" "$OPENSHELL_INSTALLER
   tsconfig.json tsconfig.admin-ui.json tsconfig.admin-ui-tests.json vite.admin.config.ts)" \
   | sha256sum | cut -d' ' -f1)
 ORCH_MARKER="${DATA_DIR}/.orchestrator-image-hash"
-if [[ "$(cat "$ORCH_MARKER" 2>/dev/null || true)" == "$ORCH_HASH" ]] \
+if [[ "${VE_ROLLBACK_REUSE_IMAGES:-}" == "1" ]]; then
+  docker image inspect virtual-engineer:latest >/dev/null 2>&1 \
+    || error "Saved rollback orchestrator image virtual-engineer:latest is unavailable."
+  info "Reusing saved rollback orchestrator image."
+elif [[ -n "$VE_IMAGE_TAG" ]]; then
+  use_published_image "${VE_IMAGE_REPO}:${VE_IMAGE_TAG}" virtual-engineer:latest \
+    || error "Could not pull the orchestrator image for release ${VE_IMAGE_TAG}."
+  # A non-hash marker forces a rebuild if this checkout later returns to local builds.
+  echo "image:$(docker image inspect virtual-engineer:latest --format '{{.Id}}')" > "$ORCH_MARKER"
+  info "Orchestrator image: ${VE_IMAGE_REPO}:${VE_IMAGE_TAG}"
+elif [[ "$(cat "$ORCH_MARKER" 2>/dev/null || true)" == "$ORCH_HASH" ]] \
    && docker image inspect virtual-engineer:latest >/dev/null 2>&1; then
   info "Orchestrator image up to date (inputs unchanged) — skipping build."
 else
@@ -514,6 +585,14 @@ else
     -t virtual-engineer:latest .
   echo "$ORCH_HASH" > "$ORCH_MARKER"
 fi
+
+drain_orchestrator() {
+  if [[ "$(docker inspect --format='{{.State.Running}}' ve-orchestrator 2>/dev/null)" == "true" ]]; then
+    info "Stopping ve-orchestrator; it lets running agent cycles finish first (up to ${ORCH_STOP_TIMEOUT}s)..."
+    docker stop --time "$ORCH_STOP_TIMEOUT" ve-orchestrator >/dev/null \
+      || error "Could not stop ve-orchestrator cleanly; leaving the gateway and container unchanged."
+  fi
+}
 
 if [[ "$OPENSHELL_COMPUTE_DRIVER" == "kubernetes" ]]; then
 # ─── Locate helm (user-local install or system) ──────────────────────────────
@@ -590,6 +669,7 @@ if KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" status openshell -n virtual-engineer
         -l 'app.kubernetes.io/name=openshell' -n virtual-engineer --timeout=5s >/dev/null 2>&1; then
   info "OpenShell gateway already deployed with current values — skipping Helm upgrade."
 else
+  drain_orchestrator
   info "Deploying OpenShell gateway via Helm into k3s (namespace: virtual-engineer)..."
   KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" upgrade --install openshell \
     "oci://ghcr.io/nvidia/openshell/helm-chart@${OPENSHELL_CHART_DIGEST}" \
@@ -616,6 +696,7 @@ else
 fi
 
 # Refresh the loopback-only gateway tunnel used by the Docker orchestrator.
+drain_orchestrator
 stop_managed_openshell_port_forward \
   "$OPENSHELL_PORT_FORWARD_PID" "$OPENSHELL_GW_LOCAL_PORT" "$ROOT_DIR" \
   || error "Could not stop the previous OpenShell gateway tunnel."
@@ -692,6 +773,7 @@ if ! docker run --rm --network host \
   error "OpenShell gateway tunnel or mTLS authentication failed. See ${DATA_DIR}/openshell-port-forward.log"
 fi
 else
+  drain_orchestrator
   stop_managed_openshell_port_forward \
     "$OPENSHELL_PORT_FORWARD_PID" "$OPENSHELL_GW_LOCAL_PORT" "$ROOT_DIR" \
     || error "Could not stop the previous OpenShell gateway tunnel."
@@ -826,8 +908,7 @@ OPENSHELL_GATEWAY_ARGS=(
 )
 
 # ─── Idempotent container restart ─────────────────────────────────────────────
-# The tunnel is reconciled first so rerunning this script repairs a dead
-# gateway connection even when the current orchestrator image is still running.
+# Gateway reconciliation may already have stopped the old orchestrator.
 SSH_AGENT_ARGS=()
 if [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; then
   info "SSH agent detected at $SSH_AUTH_SOCK — forwarding into container."
@@ -840,14 +921,18 @@ DOCKER_RUN_ARGS=(
   -d
   --name ve-orchestrator
   --restart unless-stopped
+  --stop-timeout "$ORCH_STOP_TIMEOUT"
   --network host
   "${OIDC_DOCKER_HOST_ARGS[@]}"
   --env-file "$ROOT_DIR/.env"
   -e DATABASE_PATH=/app/data/virtual-engineer.db
+  -e VE_UPDATER_SHARED_DIR=/app/updater-state
+  -e "SHUTDOWN_DRAIN_TIMEOUT_MS=${SHUTDOWN_DRAIN_TIMEOUT_MS}"
   -e GH_CONFIG_DIR=/ve-gh
   --security-opt label:disable
   -v /etc/localtime:/etc/localtime:ro
   -v "$DATA_DIR:/app/data:Z"
+  -v "$UPDATER_STATE_DIR/shared:/app/updater-state:ro,Z"
   -v "$HOME/.config/gh:/ve-gh:ro"
   --tmpfs "/tmp/ve-review-diffs:rw,size=${REVIEW_DIFF_TMPFS_SIZE}"
   "${SSH_AGENT_ARGS[@]}"
@@ -865,12 +950,13 @@ STORED_RUN_CONFIG_HASH=$(cat "$RUN_CONFIG_MARKER" 2>/dev/null || true)
 
 if should_reuse_container \
   "$IS_RUNNING" "$RUNNING_ID" "$LATEST_ID" "$STORED_RUN_CONFIG_HASH" "$RUN_CONFIG_HASH"; then
-  info "ve-orchestrator is already running the latest image; gateway tunnel refreshed."
+  info "ve-orchestrator is already running the latest image and configuration."
   info "Logs : docker logs -f ve-orchestrator"
   exit 0
 fi
 
 if [[ -n "$RUNNING_ID" ]]; then
+  drain_orchestrator
   info "Removing existing ve-orchestrator container..."
   docker rm -f ve-orchestrator
 fi

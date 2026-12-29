@@ -19,15 +19,21 @@ import type { CopilotSession, AssistantMessageEvent, SessionConfig } from '@gith
 import { spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import { createConnection } from 'net';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 import { buildCopilotCliArgs, buildCopilotNetworkEnvironment } from '../copilotCliArgs.js';
 import {
   createNativeReviewPermissionHandler,
   createReviewPermissionHandler,
   createToolAuthorizingPermissionHandler,
+  restrictMcpTools,
   restrictNetworkPermissionHandler,
 } from '../networkGuard.js';
+import { mcpServerConnection } from '../mcpServers.js';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
@@ -102,10 +108,6 @@ export function buildNativeReviewPrompt(vePrompt: string, repositoryRoot: string
 }
 
 // Git identity forwarded into the headless CLI subprocess environment.
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 // ── Port readiness helper ─────────────────────────────────────────────────────
 function waitForPort(host: string, port: number, timeoutMs: number): Promise<void> {
@@ -149,7 +151,28 @@ export async function initializeCopilotClient(
   }
 }
 
-async function startLocalCliServer(cwd: string): Promise<LocalCliServer> {
+const BUILTIN_GITHUB_MCP_SERVER = 'github-mcp-server';
+
+/**
+ * With `COPILOT_DISABLE_BUILTIN_MCPS=1` (offline replays), turn off the CLI's
+ * built-in GitHub MCP server through its user settings. Its calls bypass the
+ * permission handler, the headless CLI ignores `--disable-builtin-mcps`, and
+ * the session MCP host does not exist yet when the session is created.
+ */
+export function disableBuiltinGitHubMcp(env: NodeJS.ProcessEnv = process.env): void {
+  if (env['COPILOT_DISABLE_BUILTIN_MCPS'] !== '1') return;
+  // The CLI is spawned with HOME but not COPILOT_HOME, so it reads ~/.copilot.
+  const dir = join(env['HOME'] || homedir(), '.copilot');
+  const file = join(dir, 'settings.json');
+  let settings: Record<string, unknown> = {};
+  if (existsSync(file)) settings = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  const current = Array.isArray(settings['disabledMcpServers']) ? settings['disabledMcpServers'] as string[] : [];
+  settings['disabledMcpServers'] = [...new Set([...current, BUILTIN_GITHUB_MCP_SERVER])];
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+async function startLocalCliServer(cwd: string, mode: AgentRunOptions['mode']): Promise<LocalCliServer> {
   const cliPath = '/app/agent-worker/node_modules/.bin/copilot';
   const port = 3000;
   // These buffers only feed the startup-failure error detail, but the stream
@@ -169,10 +192,7 @@ async function startLocalCliServer(cwd: string): Promise<LocalCliServer> {
     cwd,
     env: {
       GITHUB_TOKEN: process.env['GITHUB_TOKEN'] ?? '',
-      GIT_AUTHOR_NAME,
-      GIT_AUTHOR_EMAIL,
-      GIT_COMMITTER_NAME,
-      GIT_COMMITTER_EMAIL,
+      ...nativeGitIdentityEnv(mode),
       PATH: process.env['PATH'] ?? '',
       HOME: process.env['HOME'] ?? '',
       TMPDIR: process.env['TMPDIR'] ?? '',
@@ -217,11 +237,14 @@ export function buildCopilotSessionConfig(
   // the user blocked-tool list. Everything is allowed by default; the wrapper
   // rejects blocked tools and cannot relax VE's network floor (the inner
   // handler still rejects network tools).
+  // Native review delegates to a CLI sub-agent; it gets no extra MCP servers.
+  const mcpServers = nativeReview ? [] : options.mcpServers ?? [];
+  const mcpTools = new Map(mcpServers.map(({ name, tools }) => [name, tools]));
   const baseHandler = mode === 'review'
     ? (nativeReview
       ? createNativeReviewPermissionHandler(cwd)
-      : createReviewPermissionHandler(cwd))
-    : restrictNetworkPermissionHandler;
+      : createReviewPermissionHandler(cwd, mcpTools))
+    : restrictMcpTools(restrictNetworkPermissionHandler, mcpTools);
   const onPermissionRequest = createToolAuthorizingPermissionHandler(baseHandler, {
     ...(options.blockedTools !== undefined ? { blockedTools: options.blockedTools } : {}),
   });
@@ -239,13 +262,21 @@ export function buildCopilotSessionConfig(
     onPermissionRequest,
     workingDirectory: cwd,
     enableConfigDiscovery: true,
-    ...(submission !== null
+    ...(submission !== null || mcpServers.length > 0
       ? {
           mcpServers: {
-            've-submission': {
-              ...submission.server,
-              tools: [submission.toolName],
-            },
+            ...Object.fromEntries(mcpServers.map((server) => [server.name, {
+              ...mcpServerConnection(server),
+              tools: [...server.tools],
+            }])),
+            ...(submission !== null
+              ? {
+                  've-submission': {
+                    ...submission.server,
+                    tools: [submission.toolName],
+                  },
+                }
+              : {}),
           },
         }
       : {}),
@@ -257,7 +288,8 @@ async function runSession(
   options: AgentRunOptions,
 ): Promise<{ session: CopilotSession; client: CopilotClient; localCliServer: LocalCliServer; config: SessionConfig }> {
   const { cwd } = options;
-  const localCliServer = await startLocalCliServer(cwd);
+  disableBuiltinGitHubMcp();
+  const localCliServer = await startLocalCliServer(cwd, options.mode);
   const client = new CopilotClient({ cliUrl: localCliServer.cliUrl });
 
   try {
@@ -730,6 +762,7 @@ export const COPILOT_PROVIDER: AgentProviderDefinition = {
   resolveModel: () => process.env['COPILOT_MODEL'] ?? 'auto',
   defaultModelLabel: 'auto',
   submissionTransport: 'mcp',
+  supportsMcpServers: true,
   validateEnvironment: () => {
     if (!process.env['GITHUB_TOKEN']) throw new Error('GITHUB_TOKEN env var is required');
   },

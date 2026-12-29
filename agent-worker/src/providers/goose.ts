@@ -31,6 +31,7 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { emitEvent } from './events.js';
 import type { AgentProviderDefinition, AgentRun, AgentRunOptions, ObservedToolCall } from './types.js';
+import { nativeGitIdentityEnv } from '../gitIdentity.js';
 import {
   CHANGE_SUBMISSION_JSON_SCHEMA,
   appendSubmissionInstruction,
@@ -38,10 +39,6 @@ import {
 } from '../mcpSubmission.js';
 
 // Git identity forwarded into the goose subprocess environment.
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 
 interface GooseNativeOptions {
   gooseMode?: 'auto' | 'approve' | 'chat' | 'smart_approve';
@@ -114,7 +111,7 @@ function resolveGooseNativeOptions(): GooseNativeOptions {
  * credentials not in the supported set are intentionally excluded to minimise
  * the blast radius if such secrets ever leak into the host env.
  */
-function buildGooseEnv(): Record<string, string> {
+function buildGooseEnv(mode: AgentRunOptions['mode']): Record<string, string> {
   const allowlist = [
     'PATH',
     'HOME',
@@ -126,11 +123,6 @@ function buildGooseEnv(): Record<string, string> {
     'XDG_CONFIG_HOME',
     'LANG',
     'LC_ALL',
-    // Git identity (Goose attributes commits via the Developer extension).
-    'GIT_AUTHOR_NAME',
-    'GIT_AUTHOR_EMAIL',
-    'GIT_COMMITTER_NAME',
-    'GIT_COMMITTER_EMAIL',
     // Goose model + global settings.
     'GOOSE_MODEL',
     'GOOSE_MODE',
@@ -172,15 +164,10 @@ function buildGooseEnv(): Record<string, string> {
       env[key] = value;
     }
   }
-  // Always provide git identity defaults so Goose can commit.
-  env['GIT_AUTHOR_NAME'] = GIT_AUTHOR_NAME;
-  env['GIT_AUTHOR_EMAIL'] = GIT_AUTHOR_EMAIL;
-  env['GIT_COMMITTER_NAME'] = GIT_COMMITTER_NAME;
-  env['GIT_COMMITTER_EMAIL'] = GIT_COMMITTER_EMAIL;
   // Goose must not use the system keyring inside the container (no desktop
   // keyring service); force file-based secret storage off — keys come from env.
   env['GOOSE_DISABLE_KEYRING'] = 'true';
-  return env;
+  return { ...env, ...nativeGitIdentityEnv(mode) };
 }
 
 /** Resolve the goose binary path. Falls back to `goose` on PATH. */
@@ -327,7 +314,7 @@ export async function runGooseAgent(
   writeGooseConfig(options, nativeOptions, submission.server, submission.toolName);
 
   const args = buildGooseArgs(promptFile, options);
-  const env = buildGooseEnv();
+  const env = buildGooseEnv(mode);
 
   const state = {
     toolCallCount: 0,

@@ -79,6 +79,24 @@ describe("computeCycleCost", () => {
     expect(cost.tokens.cached).toBe(1536);
   });
 
+  it("deduplicates id-less usage within a stage attempt but counts a retry separately", () => {
+    const firstAttempt = {
+      stageId: "logic",
+      attempt: 1,
+      inputTokens: 100,
+      outputTokens: 20,
+      model: "gpt-5.4-mini",
+    };
+    const cost = computeCycleCost([
+      usage(firstAttempt),
+      usage(firstAttempt),
+      usage({ ...firstAttempt, attempt: 2 }),
+    ]);
+
+    expect(cost.tokens.input).toBe(200);
+    expect(cost.tokens.output).toBe(40);
+  });
+
   it("merges a partial then final emission of the same request", () => {
     const cost = computeCycleCost([
       usage({ apiCallId: "call-1", inputTokens: 100, outputTokens: 0 }),

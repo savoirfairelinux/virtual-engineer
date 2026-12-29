@@ -4,6 +4,8 @@ import type { LogContextResolver, LogEntityKind } from "../../src/logger.js";
 import type { AgentAdapter, AgentRecord, AgentResult, PromptStore, ReviewConnector, Integration, ProjectRecord, ProviderId, DomainCapability, TicketConnector, Task, WorkspaceRunner } from "../../src/interfaces.js";
 import type { PluginManager } from "../../src/plugins/pluginManager.js";
 import { buildRuntimeDependencies, configureAgentAdapters } from "../../src/bootstrap/runtimeBuilder.js";
+import { makeTaskId } from "../../src/domain/identifiers.js";
+import type { TaskLifecycleCoordinator } from "../../src/orchestrator/taskLifecycleCoordinator.js";
 
 type ConnectorByType = Partial<Record<ProviderId, TicketConnector | ReviewConnector | AgentAdapter | null>>;
 
@@ -41,6 +43,7 @@ const baseConfig: AppConfig = {
   maxRetryAttempts: 5,
   maxCommitsPerCycle: 10,
   agentTimeoutMs: 60_000,
+  shutdownDrainTimeoutMs: 0,
   ticketCloseMaxRetries: 5,
   ticketCloseRetryMinTimeoutMs: 5_000,
   agentContainerImage: "virtual-engineer-workspace:latest",
@@ -260,7 +263,11 @@ async function importRuntime(
     return options.vcsConnectorsByProvider?.[integration.provider] ?? { pushRepo: vi.fn() };
   });
 
-  const Orchestrator = vi.fn().mockImplementation(function () {
+  let lifecycle: TaskLifecycleCoordinator | undefined;
+  const Orchestrator = vi.fn().mockImplementation(function (
+    _config, _store, _workspace, _ticket, _review, _projectMode, coordinator: TaskLifecycleCoordinator
+  ) {
+    lifecycle = coordinator;
     return {
       resumeActiveTasks: vi.fn().mockResolvedValue(undefined),
       updateRuntime: vi.fn(),
@@ -484,6 +491,7 @@ async function importRuntime(
       stateStore,
       setLogContextResolver,
       onSigterm,
+      lifecycle,
       pluginManagerInstance,
       ReviewOrchestrator,
       GerritSshReviewProvider,
@@ -521,10 +529,35 @@ describe("runtime bootstrap provider selection", () => {
         expect(runtime.stateStore.close).toHaveBeenCalledTimes(1);
         expect(exitSpy).toHaveBeenCalledWith(0);
       });
+
       expect(runtime.setLogContextResolver).toHaveBeenNthCalledWith(2, null);
       expect(runtime.setLogContextResolver).toHaveBeenCalledBefore(runtime.stateStore.close);
     } finally {
       exitSpy.mockRestore();
+    }
+  });
+
+  it("drains work that starts during intake teardown even if shutdown starts idle", async () => {
+    const runtime = await importRuntime({}, {}, { configOverrides: { shutdownDrainTimeoutMs: 5_000 } });
+    const lifecycle = runtime.lifecycle;
+    if (!lifecycle) throw new Error("Missing task lifecycle coordinator");
+    let finishOperation!: () => void;
+    const operation = new Promise<void>((resolve) => { finishOperation = resolve; });
+    let task: Promise<void> | undefined;
+    runtime.integrationStreamEventsInstance.stopAll.mockImplementationOnce(async () => {
+      task = lifecycle.runTask(makeTaskId("late-task"), () => operation);
+      await Promise.resolve();
+    });
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    try {
+      runtime.onSigterm();
+      await vi.waitFor(() => expect(task).toBeDefined());
+      expect(runtime.stateStore.close).not.toHaveBeenCalled();
+    } finally {
+      finishOperation();
+      await task;
+      await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(0));
     }
   });
 
@@ -876,7 +909,7 @@ describe("runtime bootstrap provider selection", () => {
     );
   });
 
-  it("derives gitAuthorName/gitAuthorEmail from the Gerrit account's own registered identity instead of stored config or the placeholder default", async () => {
+  it("does not look up a global commit identity from active integrations at startup", async () => {
     const queryAuthorIdentity = vi.fn(async () => ({ name: "Virtual Engineer", email: "virtual-engineer@jami.net" }));
 
     const runtime = await importRuntime(
@@ -895,44 +928,12 @@ describe("runtime bootstrap provider selection", () => {
       { vcsConnectorsByProvider: { gerrit: { queryAuthorIdentity } } }
     );
 
-    expect(queryAuthorIdentity).toHaveBeenCalledTimes(1);
+    expect(queryAuthorIdentity).not.toHaveBeenCalled();
     expect(runtime.Orchestrator).toHaveBeenCalledWith(
       expect.objectContaining({
         gitAuthorName: "Virtual Engineer",
-        gitAuthorEmail: "virtual-engineer@jami.net",
+        gitAuthorEmail: "ve@virtual-engineer.local",
       }),
-      expect.anything(),
-      expect.anything(),
-      undefined,
-      expect.anything(),
-      expect.anything(),
-      expect.anything()
-    );
-  });
-
-  it("falls back to the stored config value when the Gerrit identity lookup returns nothing", async () => {
-    const queryAuthorIdentity = vi.fn(async () => undefined);
-
-    const runtime = await importRuntime(
-      {},
-      {
-        gerrit: makeIntegration({
-          id: "gerrit-db",
-          provider: "gerrit",
-          configJson: JSON.stringify({
-            sshHost: "db-gerrit-ssh.test",
-            sshUser: "virtual-reviewer",
-            gitAuthorEmail: "configured@example.com",
-            sshKnownHostsPath: "/keys/known_hosts",
-          }),
-        }),
-      },
-      { vcsConnectorsByProvider: { gerrit: { queryAuthorIdentity } } }
-    );
-
-    expect(queryAuthorIdentity).toHaveBeenCalledTimes(1);
-    expect(runtime.Orchestrator).toHaveBeenCalledWith(
-      expect.objectContaining({ gitAuthorEmail: "configured@example.com" }),
       expect.anything(),
       expect.anything(),
       undefined,
@@ -1929,6 +1930,70 @@ describe("runtime bootstrap provider selection", () => {
       systemPrompt: "content:system_review",
       instructionsPrompt: "content:project-review-instructions",
       providerOptions: { futureFlag: true, projectFlag: true },
+    }));
+  });
+
+  it("resolves the review depth and code tools from the agent only and keeps them from the adapter", async () => {
+    const dbAgent = makeDbAgentAdapter("copilot");
+    const reviewAgent: AgentRecord = {
+      id: "agent-deep-review" as AgentRecord["id"],
+      name: "Deep review agent",
+      type: "review",
+      integrationId: "copilot-deep-review",
+      modelConfigJson: JSON.stringify({ providerOptions: { reviewDepth: "deep", reviewCodeTools: ["git_history"], futureFlag: true } }),
+      systemPromptId: "system_review",
+      instructionsPromptId: "instructions_review",
+      feedbackInstructionsPromptId: null,
+      maxConcurrent: 1,
+      enabled: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const runtime = await importRuntime(
+      { copilot: dbAgent },
+      { copilot: makeIntegration({
+        id: "copilot-deep-review",
+        provider: "copilot",
+        configJson: JSON.stringify({ token: "ghp-deep-token" }),
+      }) },
+      {
+        activeIntegrationLists: {
+          gerrit: [makeIntegration({
+            id: "gerrit-deep-review",
+            provider: "gerrit",
+            configJson: JSON.stringify({ sshHost: "gerrit.test", sshUser: "ve-bot" }),
+          })],
+        },
+        agentRecords: [reviewAgent],
+        configOverrides: { adminApiEnabled: true },
+      },
+    );
+    runtime.stateStore.getPrompt.mockImplementation(async (id: string) => ({
+      id,
+      label: id,
+      content: `content:${id}`,
+      promptType: id.includes("system") ? "system" as const : "instructions" as const,
+      updatedAt: new Date(),
+    }));
+    const streamEventsCtorArgs = runtime.PluginIntegrationStreamEventsManager.mock.calls[0]?.[0] as {
+      getReviewTrigger(): { triggerReviewForChange(integrationId: string, changeId: string): Promise<void> } | undefined;
+    };
+    await streamEventsCtorArgs.getReviewTrigger()?.triggerReviewForChange("gerrit-deep-review", "Ideep123");
+    const deps = runtime.ReviewOrchestrator.mock.calls[0]?.[0] as {
+      resolveAgentForProject(project: ProjectRecord): Promise<unknown>;
+    };
+
+    const resolved = await deps.resolveAgentForProject({
+      id: "project-deep-review" as ProjectRecord["id"],
+      agentId: reviewAgent.id,
+      agentOverrideJson: JSON.stringify({ providerOptions: { reviewDepth: "standard", reviewCodeTools: ["code_graph"], projectFlag: true } }),
+    } as ProjectRecord);
+
+    expect(resolved).toEqual(expect.objectContaining({
+      reviewStrategy: "ve_direct",
+      reviewDepth: "deep",
+      reviewCodeTools: ["git_history"],
+      providerOptions: { projectFlag: true },
     }));
   });
 

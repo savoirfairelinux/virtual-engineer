@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -730,6 +730,81 @@ describe("OpenShellWorkspaceRunner", () => {
     }));
   });
 
+  it("attaches MCP header values through their own provider and removes both providers with the sandbox", async () => {
+    const client = fakeClient();
+    const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });
+    const adapter = fakeCodingAdapter({
+      env: {
+        AGENT_PROVIDER: "copilot",
+        GITHUB_TOKEN: "gho-agent",
+        VE_MCP_SERVERS: '[{"name":"tracker","headers":{"Authorization":"VE_MCP_0_HEADER_0_TOKEN"}}]',
+        VE_MCP_0_HEADER_0_TOKEN: "Bearer tracker-secret",
+      },
+    });
+
+    await runner.cloneRepo(handle, "https://trusted.example/repo.git", "main");
+    await runner.runAgentInDocker(adapter, { taskId: "t1", workspacePath: "/tmp/ws-1" } as unknown as TaskContext, {});
+
+    expect(client.createProvider).toHaveBeenCalledWith({ name: "ve-t1-agent", type: "copilot", credentials: { GITHUB_TOKEN: "gho-agent" } });
+    expect(client.createProvider).toHaveBeenCalledWith({
+      name: "ve-t1-mcp",
+      type: "generic",
+      credentials: { VE_MCP_0_HEADER_0_TOKEN: "Bearer tracker-secret" },
+    });
+    expect(client.createSandbox).toHaveBeenCalledWith(expect.objectContaining({ providers: ["ve-t1-agent", "ve-t1-mcp"] }));
+    const createSandboxArgs = (client.createSandbox as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(JSON.stringify(createSandboxArgs)).not.toContain("tracker-secret");
+
+    await runner.destroyWorkspace(handle);
+    expect(client.removeProvider).toHaveBeenCalledWith("ve-t1-agent");
+    expect(client.removeProvider).toHaveBeenCalledWith("ve-t1-mcp");
+  });
+
+  it.each(["coding", "review"] as const)("uploads large MCP configuration for %s instead of passing it in argv", async (mode) => {
+    const raw = JSON.stringify([{ name: "tracker", tools: Array.from({ length: 4000 }, (_, i) => `tool-${i}-${"x".repeat(128)}`) }]);
+    let uploaded = "";
+    const client = fakeClient({
+      uploadToSandbox: vi.fn(async ({ localPath, dest }: { localPath: string; dest: string }) => {
+        if (dest === "/tmp/ve-mcp-servers.json") uploaded = await readFile(localPath, "utf8");
+      }),
+      execInSandbox: vi.fn().mockResolvedValue({
+        code: 0, stdout: mode === "review" ? JSON.stringify({ status: "success", summary: "ok", modifiedFiles: [], agentLogs: "", metadata: {}, rawOutput: "ok" }) : "ok", stderr: "",
+      }),
+    } as unknown as Partial<OpenShellClient>);
+    const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });
+    const env = { AGENT_PROVIDER: "copilot", VE_MCP_SERVERS: raw };
+    if (mode === "coding") {
+      await runner.cloneRepo(handle, "https://trusted.example/repo.git", "main");
+      await runner.runAgentInDocker(fakeCodingAdapter({ env }), { taskId: "t1", workspacePath: "/tmp/ws-1" } as unknown as TaskContext);
+    } else {
+      await runner.runReviewInDocker(handle, reviewInput(fakeReviewAdapter({ env })));
+    }
+    expect(uploaded.length).toBe(raw.length);
+    expect(uploaded === raw).toBe(true);
+    expect(client.createSandbox).toHaveBeenCalledWith(expect.objectContaining({ env: { AGENT_PROVIDER: "copilot" } }));
+    expect(client.execInSandbox).toHaveBeenCalledWith(expect.objectContaining({
+      env: expect.objectContaining({ VE_MCP_SERVERS_FILE: "/tmp/ve-mcp-servers.json" }),
+    }));
+  });
+
+  it("attempts every provider cleanup when one removal fails", async () => {
+    const removeProvider = vi.fn().mockRejectedValueOnce(new Error("agent cleanup failed")).mockResolvedValueOnce(undefined);
+    const deleteManagedOpenShellProvider = vi.fn().mockResolvedValue(undefined);
+    const client = fakeClient({ removeProvider } as unknown as Partial<OpenShellClient>);
+    const runner = new OpenShellWorkspaceRunner({
+      git: fakeGit(), client,
+      managedProviderStore: { recordManagedOpenShellProvider: vi.fn().mockResolvedValue(undefined), deleteManagedOpenShellProvider },
+    });
+    const adapter = fakeCodingAdapter({ env: { GITHUB_TOKEN: "tok", VE_MCP_0_HEADER_0_TOKEN: "header" } });
+    await runner.cloneRepo(handle, "https://trusted.example/repo.git", "main");
+    await runner.runAgentInDocker(adapter, { taskId: "t1", workspacePath: "/tmp/ws-1", runtimeHandleId: handle.containerId } as unknown as TaskContext);
+    await expect(runner.destroyWorkspace(handle)).rejects.toThrow("agent cleanup failed");
+    expect(removeProvider).toHaveBeenCalledWith("ve-t1-agent");
+    expect(removeProvider).toHaveBeenCalledWith("ve-t1-mcp");
+    expect(deleteManagedOpenShellProvider).toHaveBeenCalledWith("ve-t1-mcp");
+    expect(deleteManagedOpenShellProvider).not.toHaveBeenCalledWith("ve-t1-agent");
+  });
+
   it("fails the coding run when the spec carries an unmapped secret-looking variable", async () => {
     const client = fakeClient();
     const runner = new OpenShellWorkspaceRunner({ git: fakeGit(), client });
@@ -839,14 +914,14 @@ describe("OpenShellWorkspaceRunner", () => {
     const created = await runner.createWorkspace("t-clean" as TaskId);
     const r = runner as unknown as {
       sandboxNames: Map<string, string>;
-      providerNames: Map<string, string>;
+      providerNames: Map<string, string[]>;
       removedSandboxes: Set<string>;
       trustedRemotes: Map<string, unknown>;
       postCloneScripts: Map<string, string>;
       denialFingerprints: Map<string, Set<string>>;
     };
     // Seed extra maps so we can verify they are all cleared.
-    r.providerNames.set(created.containerId, "ve-t-clean-agent");
+    r.providerNames.set(created.containerId, ["ve-t-clean-agent"]);
     r.trustedRemotes.set(created.containerId, new Map());
     r.postCloneScripts.set(created.containerId, "npm ci");
     const sandboxRaw = created.containerId.replace("openshell:", "");
@@ -871,19 +946,20 @@ describe("OpenShellWorkspaceRunner", () => {
     const created = await runner.createWorkspace("t-prov-fail" as TaskId);
     const r = runner as unknown as {
       sandboxNames: Map<string, string>;
-      providerNames: Map<string, string>;
+      providerNames: Map<string, string[]>;
       removedSandboxes: Set<string>;
       trustedRemotes: Map<string, unknown>;
       postCloneScripts: Map<string, string>;
       denialFingerprints: Map<string, Set<string>>;
     };
-    r.providerNames.set(created.containerId, "ve-t-prov-fail-agent");
+    r.providerNames.set(created.containerId, ["ve-t-prov-fail-agent"]);
     r.trustedRemotes.set(created.containerId, new Map());
     r.postCloneScripts.set(created.containerId, "npm ci");
     const sandboxRaw = created.containerId.replace("openshell:", "");
     r.denialFingerprints.set(sandboxRaw, new Set(["fp2"]));
 
     await expect(runner.destroyWorkspace(created)).rejects.toThrow("provider delete failed");
+    expect(removeProvider).toHaveBeenCalledExactlyOnceWith("ve-t-prov-fail-agent");
 
     expect(r.sandboxNames.has(created.containerId)).toBe(false);
     expect(r.providerNames.has(created.containerId)).toBe(false);
@@ -1193,5 +1269,88 @@ describe("OpenShellWorkspaceRunner", () => {
     expect(removeSandbox).toHaveBeenCalledTimes(2);
     expect(removeProvider).toHaveBeenCalledOnce(); // not retried — name was cleared
     expect(deleteManagedProvider).not.toHaveBeenCalled();
+  });
+
+  it("forks a review workspace without attachments, network calls, or a shared sandbox", async () => {
+    const base = await mkdtemp(join(tmpdir(), "ve-fork-"));
+    try {
+      let next = 0;
+      const git = fakeGit({
+        createWorkspace: vi.fn(async () => {
+          const dir = join(base, `ws-${next++}`);
+          await mkdir(dir);
+          return { dir };
+        }),
+      });
+      const client = fakeClient({
+        execInSandbox: vi.fn().mockResolvedValue({ code: 0, stdout: reviewWorkerStdout("{}"), stderr: "" }),
+      });
+      const runner = new OpenShellWorkspaceRunner({ git, client });
+      const seed = await runner.createWorkspace("t1" as TaskId);
+      await runner.prepareProjectWorkspace(seed, [
+        { repoKey: "root", cloneUrl: "https://example.com/root", targetBranch: "main", role: "primary", commitOrder: 1, localPath: ".", integrationId: "i", sshKeyPath: null } as unknown as ProjectPushTargetRecord,
+      ], "npm ci");
+      await mkdir(join(seed.hostWorkspacePath, "src"));
+      await writeFile(join(seed.hostWorkspacePath, "src", "a.txt"), "code");
+      await mkdir(join(seed.hostWorkspacePath, ".git", "ve-review"), { recursive: true });
+      await writeFile(join(seed.hostWorkspacePath, ".git", "HEAD"), "ref: refs/heads/main\n");
+      await writeFile(join(seed.hostWorkspacePath, ".git", "ve-review", "diff.patch"), "stale");
+      await symlink("src/a.txt", join(seed.hostWorkspacePath, "link"));
+      vi.mocked(git.cloneRepo).mockClear();
+
+      const fork = await runner.forkReviewWorkspace(seed);
+
+      expect(fork.hostWorkspacePath).not.toBe(seed.hostWorkspacePath);
+      expect(fork.containerId).not.toBe(seed.containerId);
+      expect(fork.taskId).toBe(seed.taskId);
+      expect(await readFile(join(fork.hostWorkspacePath, "src", "a.txt"), "utf8")).toBe("code");
+      expect(await readFile(join(fork.hostWorkspacePath, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/main\n");
+      expect(await readlink(join(fork.hostWorkspacePath, "link"))).toBe("src/a.txt");
+      await expect(stat(join(fork.hostWorkspacePath, ".git", "ve-review"))).rejects.toThrow(/ENOENT/);
+      expect(runner.listTrustedRepoPaths(fork)).toEqual(["."]);
+      expect(git.cloneRepo).not.toHaveBeenCalled();
+      expect(git.execGit).not.toHaveBeenCalled();
+      expect(client.createSandbox).not.toHaveBeenCalled();
+
+      await runner.runReviewInDocker(fork, reviewInput(fakeReviewAdapter()));
+      const sandboxName = vi.mocked(client.createSandbox).mock.calls[0]?.[0].name;
+      expect(fork.containerId).toBe(`openshell:${sandboxName}`);
+      expect(client.execInSandbox).toHaveBeenCalledWith(expect.objectContaining({ command: expect.arrayContaining(["npm ci"]) }));
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it("checks cancellation while copying a review workspace", async () => {
+    const base = await mkdtemp(join(tmpdir(), "ve-fork-abort-"));
+    const controller = new AbortController();
+    let checks = 0;
+    const throwIfAborted = vi.spyOn(controller.signal, "throwIfAborted").mockImplementation(() => {
+      checks++;
+      if (checks === 2) controller.abort(new Error("cancelled during copy"));
+      if (controller.signal.aborted) throw controller.signal.reason;
+    });
+    try {
+      let next = 0;
+      const git = fakeGit({
+        createWorkspace: vi.fn(async () => {
+          const dir = join(base, `ws-${next++}`);
+          await mkdir(dir);
+          return { dir };
+        }),
+      });
+      const runner = new OpenShellWorkspaceRunner({ git, client: fakeClient() });
+      const seed = await runner.createWorkspace("t1" as TaskId);
+      await mkdir(join(seed.hostWorkspacePath, "src"), { recursive: true });
+      await writeFile(join(seed.hostWorkspacePath, "src", "a.txt"), "code");
+
+      await expect(runner.forkReviewWorkspace(seed, controller.signal)).rejects.toThrow("cancelled during copy");
+
+      expect(checks).toBe(2);
+      expect(git.destroyWorkspace).toHaveBeenCalledOnce();
+    } finally {
+      throwIfAborted.mockRestore();
+      await rm(base, { recursive: true, force: true });
+    }
   });
 });

@@ -32,15 +32,19 @@ export class ProjectConnectorResolver {
   async tryResolveVcsConnectorForTarget(
     integrationId: string,
     context?: IntegrationBindingContext,
+    snapshot?: Integration | null,
   ): Promise<VcsConnector | undefined> {
     try {
       const mode = this.dependencies.getProjectMode();
       if (mode?.resolveVcsForIntegration) {
         return (await mode.resolveVcsForIntegration(integrationId, context)) ?? undefined;
       }
+      if (snapshot !== undefined) {
+        return snapshot?.enabled ? this.dependencies.vcsConnectorFactory.getConnector(snapshot, context) : undefined;
+      }
       return await this.resolveConnectorForIntegration(integrationId, context);
-    } catch (err) {
-      log.warn({ integrationId, context, err }, "failed to resolve VCS connector for target");
+    } catch {
+      log.warn({ integrationId, context }, "failed to resolve VCS connector for target");
       return undefined;
     }
   }
@@ -49,8 +53,9 @@ export class ProjectConnectorResolver {
   async resolveVcsConnectorForTarget(
     integrationId: string,
     context?: IntegrationBindingContext,
+    snapshot?: Integration | null,
   ): Promise<VcsConnector> {
-    const connector = await this.tryResolveVcsConnectorForTarget(integrationId, context);
+    const connector = await this.tryResolveVcsConnectorForTarget(integrationId, context, snapshot);
     if (!connector) {
       throw new Error(`No VCS connector available for integration ${integrationId}`);
     }

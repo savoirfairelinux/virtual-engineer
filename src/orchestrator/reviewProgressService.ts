@@ -1,5 +1,6 @@
+import { z } from "zod";
 import type { ExternalChangeId, TaskId } from "../domain/identifiers.js";
-import { isSameRepository, parseQualifiedChangeId } from "../domain/identifiers.js";
+import { isSameRepository, makeExternalChangeId, parseQualifiedChangeId } from "../domain/identifiers.js";
 import type { ChangePerRepository, Task, TaskState } from "../domain/tasks.js";
 import type {
   FeedbackItem,
@@ -10,17 +11,54 @@ import type {
 } from "../interfaces.js";
 import { getLogger } from "../logger.js";
 import type { VcsConnector } from "../vcs/vcsConnector.js";
-import { isCiFeedbackComment, type ReviewFeedbackScope } from "./feedbackProcessor.js";
+import {
+  isCiFeedbackComment,
+  pendingRetryFeedback,
+  retryFeedbackMetadata,
+  type ReviewFeedbackScope,
+} from "./feedbackProcessor.js";
 
 const log = getLogger("review-progress");
 
 type ReviewProgressConnector = ReviewConnector | VcsConnector;
 
-/** Comments processed for one change row, resolved later on that row's own connector. */
-interface ProcessedChangeComments {
-  change: ChangePerRepository;
+type ChangeCommentScope = Pick<ChangePerRepository, "changeId" | "integrationId" | "repoKey">;
+
+export interface StreamFeedback {
+  integrationId: string;
+  changeId: string;
+  repoKey: string | undefined;
   comments: ReviewComment[];
 }
+
+/** Comments processed for one change row, resolved later on that row's own connector. */
+interface ProcessedChangeComments {
+  change: ChangeCommentScope;
+  comments: ReviewComment[];
+}
+
+const savedComments = z.array(z.object({
+  id: z.string(),
+  author: z.string(),
+  message: z.string(),
+  filePath: z.string().optional(),
+  line: z.number().optional(),
+  unresolved: z.boolean(),
+  patchset: z.number(),
+  updatedAt: z.iso.datetime().transform((value) => new Date(value)),
+  reviewSystem: z.enum(["gerrit", "gitlab", "github"]).optional(),
+}));
+
+const savedCommentResolution = z.discriminatedUnion("scope", [
+  z.object({ scope: z.literal("task"), changeId: z.string(), comments: savedComments }),
+  z.object({
+    scope: z.literal("repository"),
+    changes: z.array(z.object({
+      change: z.object({ changeId: z.string(), integrationId: z.string(), repoKey: z.string() }),
+      comments: savedComments,
+    })),
+  }),
+]);
 
 /** Legacy task-level ids carry no repository; the store already scoped the task to the event repository. */
 function matchesExternalChangeId(recordedChangeId: string, eventChangeId: string): boolean {
@@ -39,7 +77,7 @@ function matchesChangeRow(change: ChangePerRepository, eventChangeId: string): b
 
 export interface ReviewProgressDependencies {
   getChangesForTask(taskId: TaskId): Promise<ChangePerRepository[]>;
-  transition(taskId: TaskId, state: TaskState): Promise<Task>;
+  transition(taskId: TaskId, state: TaskState, metadata?: Record<string, unknown>): Promise<Task>;
   updateChangeStatus(taskId: TaskId, changeRowId: string, status: ReviewChangeStatus): Promise<void>;
   getTask(taskId: TaskId): Promise<Task | null>;
   resolveReviewConnector(task: Pick<Task, "taskId" | "projectId" | "externalChangeId">): Promise<ReviewConnector>;
@@ -66,18 +104,36 @@ export interface ReviewProgressDependencies {
 export class ReviewProgressService {
   constructor(private readonly dependencies: ReviewProgressDependencies) {}
 
-  async check(
-    task: Task,
-    streamChangeId?: string,
-    streamComments?: ReviewComment[]
-  ): Promise<void> {
-    const perRepoChanges = await this.dependencies.getChangesForTask(task.taskId);
-    if (perRepoChanges.length > 0) {
-      await this.checkMultiRepository(task, perRepoChanges, streamChangeId, streamComments);
+  async resumeRetry(task: Task, metadata: Record<string, unknown>): Promise<void> {
+    await this.dependencies.runAgentCycle(task, pendingRetryFeedback(metadata));
+    if (metadata["commentResolution"] === undefined) return;
+    if ((await this.dependencies.getTask(task.taskId))?.state !== "IN_REVIEW") return;
+
+    const saved = savedCommentResolution.safeParse(metadata["commentResolution"]);
+    if (!saved.success) {
+      log.warn({ taskId: task.taskId }, "invalid persisted review comment resolution metadata");
       return;
     }
 
-    await this.checkSingleRepository(task, streamComments);
+    if (saved.data.scope === "task") {
+      const { comments } = saved.data;
+      const changeId = makeExternalChangeId(saved.data.changeId);
+      await this.resolveTaskComments(task, changeId, comments, () =>
+        this.dependencies.resolveReviewConnector({ ...task, externalChangeId: changeId })
+      );
+    } else {
+      await this.resolveProcessedComments(task, saved.data.changes, () => this.dependencies.resolveReviewConnector(task));
+    }
+  }
+
+  async check(task: Task, stream?: StreamFeedback): Promise<void> {
+    const perRepoChanges = await this.dependencies.getChangesForTask(task.taskId);
+    if (perRepoChanges.length > 0) {
+      await this.checkMultiRepository(task, perRepoChanges, stream);
+      return;
+    }
+
+    await this.checkSingleRepository(task, stream?.comments);
   }
 
   async markChangeMerged(
@@ -206,27 +262,37 @@ export class ReviewProgressService {
       { taskId: task.taskId, feedbackCount: feedbackItems.length },
       "actionable feedback found, starting retry cycle"
     );
-    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE");
+    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE", {
+      ...retryFeedbackMetadata(feedbackItems),
+      commentResolution: { scope: "task", changeId, comments: processedComments },
+    });
     await this.dependencies.runAgentCycle(retryTask, feedbackItems);
 
     const updatedTask = await this.dependencies.getTask(task.taskId);
     if (updatedTask?.state !== "IN_REVIEW") return;
 
-    if (processedComments.length > 0) {
-      try {
-        await reviewConnector.resolveComments(changeId, processedComments);
-        log.info({ taskId: task.taskId, count: processedComments.length }, "resolved review comments");
-      } catch (err) {
-        log.warn({ taskId: task.taskId, err }, "failed to resolve review comments (non-fatal)");
-      }
+    await this.resolveTaskComments(task, changeId, processedComments, () => Promise.resolve(reviewConnector));
+  }
+
+  private async resolveTaskComments(
+    task: Task,
+    changeId: ExternalChangeId,
+    comments: ReviewComment[],
+    getReviewConnector: () => Promise<ReviewConnector>,
+  ): Promise<void> {
+    if (comments.length === 0) return;
+    try {
+      await (await getReviewConnector()).resolveComments(changeId, comments);
+      log.info({ taskId: task.taskId, count: comments.length }, "resolved review comments");
+    } catch (err) {
+      log.warn({ taskId: task.taskId, err }, "failed to resolve review comments (non-fatal)");
     }
   }
 
   private async checkMultiRepository(
     task: Task,
     perRepoChanges: ChangePerRepository[],
-    streamChangeId?: string,
-    streamComments?: ReviewComment[]
+    stream?: StreamFeedback,
   ): Promise<void> {
     const activeChanges = perRepoChanges.filter(
       (change) => change.status !== "NO_CHANGE" && change.status !== "ORPHANED"
@@ -250,6 +316,24 @@ export class ReviewProgressService {
     const abandonedRepos: string[] = [];
     const allFeedback: FeedbackItem[] = [];
     const processedByChange: ProcessedChangeComments[] = [];
+
+    // Without a project, the integration and Change-Id must still identify exactly one row.
+    let streamTarget: ChangePerRepository | undefined;
+    if (stream) {
+      const matches = activeChanges.filter((change) =>
+        change.integrationId === stream.integrationId
+        && change.changeId === stream.changeId
+        && (stream.repoKey === undefined || change.repoKey === stream.repoKey)
+      );
+      if (matches.length === 1) {
+        streamTarget = matches[0];
+      } else {
+        log.warn(
+          { taskId: task.taskId, integrationId: stream.integrationId, changeId: stream.changeId, matchCount: matches.length },
+          "ignoring stream comments: expected one matching change row"
+        );
+      }
+    }
 
     for (const change of activeChanges) {
       if (change.status === "MERGED") continue;
@@ -298,8 +382,7 @@ export class ReviewProgressService {
             changeConnector,
             getFallbackReviewConnector,
             reactToCiFailures,
-            streamChangeId,
-            streamComments,
+            streamComments: change === streamTarget ? stream?.comments : undefined,
             allFeedback,
             processedByChange,
           });
@@ -351,7 +434,10 @@ export class ReviewProgressService {
       { taskId: task.taskId, feedbackCount: allFeedback.length },
       "multi-repo feedback found, starting retry cycle"
     );
-    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE");
+    const retryTask = await this.dependencies.transition(task.taskId, "RETRY_CYCLE", {
+      ...retryFeedbackMetadata(allFeedback),
+      commentResolution: { scope: "repository", changes: processedByChange },
+    });
     await this.dependencies.runAgentCycle(retryTask, allFeedback);
 
     const updatedTask = await this.dependencies.getTask(task.taskId);
@@ -366,7 +452,6 @@ export class ReviewProgressService {
     changeConnector: ReviewProgressConnector;
     getFallbackReviewConnector: () => Promise<ReviewConnector>;
     reactToCiFailures: boolean;
-    streamChangeId: string | undefined;
     streamComments: ReviewComment[] | undefined;
     allFeedback: FeedbackItem[];
     processedByChange: ProcessedChangeComments[];
@@ -392,12 +477,7 @@ export class ReviewProgressService {
         );
       }
 
-      const extraComments = input.streamChangeId === input.change.changeId
-        && input.streamComments
-        && input.streamComments.length > 0
-        ? input.streamComments
-        : [];
-      const allComments = [...extraComments, ...comments, ...ciComments];
+      const allComments = [...(input.streamComments ?? []), ...comments, ...ciComments];
       const scopedComments = input.reactToCiFailures
         ? allComments
         : allComments.filter((comment) => !isCiFeedbackComment(comment));
@@ -414,7 +494,8 @@ export class ReviewProgressService {
         });
       }
       if (processed.length > 0) {
-        input.processedByChange.push({ change: input.change, comments: processed });
+        const { changeId, integrationId, repoKey } = input.change;
+        input.processedByChange.push({ change: { changeId, integrationId, repoKey }, comments: processed });
       }
     } catch (err) {
       log.warn(
@@ -431,16 +512,16 @@ export class ReviewProgressService {
     getFallbackReviewConnector: () => Promise<ReviewConnector>
   ): Promise<void> {
     for (const { change, comments } of processedByChange) {
-      const changeConnector = await this.resolveChangeConnector(change, getFallbackReviewConnector);
-      if (!changeConnector) {
-        log.warn(
-          { taskId: task.taskId, repoKey: change.repoKey, integrationId: change.integrationId },
-          "skipping comment resolution because the repo connector is unavailable"
-        );
-        continue;
-      }
-
       try {
+        const changeConnector = await this.resolveChangeConnector(change, getFallbackReviewConnector);
+        if (!changeConnector) {
+          log.warn(
+            { taskId: task.taskId, repoKey: change.repoKey, integrationId: change.integrationId },
+            "skipping comment resolution because the repo connector is unavailable"
+          );
+          continue;
+        }
+
         if ("resolveComments" in changeConnector && typeof changeConnector.resolveComments === "function") {
           await changeConnector.resolveComments(change.changeId as ExternalChangeId, comments);
         } else {
@@ -459,7 +540,7 @@ export class ReviewProgressService {
   }
 
   private async resolveChangeConnector(
-    change: ChangePerRepository,
+    change: ChangeCommentScope,
     getFallbackReviewConnector: () => Promise<ReviewConnector>
   ): Promise<ReviewProgressConnector | undefined> {
     if (change.integrationId) {
@@ -486,7 +567,7 @@ export class ReviewProgressService {
    * which cannot select a repository in a multi-repository project.
    */
   private async resolveRowReviewConnector(
-    change: ChangePerRepository,
+    change: ChangeCommentScope,
     getFallbackReviewConnector: () => Promise<ReviewConnector>
   ): Promise<ReviewConnector> {
     if (!change.integrationId) return getFallbackReviewConnector();

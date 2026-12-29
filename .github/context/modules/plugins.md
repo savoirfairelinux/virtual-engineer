@@ -57,7 +57,16 @@ Technical (non-domain) capabilities are **derived**, not declared: `getProviderT
 
 The `context` argument on capability factories carries VE project-owned binding data such as `ticketProjectKey` or `repoKey` when runtime code needs a project-scoped connector instead of the integration-global active instance. The separate optional `runtime` argument on source-control factories carries host execution dependencies such as the shared `GitRunner`; it does not contain provider configuration.
 
-GitLab descriptors treat project selection as VE-project-owned rather than integration-owned. Add Integration forms are provider-scoped (`baseUrl`, auth, webhook secret, Git author defaults), while coding/review project setup supplies the concrete GitLab binding through `ticketProjectKey` (issue_tracking `config_json`) or `repos` (code_review `config_json`). GitLab Issues use built-in workflow label defaults (`in-progress`, `in-review`) unless a legacy row still carries explicit overrides.
+GitLab descriptors treat project selection as VE-project-owned rather than integration-owned. Add Integration forms are provider-scoped (`baseUrl`, auth, webhook secret, optional Git author overrides), while coding/review project setup supplies the concrete GitLab binding through `ticketProjectKey` (issue_tracking `config_json`) or `repos` (code_review `config_json`). GitLab Issues use built-in workflow label defaults (`in-progress`, `in-review`) unless a legacy row still carries explicit overrides.
+
+GitHub and GitLab integration forms expose optional `gitAuthorName` and
+`gitAuthorEmail` overrides. They apply independently to the author and committer
+for that integration. Leaving a field blank lets GitHub derive it from its
+authenticated profile or lets GitLab use the shared default. Existing Gerrit
+overrides remain supported; unset values can still be resolved via SSH. See
+[VCS identity resolution](vcs.md#interface--vcsconnectorts).
+GitHub normalizes legacy placeholder identity fields before the admin API
+displays or merges saved settings, without discarding genuine overrides.
 
 Factories receive the stripped config (Zod defaults removed for keys absent in the raw DB row) plus the full `Integration` row. Descriptor hooks are the production construction and connection-testing path. Explicit `registerFactory` / `registerConnectionTester` hooks remain available for tests and embedders and take precedence when registered.
 

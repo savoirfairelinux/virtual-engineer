@@ -36,8 +36,25 @@ const execFileAsync = promisify(execFile);
 
 /** Prefix for inline-thread ids (`gerrit-line:<file>:<line>`). */
 const GERRIT_LINE_PREFIX = "gerrit-line:";
+/** Prefix for parent-side inline thread ids. */
+const GERRIT_PARENT_LINE_PREFIX = "gerrit-line-parent:";
 /** Sentinel thread id for the single change-level discussion bucket. */
 const GERRIT_CHANGE_THREAD_ID = "gerrit-change";
+/** Sentinel thread id for patchset-level comments anchored at /PATCHSET_LEVEL. */
+const GERRIT_PATCHSET_THREAD_ID = "gerrit-patchset";
+/**
+ * Exact replies posted by the Gerrit UI's one-click thread actions. Each one
+ * resolves the thread, which SSH cannot report, so a thread whose latest
+ * comment is one of these from a human is treated as resolved. Gerrit 3.15
+ * offers `Disagree.` to change owners on unresolved AI-authored comments.
+ */
+const GERRIT_CLOSING_QUICK_REPLIES: ReadonlySet<string> = new Set([
+  "Ack",
+  "Acknowledged",
+  "Done",
+  "Disagree.",
+  "Fix applied.",
+]);
 
 // Git operations allow up to 2 minutes because they involve network I/O
 // and potentially large diffs. SSH query/review operations are handled by
@@ -458,6 +475,7 @@ export class GerritSshReviewProvider implements ReviewProvider {
 
     const reviewInput: Record<string, unknown> = {
       labels: { "Code-Review": score },
+      is_ai: true,
     };
     const trimmedSummary = summary.trim();
     if (trimmedSummary.length > 0) reviewInput["message"] = trimmedSummary;
@@ -517,6 +535,7 @@ export class GerritSshReviewProvider implements ReviewProvider {
 
     const reviewInput: Record<string, unknown> = {
       labels: { "Code-Review": score },
+      is_ai: true,
     };
     if (message !== undefined && message.trim().length > 0) {
       reviewInput["message"] = message;
@@ -527,18 +546,27 @@ export class GerritSshReviewProvider implements ReviewProvider {
   }
 
   /**
-   * Fetch open discussion threads via SSH and group them by location.
+   * Fetch open discussion threads via SSH and group them by location and side.
    *
    * SSH exposes neither comment UUIDs nor a resolved flag, so threads are keyed
-   * by file+line (or a single change-level bucket), `resolved` is always false
-   * (eligibility is deduped by the reply ledger), and replies are posted as a
-   * fresh comment at the same location rather than a true in_reply_to thread.
+   * by file+line, patchset-level anchor, or change-level message, and replies
+   * are posted at the same location rather than a true in_reply_to thread.
+   * A thread counts as resolved only when its latest comment is a human
+   * one-click closing reply (see GERRIT_CLOSING_QUICK_REPLIES). Inline closure
+   * is inferred only when REST supplied side metadata; otherwise the SSH result
+   * cannot distinguish a newer comment on the opposite side.
    */
   async getDiscussionThreads(changeId: ExternalChangeId, signal?: AbortSignal): Promise<ReviewDiscussionThread[]> {
     const comments = await this.sshClient.getDiscussionComments(String(changeId), signal);
     const groups = new Map<string, GerritDiscussionComment[]>();
     for (const c of comments) {
-      const key = c.file === null ? GERRIT_CHANGE_THREAD_ID : `${GERRIT_LINE_PREFIX}${c.file}:${c.line ?? 0}`;
+      const key = c.patchsetLevel
+        ? GERRIT_PATCHSET_THREAD_ID
+        : c.file === null
+          ? GERRIT_CHANGE_THREAD_ID
+          : c.side === "PARENT"
+            ? `${GERRIT_PARENT_LINE_PREFIX}${c.file}:${c.line ?? 0}`
+            : `${GERRIT_LINE_PREFIX}${c.file}:${c.line ?? 0}`;
       const list = groups.get(key);
       if (list) list.push(c);
       else groups.set(key, [c]);
@@ -546,14 +574,26 @@ export class GerritSshReviewProvider implements ReviewProvider {
 
     const threads: ReviewDiscussionThread[] = [];
     for (const [threadId, list] of groups) {
-      list.sort((a, b) => a.timestampMs - b.timestampMs);
+      // REST timestamps order comments; timestamp-less SSH fallbacks retain their input order.
+      list.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
       const first = list[0];
       if (!first) continue;
+      const isInlineThread = threadId.startsWith(GERRIT_LINE_PREFIX) ||
+        threadId.startsWith(GERRIT_PARENT_LINE_PREFIX);
+      const resolved = (!isInlineThread || list.every((comment) => comment.side !== undefined)) &&
+        hasUnambiguousLatestTimestamp(list) &&
+        isClosedByQuickReply(list);
+      if (resolved && list.at(-1)?.message.trim() === "Disagree." && list.some((c) => c.isOwn)) {
+        log.info(
+          { changeId, file: first.file, line: first.line, author: list.at(-1)?.author },
+          "reviewer feedback: AI review comment disagreed"
+        );
+      }
       threads.push({
         threadId,
         file: first.file,
         line: first.line,
-        resolved: false,
+        resolved,
         comments: list.map((c) => ({ author: c.author, message: c.message, isOwn: c.isOwn })),
       });
     }
@@ -562,8 +602,9 @@ export class GerritSshReviewProvider implements ReviewProvider {
 
   /**
    * Post a reply to a discussion thread. Inline threads receive a new comment at
-   * the same file+line; the change-level thread receives a change message. SSH
-   * cannot set in_reply_to, so Gerrit renders the reply alongside the original.
+   * the same file+line or patchset-level anchor; the change-level thread
+   * receives an AI-marked change message. SSH cannot set in_reply_to, so Gerrit
+   * renders the reply alongside the original.
    */
   async postThreadReply(
     changeId: ExternalChangeId,
@@ -576,14 +617,26 @@ export class GerritSshReviewProvider implements ReviewProvider {
     const changeSpec = `${details.changeNumber},${revision}`;
 
     const reviewInput: Record<string, unknown> = {};
-    if (threadId === GERRIT_CHANGE_THREAD_ID || !threadId.startsWith(GERRIT_LINE_PREFIX)) {
+    if (threadId === GERRIT_PATCHSET_THREAD_ID) {
+      reviewInput["comments"] = {
+        "/PATCHSET_LEVEL": [{ message, unresolved: false, is_ai: true }],
+      };
+    } else if (
+      threadId === GERRIT_CHANGE_THREAD_ID ||
+      (!threadId.startsWith(GERRIT_LINE_PREFIX) && !threadId.startsWith(GERRIT_PARENT_LINE_PREFIX))
+    ) {
       reviewInput["message"] = message;
+      reviewInput["is_ai"] = true;
     } else {
-      const key = threadId.slice(GERRIT_LINE_PREFIX.length);
+      const parentSide = threadId.startsWith(GERRIT_PARENT_LINE_PREFIX);
+      const prefix = parentSide ? GERRIT_PARENT_LINE_PREFIX : GERRIT_LINE_PREFIX;
+      const key = threadId.slice(prefix.length);
       const sep = key.lastIndexOf(":");
       const file = sep > 0 ? key.slice(0, sep) : key;
       const line = sep > 0 ? parseInt(key.slice(sep + 1), 10) || 0 : 0;
-      reviewInput["comments"] = { [file]: [{ line, message, unresolved: false }] };
+      reviewInput["comments"] = {
+        [file]: [{ line, message, unresolved: false, is_ai: true, ...(parentSide ? { side: "PARENT" } : {}) }],
+      };
     }
 
     await this.sshClient.reviewJson(changeSpec, JSON.stringify(reviewInput), signal);
@@ -738,17 +791,36 @@ function formatCommentBody(c: InlineReviewComment): string {
   return `${tag} ${linePrefix}${c.message}`;
 }
 
-function groupCommentsByFile(
-  comments: InlineReviewComment[]
-): Record<string, Array<{ line: number; message: string; unresolved: boolean }>> {
-  const grouped: Record<string, Array<{ line: number; message: string; unresolved: boolean }>> = {};
+interface GerritCommentInput {
+  line: number;
+  message: string;
+  unresolved: boolean;
+  is_ai: true;
+}
+
+function groupCommentsByFile(comments: InlineReviewComment[]): Record<string, GerritCommentInput[]> {
+  const grouped: Record<string, GerritCommentInput[]> = {};
   for (const c of comments) {
     const arr = grouped[c.file] ?? (grouped[c.file] = []);
     arr.push({
       line: c.line,
       message: formatCommentBody(c),
       unresolved: c.severity !== "suggestion",
+      is_ai: true,
     });
   }
   return grouped;
+}
+
+/** True when a thread's latest comment (time-ordered input) is a human one-click closing reply. */
+function isClosedByQuickReply(thread: readonly GerritDiscussionComment[]): boolean {
+  const last = thread.at(-1);
+  return last !== undefined && !last.isOwn && GERRIT_CLOSING_QUICK_REPLIES.has(last.message.trim());
+}
+
+function hasUnambiguousLatestTimestamp(thread: readonly GerritDiscussionComment[]): boolean {
+  const last = thread.at(-1);
+  return last === undefined ||
+    last.timestampMs === null ||
+    thread.filter((comment) => comment.timestampMs === last.timestampMs).length === 1;
 }

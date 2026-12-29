@@ -24,6 +24,7 @@ import { PoliciesSection }      from "./PoliciesSection.tsx";
 import { AuditSection }         from "./AuditSection.tsx";
 import { ExportsSection }       from "./ExportsSection.tsx";
 import { RuntimePoliciesSection } from "./RuntimePoliciesSection.tsx";
+import { McpServersSection } from "./McpServersSection.tsx";
 import { DenialsSection }       from "./DenialsSection.tsx";
 import { AuthSourcesSection }   from "./AuthSourcesSection.tsx";
 import { makeHasPermission, useCurrentUser } from "../../authContext.tsx";
@@ -36,6 +37,7 @@ const CONFIG_NAV = [
   { id: "projects",      label: "Projects",         sub: "Execution units",   icon: "box" },
   { id: "prompts",       label: "Prompts",          sub: "System & custom",   icon: "edit" },
   { id: "runtime-policies", label: "Runtime Policies", sub: "Sandbox governance", icon: "layers" },
+  { id: "mcp-servers",   label: "MCP Servers",      sub: "Agent tools",       icon: "link" },
   { id: "denials",       label: "Policy Denials",   sub: "Audit log",         icon: "alert" },
   { id: "auth-sources",  label: "Authentication",   sub: "LDAP directories",  icon: "link" },
   { id: "users",         label: "Users",            sub: "Accounts & roles",  icon: "user" },
@@ -61,7 +63,7 @@ const CONFIG_GROUPS: ReadonlyArray<{
   {
     id: "runtime",
     label: "Runtime safety",
-    sections: ["runtime-policies", "denials"],
+    sections: ["runtime-policies", "mcp-servers", "denials"],
   },
   {
     id: "access",
@@ -327,6 +329,7 @@ export function ConfigView(props: ConfigViewData) {
       {effectiveSec === "projects"     && <ProjectsSection {...routedProps} />}
       {effectiveSec === "prompts"      && <PromptsSection {...routedProps} />}
       {effectiveSec === "runtime-policies" && <RuntimePoliciesSection onDirtyChange={setDirty} />}
+      {effectiveSec === "mcp-servers" && <McpServersSection onDirtyChange={setDirty} />}
       {effectiveSec === "denials"      && <DenialsSection />}
       {effectiveSec === "auth-sources" && <AuthSourcesSection />}
       {effectiveSec === "users"        && <UsersSection {...routedProps} />}

@@ -405,6 +405,22 @@ export const CONFIG_SECTION_TOURS: Record<ConfigSectionId, TourStep[]> = {
       optional: true,
     },
   ],
+  "mcp-servers": [
+    {
+      target: '[data-tour="mcp-servers-new"]',
+      title: "Register an MCP server",
+      body: "Add a remote MCP server, list the tools agents may call, and mark which ones write.",
+      placement: "bottom",
+      optional: true,
+    },
+    {
+      target: '[data-tour="mcp-server-form-name"]',
+      title: "Name the server",
+      body: "Agents see this name. Then set the URL, any secret headers, and the access each agent type gets.",
+      placement: "right",
+      advance: "continue",
+    },
+  ],
   "runtime-policies": [
     {
       target: '[data-tour="runtime-policies-new"]',

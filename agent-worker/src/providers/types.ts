@@ -6,6 +6,8 @@
  * provider through the registry without knowing provider-specific details.
  */
 
+import type { AgentMcpServer } from '../mcpServers.js';
+
 /** Options passed to a provider runner for a single agent session. */
 export interface AgentRunOptions {
   /** Model override; when empty the provider selects its own default. */
@@ -35,6 +37,8 @@ export interface AgentRunOptions {
    * shared runner; each provider interprets its own shape.
    */
   toolAuthorization?: Record<string, unknown>;
+  /** Admin-registered MCP servers; the session may call only their listed tools. */
+  mcpServers?: AgentMcpServer[];
 }
 
 export interface ObservedToolCall {
@@ -66,6 +70,8 @@ export interface AgentProviderDefinition {
   defaultModelLabel: string;
   /** Native MCP submission or validated text fallback used by this provider. */
   submissionTransport: 'mcp' | 'text';
+  /** Registers `AgentRunOptions.mcpServers` in the session. */
+  supportsMcpServers?: boolean;
   validateEnvironment?: () => void;
   runner: AgentRunner;
 }

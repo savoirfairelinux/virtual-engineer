@@ -476,10 +476,23 @@ function buildEventMessage(type: string, data: Record<string, unknown> | null): 
       return "📝 Review started";
     case "review.prompt_built":
       return "📝 Review prompt built";
+    case "review.context_prepared": {
+      const selected = readNum(data, ["selected"]);
+      const cloned = Array.isArray(data?.["cloned"]) ? data["cloned"].length : null;
+      const links = readNum(data, ["links"]);
+      if (selected === null || cloned === null) return "🗺️ System context prepared";
+      return `🗺️ System context: ${cloned}/${selected} repositories cloned${links !== null ? `, ${links} links mapped` : ""}`;
+    }
     case "review.agent_skipped":
       return readStr(data, ["reason"]) === "clean_merge"
         ? "📝 Review not needed: clean merge"
         : "📝 Review agent skipped";
+    case "review.citations_checked": {
+      const verified = readNum(data, ["verified"]) ?? 0;
+      const broken = readNum(data, ["broken"]) ?? 0;
+      const dropped = readNum(data, ["dropped"]) ?? 0;
+      return `🔎 System citations: ${verified} verified, ${broken} broken${dropped > 0 ? `, ${dropped} comment(s) dropped` : ""}`;
+    }
     case "review.agent_started":
       return "📝 Review agent running…";
     case "review.agent_completed": {
@@ -488,6 +501,43 @@ function buildEventMessage(type: string, data: Record<string, unknown> | null): 
     }
     case "review.parsing":
       return "📝 Parsing review result…";
+    case "review.stage_started": {
+      const stage = readStr(data, ["stageId"]) ?? "unknown";
+      const attempt = readNum(data, ["attempt"]);
+      return attempt !== null && attempt > 1
+        ? `📝 Deep review stage ${stage} retrying (attempt ${attempt})…`
+        : `📝 Deep review stage ${stage} running…`;
+    }
+    case "review.stage_completed": {
+      const stage = readStr(data, ["stageId"]) ?? "unknown";
+      const count = readNum(data, ["comments"]);
+      return count !== null
+        ? `📝 Deep review stage ${stage} completed (${count} comment${count !== 1 ? "s" : ""})`
+        : `📝 Deep review stage ${stage} completed`;
+    }
+    case "review.stage_failed": {
+      const stage = readStr(data, ["stageId"]) ?? "unknown";
+      const error = readStr(data, ["error"]);
+      return error ? `📝 Deep review stage ${stage} failed: ${error}` : `📝 Deep review stage ${stage} failed`;
+    }
+    case "review.code_tool_ready": {
+      const tool = readStr(data, ["tool"]) ?? "code tool";
+      const ms = readNum(data, ["durationMs"]);
+      return ms !== null ? `🧭 ${tool} ready (${(ms / 1000).toFixed(1)}s)` : `🧭 ${tool} ready`;
+    }
+    case "review.code_tool_failed": {
+      const tool = readStr(data, ["tool"]) ?? "code tool";
+      const error = readStr(data, ["error"]);
+      return error ? `⚠️ ${tool} unavailable: ${error}` : `⚠️ ${tool} unavailable`;
+    }
+    case "review.code_tools_prepared": {
+      const servers = Array.isArray(data?.["servers"])
+        ? (data["servers"] as unknown[]).filter((server): server is string => typeof server === "string")
+        : [];
+      return servers.length > 0 ? `🧭 Code tools available: ${servers.join(", ")}` : "🧭 No code tools available";
+    }
+    case "review.code_tool_unsupported":
+      return `⚠️ ${readStr(data, ["tool"]) ?? "code tool"} is not supported by this agent engine`;
     case "review.posting_comments": {
       const count = readNum(data, ["commentCount", "comments"]);
       const vote = readNum(data, ["vote", "score"]);

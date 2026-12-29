@@ -19,6 +19,7 @@
  */
 
 import { hardenedGit } from './gitHardened.js';
+import { configureCodingGit } from './gitIdentity.js';
 import { join } from 'path';
 
 import type { AgentLogEvent, AgentResult, CommitDescriptor, RepositoryMap } from '../../src/interfaces.js';
@@ -26,6 +27,7 @@ import {
   collectCommits,
   validateCommits,
   injectChangeIds,
+  resolveExistingChangeId,
   resolveExistingRootChange,
   squashIntoBaseIfNeeded,
   groupFilesByRepo,
@@ -43,6 +45,9 @@ import {
   assertSuccessfulSubmissionToolCall,
   readSubmission,
 } from './mcpSubmission.js';
+import { loadAgentMcpServers, mcpServersPromptSection, type AgentMcpServer } from './mcpServers.js';
+import { parseReviewCodeTools, prepareReviewCodeTools } from './reviewCodeTools.js';
+import { buildSystemMcpServer } from './mcpSystem.js';
 
 // ── Environment ────────────────────────────────────────────────────────────────
 const AGENT_PROVIDER = process.env['AGENT_PROVIDER'] ?? 'copilot';
@@ -57,10 +62,6 @@ const ACTIVE_PROVIDER = resolveProvider(AGENT_PROVIDER);
 const ACTIVE_MODEL = ACTIVE_PROVIDER.resolveModel();
 let ACTIVE_MODEL_LABEL = ACTIVE_MODEL || ACTIVE_PROVIDER.defaultModelLabel;
 const ADAPTER_LABEL = ACTIVE_PROVIDER.adapterLabel;
-const GIT_AUTHOR_NAME = process.env['GIT_AUTHOR_NAME'] ?? 'Virtual Engineer';
-const GIT_AUTHOR_EMAIL = process.env['GIT_AUTHOR_EMAIL'] ?? 've@virtual-engineer.local';
-const GIT_COMMITTER_NAME = process.env['GIT_COMMITTER_NAME'] ?? GIT_AUTHOR_NAME;
-const GIT_COMMITTER_EMAIL = process.env['GIT_COMMITTER_EMAIL'] ?? GIT_AUTHOR_EMAIL;
 const TASK_ID = process.env['TASK_ID'] ?? '';
 const MAX_COMMITS_PER_CYCLE = Number(process.env['MAX_COMMITS_PER_CYCLE']) || 10;
 /** Change-Id to reuse for the root-repo's first commit on retry cycles. */
@@ -165,6 +166,43 @@ try {
 
 const PROMPTS = loadPromptsOrExit();
 
+let MCP_SERVERS: AgentMcpServer[] = [];
+try {
+  MCP_SERVERS = loadAgentMcpServers();
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`FATAL: invalid VE_MCP_SERVERS: ${message}\n`);
+  process.exit(1);
+}
+if (MCP_SERVERS.length > 0 && ACTIVE_PROVIDER.supportsMcpServers !== true) {
+  emitEvent('session.warning', {
+    message: `${ADAPTER_LABEL} cannot use MCP servers; running without ${MCP_SERVERS.map(({ name }) => name).join(', ')}.`,
+  });
+  MCP_SERVERS = [];
+}
+
+/** The user prompt plus the section naming the MCP servers the session may use. */
+function withMcpServerSection(prompt: string): string {
+  const section = mcpServersPromptSection(MCP_SERVERS);
+  return section === '' ? prompt : `${prompt}\n\n${section}`;
+}
+let REVIEW_CODE_TOOLS: ReturnType<typeof parseReviewCodeTools> = [];
+try {
+  REVIEW_CODE_TOOLS = REVIEW_MODE ? parseReviewCodeTools(process.env['REVIEW_CODE_TOOLS']) : [];
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`FATAL: invalid review code tools: ${message}\n`);
+  process.exit(1);
+}
+const REVIEW_TARGET_BRANCH = process.env['REVIEW_TARGET_BRANCH'];
+if (
+  REVIEW_CODE_TOOLS.includes('git_history') &&
+  (REVIEW_TARGET_BRANCH === undefined || REVIEW_TARGET_BRANCH.trim() === '')
+) {
+  process.stderr.write('FATAL: REVIEW_TARGET_BRANCH is required for git history tools.\n');
+  process.exit(1);
+}
+
 // ── Structured event emitter is imported from ./providers/events.js ──────────
 
 // ── Multi-repository context ──────────────────────────────────────────────────
@@ -202,7 +240,9 @@ async function runAgent(
   prompt: string,
   timeoutMs: number,
   mode: 'codegen' | 'review',
+  codeToolServers: AgentMcpServer[] = [],
 ): Promise<AgentRun> {
+  const mcpServers = [...MCP_SERVERS, ...codeToolServers];
   const run = await ACTIVE_PROVIDER.runner(prompt, {
     model: ACTIVE_MODEL,
     agentInstructions: PROMPTS.systemPrompt,
@@ -215,6 +255,7 @@ async function runAgent(
       : {}),
     ...(BLOCKED_TOOLS.length > 0 ? { blockedTools: BLOCKED_TOOLS } : {}),
     ...(TOOL_AUTHORIZATION !== undefined ? { toolAuthorization: TOOL_AUTHORIZATION } : {}),
+    ...(mcpServers.length > 0 ? { mcpServers } : {}),
   });
   ACTIVE_MODEL_LABEL = run.model ?? ACTIVE_MODEL_LABEL;
   return run;
@@ -240,7 +281,26 @@ async function runReviewMode(): Promise<ReviewWorkerResult> {
     systemPromptSource: PROMPTS.systemPromptSource,
   });
 
-  const agent = await runAgent(PROMPTS.userPrompt, 15 * 60 * 1000, 'review');
+  let userPrompt = withMcpServerSection(PROMPTS.userPrompt);
+  let codeToolServers: AgentMcpServer[] = [];
+  if (REVIEW_CODE_TOOLS.length > 0) {
+    const prepared = await prepareReviewCodeTools(REVIEW_CODE_TOOLS, REPO_PATH, emitEvent, {
+      registerServers: ACTIVE_PROVIDER.supportsMcpServers === true,
+      targetBranch: REVIEW_TARGET_BRANCH ?? '',
+    });
+    codeToolServers = prepared.servers;
+    if (prepared.promptSection !== '') userPrompt = `${userPrompt}\n\n${prepared.promptSection}`;
+    emitEvent('review.code_tools_prepared', {
+      requested: REVIEW_CODE_TOOLS,
+      servers: codeToolServers.map(({ name }) => name),
+      promptSectionLength: prepared.promptSection.length,
+    });
+  }
+  // The host writes the system index only when the review project has system context on.
+  const systemServer = ACTIVE_PROVIDER.supportsMcpServers === true ? buildSystemMcpServer(REPO_PATH) : null;
+  if (systemServer !== null) codeToolServers = [...codeToolServers, systemServer];
+
+  const agent = await runAgent(userPrompt, 15 * 60 * 1000, 'review', codeToolServers);
   try {
     let rawOutput = agent.content ?? '';
     if (ACTIVE_PROVIDER.submissionTransport === 'mcp') {
@@ -284,51 +344,44 @@ async function main(): Promise<AgentResult> {
     return runReviewMode();
   }
 
-  // 1. Configure git identity in the pre-cloned repository.
+  // Configure the pre-cloned repositories and record their starting tips.
   process.chdir(REPO_PATH);
-  git(['config', 'user.name', GIT_AUTHOR_NAME]);
-  git(['config', 'user.email', GIT_AUTHOR_EMAIL]);
-  git(['config', 'commit.gpgsign', 'false']);
-
-  if (REPOSITORY_MAP != null && Array.isArray(REPOSITORY_MAP.submodules)) {
-    for (const sub of REPOSITORY_MAP.submodules) {
-      if (sub.localPath && sub.localPath !== '.') {
-        const subPath = join(REPO_PATH, sub.localPath);
-        try {
-          git(['config', 'user.name', GIT_AUTHOR_NAME], subPath);
-          git(['config', 'user.email', GIT_AUTHOR_EMAIL], subPath);
-          git(['config', 'commit.gpgsign', 'false'], subPath);
-          process.stderr.write(`configured git identity in sub-repo ${sub.repoKey} (${sub.localPath})\n`);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`Warning: failed to configure git in ${sub.localPath}: ${msg}\n`);
-        }
-      }
-    }
-  }
-
+  const configureGit = configureCodingGit(git);
+  configureGit(REPO_PATH, REPOSITORY_MAP?.superproject?.commitIdentity);
   process.stderr.write(`working directory set to ${REPO_PATH}\n`);
 
-  // 2. Record base commit SHAs before the agent runs.
   const baseSha = git(['rev-parse', 'HEAD']).trim();
-  const subRepoBaseShas: Record<string, string> = {};
+  const rootRepoKey = REPOSITORY_MAP?.superproject.repoKey;
+  const groupedResults = REPOSITORY_MAP != null
+    && (REPOSITORY_MAP.submodules.length > 0 || REPOSITORY_MAP.superproject.localPath !== '.');
+  const subCheckouts = new Map<string, { base: string; repoKey: string }>();
   if (REPOSITORY_MAP != null && Array.isArray(REPOSITORY_MAP.submodules)) {
     for (const sub of REPOSITORY_MAP.submodules) {
       if (sub.localPath && sub.localPath !== '.') {
         const subPath = join(REPO_PATH, sub.localPath);
         try {
-          subRepoBaseShas[sub.localPath] = git(['rev-parse', 'HEAD'], subPath).trim();
+          // A failed secondary clone may leave a directory inside the root
+          // checkout. Do not let Git discover (and reconfigure) the parent.
+          if (git(['rev-parse', '--show-prefix'], subPath).trim() !== '') {
+            process.stderr.write(`Warning: skipping ${sub.localPath}: not a repository root\n`);
+            continue;
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`Warning: could not read HEAD in ${sub.localPath}: ${msg}\n`);
+          process.stderr.write(`Warning: failed to prepare git in ${sub.localPath}: ${msg}\n`);
+          continue;
         }
+        const base = git(['rev-parse', 'HEAD'], subPath).trim();
+        configureGit(subPath, sub.commitIdentity);
+        subCheckouts.set(sub.localPath, { base, repoKey: sub.repoKey });
+        process.stderr.write(`configured git identity in sub-repo ${sub.repoKey} (${sub.localPath})\n`);
       }
     }
   }
 
   process.stderr.write(`starting agent (provider=${AGENT_PROVIDER}, model=${ACTIVE_MODEL_LABEL})\n`);
 
-  const agent = await runAgent(PROMPTS.userPrompt, 3_540_000, 'codegen');
+  const agent = await runAgent(withMcpServerSection(PROMPTS.userPrompt), 3_540_000, 'codegen');
   const handlerState = { toolCallCount: agent.toolCallCount, toolsByKind: agent.toolsByKind };
   const rawContent = agent.content ?? 'Task completed';
   let summary = rawContent.trim().slice(0, 1000);
@@ -361,47 +414,27 @@ async function main(): Promise<AgentResult> {
     const rootHeadSha = git(['rev-parse', 'HEAD']).trim();
     const hasRootCommits = rootHeadSha !== baseSha;
 
-    let subRepoCommits: CommitDescriptor[] = [];
-    const subRepoLocalPaths = Object.keys(subRepoBaseShas);
-
-    for (const localPath of subRepoLocalPaths) {
-      const subBase = subRepoBaseShas[localPath];
-      if (subBase == null) continue;
-      if (REPOSITORY_MAP == null) continue;
-
+    const subCommitsByPath = new Map<string, CommitDescriptor[]>();
+    for (const [localPath, { base, repoKey }] of subCheckouts) {
       const subPath = join(REPO_PATH, localPath);
-      try {
-        const subHead = git(['rev-parse', 'HEAD'], subPath).trim();
-        if (subHead !== subBase) {
-          const sub = REPOSITORY_MAP.submodules.find((s) => s.localPath === localPath);
-          const subCommits = collectCommits(subBase, subPath);
-          for (const c of subCommits) {
-            c.repoKey = sub ? sub.repoKey : localPath;
-          }
-          subRepoCommits = subRepoCommits.concat(subCommits);
-          process.stderr.write(`${subCommits.length} commit(s) found in sub-repo ${localPath}\n`);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`Warning: failed to check commits in ${localPath}: ${msg}\n`);
+      if (git(['rev-parse', '--show-prefix'], subPath).trim() !== '') {
+        throw new Error(`Secondary checkout is no longer a repository root: ${localPath}`);
+      }
+      if (git(['rev-parse', 'HEAD'], subPath).trim() !== base) {
+        const subCommits = collectCommits(base, subPath, repoKey);
+        subCommitsByPath.set(localPath, subCommits);
+        process.stderr.write(`${subCommits.length} commit(s) found in sub-repo ${localPath}\n`);
       }
     }
 
-    const hasAgentCommits = hasRootCommits || subRepoCommits.length > 0;
+    const hasAgentCommits = hasRootCommits || subCommitsByPath.size > 0;
 
     if (hasAgentCommits) {
       let rootCommits: CommitDescriptor[] = hasRootCommits
-        ? collectCommits(baseSha, REPO_PATH, REPOSITORY_MAP)
+        ? collectCommits(baseSha, REPO_PATH, rootRepoKey)
         : [];
 
-      if (REPOSITORY_MAP?.superproject != null) {
-        const spKey = REPOSITORY_MAP.superproject.repoKey;
-        for (const c of rootCommits) {
-          if (c.repoKey === 'superproject') c.repoKey = spKey;
-        }
-      }
-
-      let commits = rootCommits.concat(subRepoCommits);
+      let commits = rootCommits.concat(...subCommitsByPath.values());
       const validation = validateCommits(commits, MAX_COMMITS_PER_CYCLE);
 
       if (validation.valid) {
@@ -420,71 +453,47 @@ async function main(): Promise<AgentResult> {
             // diff-tree report the entire repo. See squashIntoBaseIfNeeded.
             const isContinuation =
               rootExistingChange.changeId != null || rootExistingChange.repoKey != null;
-            const squashResult = squashIntoBaseIfNeeded(baseSha, REPO_PATH, isContinuation);
+            const squashResult = squashIntoBaseIfNeeded(baseSha, REPO_PATH, isContinuation, rootRepoKey);
             if (squashResult.squashed && squashResult.commits != null) {
               rootCommits = squashResult.commits;
-              if (REPOSITORY_MAP?.superproject != null) {
-                const spKey = REPOSITORY_MAP.superproject.repoKey;
-                for (const c of rootCommits) {
-                  if (c.repoKey === 'superproject') c.repoKey = spKey;
-                }
-              }
             }
 
             rootCommits = injectChangeIds(baseSha, rootCommits, TASK_ID, REPO_PATH, {
               existingChangeId: rootExistingChange.changeId,
               repoKeyForLookup: rootExistingChange.repoKey,
               perRepoChangeIds: PER_REPO_CHANGE_IDS,
-              gitAuthorName: GIT_AUTHOR_NAME,
-              gitAuthorEmail: GIT_AUTHOR_EMAIL,
-              gitCommitterName: GIT_COMMITTER_NAME,
-              gitCommitterEmail: GIT_COMMITTER_EMAIL,
               ticketFooterLine: TICKET_FOOTER_LINE,
             });
           }
 
-          for (const localPath of subRepoLocalPaths) {
-            const subBase = subRepoBaseShas[localPath];
-            if (subBase == null || REPOSITORY_MAP == null) continue;
+          for (const [localPath, subCommits] of subCommitsByPath) {
+            const checkout = subCheckouts.get(localPath);
+            if (!checkout) continue;
+            const { base, repoKey } = checkout;
             const subPath = join(REPO_PATH, localPath);
-            const subMeta = REPOSITORY_MAP.submodules.find((s) => s.localPath === localPath);
-            const subRepoKey = subMeta?.repoKey ?? null;
-            const subCommitsForPath = subRepoCommits.filter((c) => subMeta && c.repoKey === subMeta.repoKey);
-
-            if (subCommitsForPath.length > 0) {
-              const subEntry = (PER_REPO_CHANGE_IDS != null && subRepoKey != null)
-                ? (PER_REPO_CHANGE_IDS[subRepoKey] ?? null)
-                : null;
-              const subChangeId = (typeof subEntry === 'string')
-                ? subEntry
-                : (subEntry != null ? (subEntry['0'] ?? null) : null);
-
-              const injected = injectChangeIds(subBase, subCommitsForPath, TASK_ID, subPath, {
-                existingChangeId: subChangeId,
-                repoKeyForLookup: subRepoKey,
-                perRepoChangeIds: PER_REPO_CHANGE_IDS,
-                gitAuthorName: GIT_AUTHOR_NAME,
-                gitAuthorEmail: GIT_AUTHOR_EMAIL,
-                gitCommitterName: GIT_COMMITTER_NAME,
-                gitCommitterEmail: GIT_COMMITTER_EMAIL,
-                ticketFooterLine: TICKET_FOOTER_LINE,
-              });
-              const repoKey = subMeta ? subMeta.repoKey : localPath;
-              subRepoCommits = subRepoCommits.filter((c) => c.repoKey !== repoKey).concat(injected);
-            }
+            const subChangeId = PER_REPO_CHANGE_IDS == null
+              ? null
+              : resolveExistingChangeId(PER_REPO_CHANGE_IDS, repoKey, 0);
+            subCommitsByPath.set(localPath, injectChangeIds(base, subCommits, TASK_ID, subPath, {
+              existingChangeId: subChangeId,
+              repoKeyForLookup: repoKey,
+              perRepoChangeIds: PER_REPO_CHANGE_IDS,
+              ticketFooterLine: TICKET_FOOTER_LINE,
+            }));
           }
 
-          commits = rootCommits.concat(subRepoCommits);
+          commits = rootCommits.concat(...subCommitsByPath.values());
         }
 
-        const allFiles = new Set<string>();
+        const allFiles = new Map<string, Set<string>>();
         for (const c of commits) {
-          for (const f of c.files) allFiles.add(f);
+          const files = allFiles.get(c.repoKey) ?? new Set<string>();
+          for (const f of c.files) files.add(f);
+          allFiles.set(c.repoKey, files);
         }
-        const flatModifiedFiles = Array.from(allFiles);
-
-        const modifiedFiles: string[] | Record<string, string[]> = (REPOSITORY_MAP != null)
-          ? groupFilesByRepo(flatModifiedFiles, REPOSITORY_MAP)
+        const flatModifiedFiles = [...allFiles.values()].flatMap((files) => [...files]);
+        const modifiedFiles: string[] | Record<string, string[]> = groupedResults
+          ? Object.fromEntries([...allFiles].map(([repoKey, files]) => [repoKey, [...files]]))
           : flatModifiedFiles;
 
         process.stderr.write(
@@ -520,9 +529,7 @@ async function main(): Promise<AgentResult> {
       }
     } else {
       // No agent commits: collect modified files from git status.
-      const subLocalPaths = (REPOSITORY_MAP != null && Array.isArray(REPOSITORY_MAP.submodules))
-        ? REPOSITORY_MAP.submodules.map((s) => s.localPath).filter((p): p is string => Boolean(p) && p !== '.')
-        : [];
+      const subLocalPaths = [...subCheckouts.keys()];
 
       const statusOutput = git(['status', '--porcelain']);
       const rootModified = statusOutput
@@ -542,8 +549,11 @@ async function main(): Promise<AgentResult> {
 
       const flatModifiedFiles = rootModified.concat(subModified);
 
-      const modifiedFiles: string[] | Record<string, string[]> = (REPOSITORY_MAP != null)
-        ? groupFilesByRepo(flatModifiedFiles, REPOSITORY_MAP)
+      const modifiedFiles: string[] | Record<string, string[]> = groupedResults && REPOSITORY_MAP
+        ? groupFilesByRepo(flatModifiedFiles, {
+          ...REPOSITORY_MAP,
+          submodules: REPOSITORY_MAP.submodules.filter((sub) => subCheckouts.has(sub.localPath)),
+        })
         : flatModifiedFiles;
 
       process.stderr.write(
@@ -553,7 +563,7 @@ async function main(): Promise<AgentResult> {
       if (flatModifiedFiles.length === 0) {
         result = {
           status: 'no_change',
-          modifiedFiles: (REPOSITORY_MAP != null) ? {} : [],
+          modifiedFiles: groupedResults ? {} : [],
           summary,
           agentLogs: summary,
           metadata: { adapter: ADAPTER_LABEL, model: ACTIVE_MODEL_LABEL },

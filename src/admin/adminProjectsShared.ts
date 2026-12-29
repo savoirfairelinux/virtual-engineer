@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isAbsolute, normalize, sep } from "node:path";
 import { getLogger } from "../logger.js";
+import { isValidSystemRepoKey, MAX_SYSTEM_REPOS } from "../domain/systemContext.js";
 import { recordAudit, type AuditCapableStore } from "./adminAudit.js";
 import {
   makeAgentId,
@@ -19,6 +20,7 @@ import {
   type ProjectPushTargetRecord,
   type ProjectRecord,
   type ProjectReviewConfig,
+  type ReviewSystemContextConfig,
   type ReviewAssignmentMode,
   type ProjectTicketSourceRecord,
   type ProjectVendorComponentInput,
@@ -29,6 +31,7 @@ import {
 } from "../interfaces.js";
 import type { PolicyRuleInput } from "../state/stores/policyStore.js";
 import { isConfiguredSshFilePathAllowed } from "../utils/sshFilePath.js";
+import { checkPushTargetCloneOrigin } from "../utils/pushTargetCloneOrigin.js";
 import {
   getCodeReviewAssignmentModes,
   getProviderDescriptor,
@@ -128,6 +131,7 @@ export interface ProjectsRouteStore {
         repoKeys: string[];
         assignmentMode?: ReviewAssignmentMode | undefined;
         branches?: string[] | undefined;
+        systemContext?: ReviewSystemContextConfig | undefined;
       } | undefined;
       confirmedActiveTaskIds?: string[] | undefined;
     }
@@ -165,6 +169,7 @@ export interface ProjectsRouteStore {
     repoKeys: string[],
     assignmentMode?: ReviewAssignmentMode,
     branches?: readonly string[],
+    systemContext?: ReviewSystemContextConfig,
   ): Promise<void>;
   getProjectReviewConfig(projectId: ProjectId): Promise<ProjectReviewConfig | null>;
   getAgentById(id: AgentId): Promise<AgentRecord | null>;
@@ -261,6 +266,13 @@ export const ticketSourceSchema = z.object({
   ticketProjectKey: z.string().min(1, "Ticket source project is required"),
 });
 
+const systemRepoKeysSchema = z.array(
+  z.string()
+    .trim()
+    .min(1, "System repository must not be empty")
+    .refine(isValidSystemRepoKey, "System repositories must be repository keys made of letters, digits, '.', '_', '-' and '/'"),
+).max(MAX_SYSTEM_REPOS, `At most ${MAX_SYSTEM_REPOS} system repositories can be listed`).default([]);
+
 export const reviewConfigSchema = z.object({
   integrationId: z.string().min(1, "Review integration is required"),
   repoKeys: z.array(z.string()).min(1, "Select at least one repository to review"),
@@ -274,6 +286,11 @@ export const reviewConfigSchema = z.object({
       // A name that normalizes to nothing would shrink the list to "every branch".
       .refine((name) => normalizeReviewBranchName(name).length > 0, "Branch name must include a name after refs/heads/"),
   ).max(100, "At most 100 branches can be selected").optional(),
+  systemContext: z.object({
+    enabled: z.boolean(),
+    include: systemRepoKeysSchema,
+    exclude: systemRepoKeysSchema,
+  }).optional(),
 });
 
 export function optionalNonEmptyString(message: string): z.ZodOptional<z.ZodString> {
@@ -549,31 +566,17 @@ export async function validateProjectReviewConfig(
   return null;
 }
 
-/** Integration types that use HTTPS for cloning — SSH URLs are invalid for these. */
-const HTTPS_ONLY_VCS_TYPES = new Set(["github", "gitlab"]);
 const REVIEWER_EMAIL_VCS_TYPES = new Set(["gerrit", "gitlab"]);
 
-/**
- * Validate that push targets for HTTPS-based integrations (GitHub, GitLab) do
- * not use SSH clone URLs (`git@...`). Returns an error message or null.
- */
+/** Validate push-target clone origins before saving them. */
 export async function validatePushTargetCloneUrls(
   targets: Array<{ integrationId: string; cloneUrl: string; repoKey: string }>,
-  integrationStore: IntegrationStore | undefined
+  integrationStore: Pick<IntegrationStore, "getIntegration"> | undefined
 ): Promise<string | null> {
-  if (!integrationStore) return null;
   for (const target of targets) {
-    let usesSsh = target.cloneUrl.startsWith("git@");
-    try {
-      usesSsh ||= new URL(target.cloneUrl).protocol === "ssh:";
-    } catch {
-      // Non-URL clone forms are handled by the explicit scp-style check.
-    }
-    if (!usesSsh) continue;
-    const integration = await integrationStore.getIntegration(target.integrationId).catch(() => null);
-    if (integration && HTTPS_ONLY_VCS_TYPES.has(integration.provider)) {
-      return `Push target "${target.repoKey}" uses an SSH clone URL (${target.cloneUrl}) which is not supported for ${integration.provider} integrations. Use an HTTPS URL instead (e.g. https://github.com/owner/repo.git).`;
-    }
+    const integration = await integrationStore?.getIntegration(target.integrationId).catch(() => null) ?? null;
+    const check = checkPushTargetCloneOrigin(target, integration);
+    if (check.kind === "refused") return check.reason;
   }
   return null;
 }
@@ -621,6 +624,8 @@ export interface ProjectSummary {
     assignmentMode: ReviewAssignmentMode;
     /** Empty means every target branch is reviewed. */
     branches: string[];
+    /** Review with the other repositories of the reviewed repository's system. */
+    systemContext: ReviewSystemContextConfig;
   } | null;
   pushTargetCount: number;
 }
@@ -678,6 +683,7 @@ export async function buildProjectSummary(
         repos: rc.repos,
         assignmentMode: rc.assignmentMode ?? "manual",
         branches: rc.branches ?? [],
+        systemContext: rc.systemContext ?? { enabled: false, include: [], exclude: [] },
       };
     }
   }
@@ -742,6 +748,7 @@ export async function buildProjectDetail(
         repos: rc.repos,
         assignmentMode: rc.assignmentMode ?? "manual",
         branches: rc.branches ?? [],
+        systemContext: rc.systemContext ?? { enabled: false, include: [], exclude: [] },
       };
     }
   }
@@ -803,6 +810,24 @@ export async function validateAgentOverrideJson(
   } catch {
     // Existing malformed agent config remains a runtime validation concern.
   }
+  const overrideProviderOptions = override["providerOptions"];
+  if (override["reviewDepth"] !== undefined || (
+    overrideProviderOptions !== null
+    && typeof overrideProviderOptions === "object"
+    && !Array.isArray(overrideProviderOptions)
+    && (overrideProviderOptions as Record<string, unknown>)["reviewDepth"] !== undefined
+  )) {
+    return "Review depth is set on the review agent and cannot be overridden per project";
+  }
+  if (override["reviewCodeTools"] !== undefined || (
+    overrideProviderOptions !== null
+    && typeof overrideProviderOptions === "object"
+    && !Array.isArray(overrideProviderOptions)
+    && (overrideProviderOptions as Record<string, unknown>)["reviewCodeTools"] !== undefined
+  )) {
+    return "Review code tools are set on the review agent and cannot be overridden per project";
+  }
+
   let reviewStrategy;
   try {
     reviewStrategy = resolveReviewStrategy(agentConfig);

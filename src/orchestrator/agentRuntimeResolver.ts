@@ -2,6 +2,8 @@ import type {
   AgentAdapter,
   ProjectRecord,
 } from "../interfaces.js";
+import { resolveAgentMcpServers } from "../agents/agentMcpServers.js";
+import { getConfig } from "../config.js";
 import { resolveAgentConfig } from "../state/stateStore.js";
 import type { ProjectAgentRuntime } from "./agentContextBuilder.js";
 import { readStoredIntegrationConfig, resolveIntegrationConfig } from "./integrationConfig.js";
@@ -132,11 +134,16 @@ export class AgentRuntimeResolver {
       encryptedSessionToken !== resolvedConfig.encryptedSessionToken
       || apiKey !== resolvedConfig.apiKey
       || Object.keys(extra).length > 0;
+    const getAgentMcpServers = projectMode.projectStore.getAgentMcpServers?.bind(projectMode.projectStore);
+    const mcpServers = getAgentMcpServers === undefined
+      ? []
+      : await resolveAgentMcpServers({ getAgentMcpServers }, { id: agent.id, type: agent.type }, getConfig().adminAuthSecret);
     return {
       adapter,
       config: authChanged
         ? { ...resolvedConfig, encryptedSessionToken, apiKey, extra }
         : resolvedConfig,
+      ...(mcpServers.length > 0 ? { mcpServers } : {}),
     };
   }
 }

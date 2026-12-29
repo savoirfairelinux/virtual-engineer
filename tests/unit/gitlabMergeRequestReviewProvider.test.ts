@@ -814,6 +814,7 @@ describe("GitLabMergeRequestReviewProvider", () => {
       expect(open?.comments[0]).toEqual({
         author: "alice",
         message: "Why this approach?",
+        url: "#note_1",
         isOwn: false,
       });
       expect(open?.comments[1]?.isOwn).toBe(true);

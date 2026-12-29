@@ -52,6 +52,20 @@ normalize_review_diff_tmpfs_size() {
   printf '%s\n' "$value"
 }
 
+# Keep in sync with shutdownDrainTimeoutMs in src/config.ts.
+DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS=900000
+
+# Seconds `docker stop` waits for the orchestrator: its agent drain window
+# (SHUTDOWN_DRAIN_TIMEOUT_MS) plus a grace period for the rest of shutdown.
+orchestrator_stop_timeout() {
+  local drain_ms="${1:-$DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS}"
+  if [[ ! "$drain_ms" =~ ^[0-9]+$ ]]; then
+    printf 'SHUTDOWN_DRAIN_TIMEOUT_MS must be a non-negative integer, got: %s\n' "$drain_ms" >&2
+    return 1
+  fi
+  printf '%s\n' $(( (10#$drain_ms + 999) / 1000 + 30 ))
+}
+
 normalize_openshell_compute_driver() {
   local value="${1:-}"
   case "$value" in
@@ -80,6 +94,22 @@ resolve_openshell_state_dir() {
     printf '%s/.local/state/virtual-engineer\n' "$home_dir"
   else
     printf 'Set OPENSHELL_STATE_DIR, XDG_STATE_HOME, or HOME: managed OpenShell state must outlive the checkout.\n' >&2
+    return 1
+  fi
+}
+
+resolve_updater_state_dir() {
+  local configured_dir="$1"
+  local xdg_state_home="$2"
+  local home_dir="$3"
+  if [[ -n "$configured_dir" ]]; then
+    printf '%s\n' "$configured_dir"
+  elif [[ -n "$xdg_state_home" ]]; then
+    printf '%s/virtual-engineer/updater\n' "$xdg_state_home"
+  elif [[ -n "$home_dir" ]]; then
+    printf '%s/.local/state/virtual-engineer/updater\n' "$home_dir"
+  else
+    printf 'Set UPDATER_STATE_DIR, XDG_STATE_HOME, or HOME: updater state must be stored outside DATA_DIR.\n' >&2
     return 1
   fi
 }
@@ -356,6 +386,45 @@ should_reuse_container() {
     && [[ -n "$latest_image" ]] \
     && [[ "$running_image" == "$latest_image" ]] \
     && [[ "$stored_config_hash" == "$current_config_hash" ]]
+}
+
+# ─── Published release images ────────────────────────────────────────────────
+# With VE_IMAGE_TAG set, start.sh pulls release images instead of building
+# them. Keep in sync with docker-bake.hcl.
+DEFAULT_VE_IMAGE_REPO="docker.io/sflinux/virtual-engineer"
+DEFAULT_VE_AGENT_IMAGE_REPO="docker.io/sflinux/virtual-engineer-workspace"
+
+# Prints the published image of an agent engine: every engine shares one
+# repository, tagged <version> for Copilot and <version>-<engine> otherwise.
+published_agent_image() {
+  local repo="$1" version="$2" engine="$3"
+  if [[ "$engine" == "copilot" ]]; then
+    printf '%s:%s\n' "$repo" "$version"
+  else
+    printf '%s:%s-%s\n' "$repo" "$version" "$engine"
+  fi
+}
+
+# Prints a release version without its leading "v"; rejects anything but X.Y.Z.
+normalize_release_version() {
+  local value="${1#v}"
+  if [[ ! "$value" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    printf 'Release version must look like 1.2.3 or v1.2.3, got: %s\n' "$1" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
+# Makes a release image available under its local name. Release tags are
+# immutable, so an image already present is reused without contacting the
+# registry (offline restarts keep working).
+use_published_image() {
+  local remote="$1" local_name="$2"
+  if ! docker image inspect "$remote" >/dev/null 2>&1; then
+    printf '[INFO]  Pulling %s...\n' "$remote"
+    docker pull "$remote" >/dev/null || return 1
+  fi
+  docker tag "$remote" "$local_name"
 }
 # ─── Agent engines ───────────────────────────────────────────────────────────
 # Copilot ships in the base agent image; every other engine is an opt-in

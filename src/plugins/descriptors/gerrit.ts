@@ -10,6 +10,7 @@ import { GerritStreamEventsManager, GERRIT_SSH_PORT_DEFAULT } from "../../connec
 export { GERRIT_SSH_PORT_DEFAULT } from "../../connectors/gerritStreamEvents.js";
 import { GerritSshReviewProvider } from "../../connectors/gerritSshReviewProvider.js";
 import { GerritVcsConnector } from "../../vcs/gerritVcsConnector.js";
+import { normalizeGitIdentityValue } from "../../vcs/vcsConnector.js";
 import { getLogger } from "../../logger.js";
 import { resolveEffectiveSshKeyPath, resolveAgentIdentityPath, SSH_RESOLVED_KEY_PATH, SSH_AGENT_PUBKEY_PATH } from "../../utils/sshKeyResolver.js";
 import { generateSshKeyPair, type GeneratedSshKeyPair } from "../../utils/sshKeyGen.js";
@@ -38,9 +39,9 @@ export const gerritConfigSchema = sshConnectionConfigSchema.extend({
    */
   reviewerAccountId: z.string().optional(),
   /** Git author name used when the agent creates commits. */
-  gitAuthorName: z.string().min(1).default("Virtual Engineer"),
+  gitAuthorName: z.string().trim().optional(),
   /** Git author email used when the agent creates commits. */
-  gitAuthorEmail: z.string().min(1).default("ve@virtual-engineer.local"),
+  gitAuthorEmail: z.string().trim().optional(),
 });
 
 /**
@@ -292,8 +293,8 @@ export const gerritDescriptor: ProviderDescriptor = {
           ...(ssh.keyPath !== undefined ? { sshKeyPath: ssh.keyPath } : {}),
           ...(ssh.agentPubKeyPath !== undefined ? { sshAgentPubKeyPath: ssh.agentPubKeyPath } : {}),
           ...(ssh.knownHostsPath !== undefined ? { sshKnownHostsPath: ssh.knownHostsPath } : {}),
-          gitAuthorName: (cfg["gitAuthorName"] as string | undefined) ?? "Virtual Engineer",
-          gitAuthorEmail: (cfg["gitAuthorEmail"] as string | undefined) ?? "ve@virtual-engineer.local",
+          gitAuthorName: normalizeGitIdentityValue(cfg["gitAuthorName"]),
+          gitAuthorEmail: normalizeGitIdentityValue(cfg["gitAuthorEmail"]),
           ...(typeof cfg["baseUrl"] === "string" ? { baseUrl: cfg["baseUrl"] } : {}),
         }, runtime?.gitRunner);
       },

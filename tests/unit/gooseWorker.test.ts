@@ -274,7 +274,7 @@ describe("runGooseAgent", () => {
     const env = spawnMock.mock.calls[0]![2] as { env: Record<string, string> };
     expect(env.env["ANTHROPIC_API_KEY"]).toBe("sk-ant-key");
     expect(env.env["GOOSE_DISABLE_KEYRING"]).toBe("true");
-    expect(env.env["GIT_AUTHOR_NAME"]).toBe("Virtual Engineer");
+    expect(env.env["GIT_AUTHOR_NAME"]).toBeUndefined();
     delete process.env["ANTHROPIC_API_KEY"];
   });
 

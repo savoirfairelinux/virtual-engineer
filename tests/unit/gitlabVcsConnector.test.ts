@@ -72,6 +72,31 @@ describe("GitLabVcsConnector", () => {
     vi.clearAllMocks();
   });
 
+  it("resolves GitLab overrides independently without looking up an account", async () => {
+    await expect(connector.resolveCommitIdentity()).resolves.toEqual({
+      name: "Virtual Engineer",
+      email: "ve@example.com",
+    });
+    const emailOnly = new GitLabVcsConnector({ ...mockConfig, gitAuthorName: " " }, gitRunner);
+    await expect(emailOnly.resolveCommitIdentity()).resolves.toEqual({
+      name: "Virtual Engineer",
+      email: "ve@example.com",
+    });
+    const nameOnly = new GitLabVcsConnector({ ...mockConfig, gitAuthorName: "GitLab Bot", gitAuthorEmail: "" }, gitRunner);
+    await expect(nameOnly.resolveCommitIdentity()).resolves.toEqual({
+      name: "GitLab Bot",
+      email: "ve@virtual-engineer.local",
+    });
+    const noOverrides = new GitLabVcsConnector({ baseUrl: mockConfig.baseUrl, projectId: mockConfig.projectId, token: mockConfig.token }, gitRunner);
+    await expect(noOverrides.resolveCommitIdentity()).resolves.toEqual({
+      name: "Virtual Engineer",
+      email: "ve@virtual-engineer.local",
+    });
+    for (const instance of [connector, emailOnly, nameOnly, noOverrides]) {
+      expect(getHttpClient(instance).fetchJson).not.toHaveBeenCalled();
+    }
+  });
+
   describe("clone", () => {
     it("should execute git clone with correct parameters", async () => {
       const repoUrl = "https://gitlab.example.com/my-project.git";

@@ -11,6 +11,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { hardenedGit } from '../../agent-worker/src/gitHardened.js';
+import { runGitTool } from '../../agent-worker/src/gitHistoryTools.js';
 
 let repoDir: string;
 let markerPath: string;
@@ -68,6 +69,20 @@ describe('hardenedGit against a malicious repository config', () => {
 
     hardenedGit(['diff', 'HEAD~1', 'HEAD'], repoDir);
 
+    expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it('does not run textconv when the history server blames a file', async () => {
+    const script = installPayload();
+    writeFileSync(script, `#!/bin/sh\ntouch ${markerPath}\ncat "$1"\n`);
+    plainGit(['config', 'diff.evil.textconv', script]);
+    writeFileSync(join(repoDir, '.gitattributes'), '* diff=evil\n');
+
+    plainGit(['blame', '--', 'f.txt']);
+    expect(existsSync(markerPath)).toBe(true);
+    rmSync(markerPath);
+
+    expect(await runGitTool(repoDir, 'git_blame', { path: 'f.txt' })).toContain('b');
     expect(existsSync(markerPath)).toBe(false);
   });
 

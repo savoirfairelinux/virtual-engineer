@@ -26,16 +26,23 @@ import {
   makeAgentId,
   makeExternalChangeId,
   type AgentAdapter,
+  type AgentCycle,
+  type AgentResult,
   type StateStore,
   type WorkspaceRunner,
   type TicketConnector,
   type AgentRecord,
+  type Integration,
+  type IntegrationStore,
   type ProjectRecord,
   type ProjectPushTargetRecord,
   type ResolvedAgentConfig,
+  type StateTransition,
   type Task,
+  type TaskState,
 } from "../../src/interfaces.js";
 import type { VcsConnector } from "../../src/vcs/vcsConnector.js";
+import { createConcurrencyTracker, type ConcurrencyTracker } from "../../src/orchestrator/concurrencyTracker.js";
 import { PluginManager } from "../../src/plugins/pluginManager.js";
 import { registerBuiltinPlugins } from "../../src/plugins/init.js";
 import { decryptToken, encryptToken } from "../../src/utils/encryption.js";
@@ -99,7 +106,7 @@ function makePushTarget(over: Partial<ProjectPushTargetRecord> & { id: number; c
   } as ProjectPushTargetRecord;
 }
 
-function makeStateStore(over: Partial<StateStore> = {}): StateStore {
+function makeStateStore(over: Partial<StateStore & Pick<IntegrationStore, "getIntegration">> = {}): StateStore {
   return {
     createTask: vi.fn(async (taskId, ticketId, title, desc, label) =>
       makeTask({
@@ -138,6 +145,10 @@ function makeStateStore(over: Partial<StateStore> = {}): StateStore {
     getRepositorySet: vi.fn().mockResolvedValue(null),
     findRepositorySetByTicketSourceId: vi.fn().mockResolvedValue(null),
     getTaskRepositoryContext: vi.fn().mockResolvedValue(undefined),
+    getIntegration: vi.fn(async (id: string) => ({
+      id, provider: "gerrit", name: id, configJson: "{}", enabled: true,
+      createdAt: new Date(), updatedAt: new Date(),
+    })),
     ...over,
   } as unknown as StateStore;
 }
@@ -207,6 +218,27 @@ function makeAgentRecord(overrides: Partial<AgentRecord> = {}): AgentRecord {
 
 function makeProjectAgentLookup() {
   return vi.fn(async () => makeAgentRecord({ integrationId: "redmine-int" }));
+}
+
+/** Worker output that must survive in the cycle record when its commits are discarded. */
+const workerAudit: Pick<AgentResult, "agentLogs" | "agentEvents"> = {
+  agentLogs: "worker transcript",
+  agentEvents: [{
+    type: "assistant.usage", timestamp: "2026-01-01T00:00:00.000Z",
+    data: { model: "gpt-5.4", inputTokens: 100, outputTokens: 20 },
+    taskId: "t-1", cycleNumber: 1,
+  }],
+};
+
+/** Reads back saved cycles so a retry sees what the previous cycle persisted. */
+function makeSavedCycles(): Pick<StateStore, "saveAgentCycle" | "getAgentCycles"> {
+  const cycles = new Map<number, AgentCycle>();
+  return {
+    saveAgentCycle: vi.fn<StateStore["saveAgentCycle"]>(async (taskId, cycleNumber, result) => {
+      cycles.set(cycleNumber, { id: cycleNumber, taskId, cycleNumber, result, validationResult: null, createdAt: new Date() });
+    }),
+    getAgentCycles: vi.fn<StateStore["getAgentCycles"]>(async () => [...cycles.values()]),
+  };
 }
 
 function baseConfig() {
@@ -379,9 +411,10 @@ describe("Orchestrator — Phase 4 project mode", () => {
     const project = makeProject();
     const targets = [
       makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs-root", repoKey: "root" }),
-      makePushTarget({ id: 2, commitOrder: 2, localPath: "libs/core", integrationId: "vcs-core", repoKey: "core" }),
+      makePushTarget({ id: 2, commitOrder: 2, localPath: "libs/core", integrationId: "vcs-core", repoKey: "core", targetBranch: "release/next" }),
     ];
     const vcsRoot: VcsConnector = {
+      resolveCommitIdentity: vi.fn().mockResolvedValue({ name: "Root Bot", email: "root@example.com" }),
       clone: vi.fn(),
       push: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
       pushDirect: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
@@ -392,6 +425,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       sshKnownHostsPath: "/secrets/root_known_hosts",
     } as unknown as VcsConnector;
     const vcsCore: VcsConnector = {
+      resolveCommitIdentity: vi.fn().mockResolvedValue({ name: "Core Bot", email: "core@example.com" }),
       clone: vi.fn(),
       push: vi.fn().mockResolvedValue({ changeId: "Icore", url: "u-core", status: "OPEN" }),
       pushDirect: vi.fn().mockResolvedValue({ changeId: "Icore", url: "u-core", status: "OPEN" }),
@@ -426,6 +460,29 @@ describe("Orchestrator — Phase 4 project mode", () => {
     const task = makeTask({ state: "AGENT_RUNNING" });
     await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(task);
 
+    expect(ws.runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        agentSession: expect.objectContaining({
+          gitAuthorName: "Root Bot",
+          gitAuthorEmail: "root@example.com",
+          repositoryMap: {
+            superproject: {
+              repoKey: "root", localPath: ".",
+              commitIdentity: { name: "Root Bot", email: "root@example.com" },
+            },
+            submodules: [{
+              repoKey: "core", localPath: "libs/core",
+              commitIdentity: { name: "Core Bot", email: "core@example.com" },
+            }],
+          },
+        }),
+      }),
+      expect.anything(),
+    );
+    expect(vcsRoot.resolveCommitIdentity).toHaveBeenCalledTimes(1);
+    expect(vcsCore.resolveCommitIdentity).toHaveBeenCalledTimes(1);
+
     expect(stateStore.startAgentCycle).toHaveBeenCalledWith(
       task.taskId,
       expect.objectContaining({ status: "running" }),
@@ -447,8 +504,14 @@ describe("Orchestrator — Phase 4 project mode", () => {
       "",
       "/secrets/root_known_hosts",
     );
-    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-root", { repoKey: "root" });
-    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-core", { repoKey: "core" });
+    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-root", {
+      repoKey: "root",
+      targetBranch: "main",
+    });
+    expect(projectMode.resolveVcsForIntegration).toHaveBeenCalledWith("vcs-core", {
+      repoKey: "core",
+      targetBranch: "release/next",
+    });
     // root: Change-Id comes from agentResult.commits[0] ("Iabc"), commitIndex fixed to 0
     expect(stateStore.saveChangePerRepository).toHaveBeenCalledWith(
       task.taskId,
@@ -574,7 +637,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     });
   });
 
-  it("reuses the interrupted running cycle after restart", async () => {
+  it("reuses the interrupted running cycle and supplies the single target's identity", async () => {
     const task = makeTask({ state: "AGENT_RUNNING", cycleCount: 1 });
     const stateStore = makeStateStore({
       getAgentCycles: vi.fn().mockResolvedValue([{
@@ -593,6 +656,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
       clone: vi.fn(), push: vi.fn(), pushDirect: vi.fn().mockResolvedValue({ changeId: "Iabc", url: "u", status: "OPEN" }),
       getChangeStatus: vi.fn(), buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main", topic: "VE-t-1" }),
       useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      resolveCommitIdentity: vi.fn().mockResolvedValue({ name: "Repository Bot", email: "repo@example.com" }),
     } as unknown as VcsConnector;
     const projectMode: ProjectModeDeps = {
       projectStore: {
@@ -605,11 +669,28 @@ describe("Orchestrator — Phase 4 project mode", () => {
       pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
       resolveVcsForIntegration: vi.fn(async () => vcsRoot),
     };
-    const orch = new Orchestrator(baseConfig(), stateStore, makeWorkspaceRunner(), undefined, undefined, projectMode);
+    const ws = makeWorkspaceRunner();
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
 
     await (orch as unknown as { runAgentCycle: (current: Task) => Promise<void> }).runAgentCycle(task);
 
     expect(stateStore.startAgentCycle).not.toHaveBeenCalled();
+    expect(ws.runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        agentSession: expect.objectContaining({
+          gitAuthorName: "Repository Bot",
+          gitAuthorEmail: "repo@example.com",
+          repositoryMap: {
+            superproject: {
+              repoKey: "root", localPath: ".", commitIdentity: { name: "Repository Bot", email: "repo@example.com" },
+            },
+            submodules: [],
+          },
+        }),
+      }),
+      expect.anything(),
+    );
     expect(stateStore.saveAgentCycle).toHaveBeenCalledWith(
       task.taskId,
       1,
@@ -617,21 +698,298 @@ describe("Orchestrator — Phase 4 project mode", () => {
     );
   });
 
+  it("shares an identity lookup without sharing per-target connector settings", async () => {
+    const identity = { name: "Account Bot", email: "bot@example.com" };
+    const lookup = vi.fn().mockResolvedValue(identity);
+    const targets = [
+      makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "shared", repoKey: "root" }),
+      makePushTarget({ id: 2, commitOrder: 2, localPath: "child", integrationId: "shared", repoKey: "child", targetBranch: "stable" }),
+    ];
+    const connector = {
+      pushDirect: vi.fn().mockResolvedValue({ changeId: "Iabc", url: "u", status: "OPEN" }),
+      buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+      useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      resolveCommitIdentity: lookup,
+    } as unknown as VcsConnector;
+    const otherLookup = vi.fn().mockResolvedValue({ name: "Unexpected", email: "unexpected@example.com" });
+    const secondary = { ...connector, useChangeIdContinuity: false, resolveCommitIdentity: otherLookup };
+    const stateStore = makeStateStore({
+      getChangesForTask: vi.fn().mockResolvedValue([
+        { integrationId: "shared", repoKey: "child", changeId: "Ichild", commitIndex: 0, status: "OPEN" },
+      ]),
+    });
+    const ws = makeWorkspaceRunner();
+    const resolveVcs = vi.fn<NonNullable<ProjectModeDeps["resolveVcsForIntegration"]>>()
+      .mockImplementation(async (_id, context) => context?.repoKey === "child" ? secondary : connector);
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => targets),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: resolveVcs,
+    };
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(otherLookup).not.toHaveBeenCalled();
+    expect(resolveVcs).toHaveBeenCalledWith("shared", { repoKey: "child", targetBranch: "stable" });
+    const session = vi.mocked(ws.runAgent).mock.calls[0]?.[1].agentSession;
+    expect(session?.repositoryMap?.submodules[0]?.commitIdentity).toEqual(identity);
+    expect(session?.perRepoChangeIds).toBeUndefined();
+  });
+
+  it.each(["token", "gitAuthorEmail"] as const)("restarts before pushing when %s changes during the worker run", async (field) => {
+    const initial = { token: "initial-secret", gitAuthorEmail: "first@example.com" };
+    const updated = { ...initial, [field]: "changed-sensitive-value" };
+    let activeConfig = initial;
+    const stateStore = makeStateStore({
+      getIntegration: vi.fn<IntegrationStore["getIntegration"]>(async (id) => ({
+        id, provider: "gerrit", name: id, configJson: JSON.stringify(activeConfig), enabled: true,
+        createdAt: new Date(), updatedAt: new Date(),
+      })),
+      startAgentCycle: vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2),
+      ...makeSavedCycles(),
+    });
+    const ws = makeWorkspaceRunner();
+    const runAgent = vi.mocked(ws.runAgent);
+    const result = runAgent.getMockImplementation()!;
+    runAgent.mockImplementationOnce(async (...args) => {
+      activeConfig = updated;
+      return { ...await result(...args), ...workerAudit };
+    });
+    const pushOld = vi.fn().mockResolvedValue({ changeId: "Iold", url: "old", status: "OPEN" });
+    const pushNew = vi.fn().mockResolvedValue({ changeId: "Inew", url: "new", status: "OPEN" });
+    const target = makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs", repoKey: "root" });
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [target]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: vi.fn(async () => {
+        const config = activeConfig;
+        return {
+          pushDirect: config === initial ? pushOld : pushNew,
+          buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+          useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+          resolveCommitIdentity: async () => ({ name: "Bot", email: config.gitAuthorEmail }),
+        } as unknown as VcsConnector;
+      }),
+    };
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(pushOld).not.toHaveBeenCalled();
+    expect(pushNew).toHaveBeenCalledOnce();
+    expect(runAgent).toHaveBeenCalledTimes(2);
+    expect(runAgent.mock.invocationCallOrder[1]).toBeGreaterThan(vi.mocked(ws.destroyWorkspace).mock.invocationCallOrder[0]!);
+    expect(stateStore.saveAgentCycle).toHaveBeenCalledWith(
+      makeTaskId("t-1"), 1, expect.objectContaining({ status: "failed", modifiedFiles: [], ...workerAudit }),
+    );
+    expect(runAgent.mock.calls[1]?.[1].priorFeedback).toEqual([]);
+    expect(JSON.stringify([...vi.mocked(stateStore.saveAgentCycle).mock.calls, ...orchestratorLog.warn.mock.calls]))
+      .not.toMatch(/initial-secret|changed-sensitive-value/);
+  });
+
+  it("retries the cycle when credentials rotate after the worker run but before the first push", async () => {
+    let activeConfig: Record<string, unknown> = { token: "initial-secret" };
+    const stateStore = makeStateStore({
+      getIntegration: vi.fn<IntegrationStore["getIntegration"]>(async (id) => ({
+        id, provider: "gerrit", name: id, configJson: JSON.stringify(activeConfig), enabled: true,
+        createdAt: new Date(), updatedAt: new Date(),
+      })),
+      startAgentCycle: vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2),
+    });
+    const ws = makeWorkspaceRunner();
+    const result = vi.mocked(ws.runAgent).getMockImplementation()!;
+    vi.mocked(ws.runAgent).mockImplementationOnce(async (...args) => ({ ...await result(...args), ...workerAudit }));
+    vi.mocked(ws.execGitInVolume!).mockImplementationOnce(async () => {
+      activeConfig = { token: "rotated-secret" };
+      return "1\n";
+    });
+    const pushDirect = vi.fn().mockResolvedValue({ changeId: "I1", url: "u", status: "OPEN" });
+    const target = makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs", repoKey: "root" });
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [target]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: vi.fn(async () => ({
+        pushDirect,
+        buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+        useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      } as unknown as VcsConnector)),
+    };
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(ws.runAgent).toHaveBeenCalledTimes(2);
+    expect(pushDirect).toHaveBeenCalledOnce();
+    expect(stateStore.saveAgentCycle).toHaveBeenLastCalledWith(makeTaskId("t-1"), 2, expect.objectContaining({ status: "success" }));
+    expect(stateStore.saveAgentCycle).toHaveBeenCalledWith(
+      makeTaskId("t-1"), 1, expect.objectContaining({ status: "failed", modifiedFiles: [], ...workerAudit }),
+    );
+    expect(stateStore.transition).not.toHaveBeenCalledWith(makeTaskId("t-1"), "FAILED", expect.anything());
+  });
+
+  it.each([
+    { maxAgentCycles: 3, runs: 2, abandoned: 0 },
+    { maxAgentCycles: 1, runs: 1, abandoned: 1 },
+  ])("spends the $maxAgentCycles-cycle budget when push settings are unreadable after the worker run", async ({ maxAgentCycles, runs, abandoned }) => {
+    let unreadable = false;
+    const stateStore = makeStateStore({
+      getIntegration: vi.fn<IntegrationStore["getIntegration"]>(async (id) => {
+        if (unreadable) {
+          unreadable = false;
+          throw new Error("database is locked");
+        }
+        return {
+          id, provider: "gerrit", name: id, configJson: "{}", enabled: true,
+          createdAt: new Date(), updatedAt: new Date(),
+        };
+      }),
+      startAgentCycle: vi.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2),
+      abandonTask: vi.fn(),
+    });
+    const ws = makeWorkspaceRunner();
+    const runAgent = vi.mocked(ws.runAgent);
+    const result = runAgent.getMockImplementation()!;
+    runAgent.mockImplementationOnce(async (...args) => {
+      unreadable = true;
+      return result(...args);
+    });
+    const pushDirect = vi.fn().mockResolvedValue({ changeId: "I1", url: "u", status: "OPEN" });
+    const target = makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs", repoKey: "root" });
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [target]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: vi.fn(async () => ({
+        pushDirect,
+        buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+        useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      } as unknown as VcsConnector)),
+    };
+    const orch = new Orchestrator({ ...baseConfig(), maxAgentCycles }, stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(runAgent).toHaveBeenCalledTimes(runs);
+    expect(pushDirect).toHaveBeenCalledTimes(runs - 1);
+    expect(stateStore.abandonTask).toHaveBeenCalledTimes(abandoned);
+  });
+
+  it.each<{
+    setting: string;
+    provider: Integration["provider"];
+    cloneUrl?: string;
+    before: Record<string, unknown>;
+    after: Record<string, unknown>;
+  }>([
+    {
+      setting: "webhook intake settings", provider: "gerrit",
+      before: { token: "initial-secret", webhookSecret: "old" },
+      after: { webhookAllowedIps: ["10.0.0.1"], token: "initial-secret", webhookSecret: "rotated" },
+    },
+    {
+      setting: "Gerrit's review-only account", provider: "gerrit",
+      before: { token: "initial-secret", reviewerAccountId: "1000" },
+      after: { token: "initial-secret", reviewerAccountId: "1001" },
+    },
+    {
+      setting: "legacy GitHub author placeholders", provider: "github", cloneUrl: "https://github.com/acme/app.git",
+      before: { token: "initial-secret", gitAuthorName: "Virtual Engineer", gitAuthorEmail: "ve@virtual-engineer.local" },
+      after: { token: "initial-secret" },
+    },
+    {
+      setting: "blank author fields", provider: "gitlab", cloneUrl: "https://gitlab.example.com/acme/app.git",
+      before: { baseUrl: "https://gitlab.example.com", token: "initial-secret", gitAuthorName: "Bot" },
+      after: { baseUrl: "https://gitlab.example.com", token: "initial-secret", gitAuthorName: " Bot ", gitAuthorEmail: "" },
+    },
+  ])("keeps the agent result when only $setting changed during the worker run", async ({ provider, cloneUrl, before, after }) => {
+    let activeConfig = before;
+    const stateStore = makeStateStore({
+      getIntegration: vi.fn<IntegrationStore["getIntegration"]>(async (id) => ({
+        id, provider, name: id, configJson: JSON.stringify(activeConfig), enabled: true,
+        createdAt: new Date(), updatedAt: new Date(),
+      })),
+    });
+    const ws = makeWorkspaceRunner();
+    const runAgent = vi.mocked(ws.runAgent);
+    const result = runAgent.getMockImplementation()!;
+    runAgent.mockImplementationOnce(async (...args) => {
+      activeConfig = after;
+      return result(...args);
+    });
+    const pushDirect = vi.fn().mockResolvedValue({ changeId: "I1", url: "u", status: "OPEN" });
+    const target = makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs", repoKey: "root", ...(cloneUrl === undefined ? {} : { cloneUrl }) });
+    const projectMode: ProjectModeDeps = {
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [target]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: makeProjectAgentLookup(),
+      },
+      pluginManager: { getConnectorForIntegration: vi.fn().mockReturnValue(makeRedmine()) },
+      resolveVcsForIntegration: vi.fn(async () => ({
+        pushDirect,
+        buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main" }),
+        useChangeIdContinuity: true, reviewSystemLabel: "gerrit",
+      } as unknown as VcsConnector)),
+    };
+    const orch = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectMode);
+
+    await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(makeTask());
+
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(pushDirect).toHaveBeenCalledOnce();
+    expect(stateStore.saveAgentCycle).not.toHaveBeenCalledWith(
+      expect.anything(), expect.anything(), expect.objectContaining({ status: "failed" }),
+    );
+  });
+
   it.each([
     ["github", "https://github.com/acme/app.git", "x-access-token"],
     ["gitlab", "https://gitlab.example.com/acme/app.git", "oauth2"],
-    ["github", "git@github.com:acme/app.git", "x-access-token"],
-    ["gitlab", "git@gitlab.example.com:acme/app.git", "oauth2"],
+    ["github", "git@github.com:acme/app.git", undefined],
+    ["gitlab", "git@gitlab.example.com:acme/app.git", undefined],
     ["github", "ssh://git@github.com/acme/app.git", undefined],
     ["gitlab", "ssh://git@gitlab.example.com/acme/app.git", undefined],
-  ] as const)("prepares the %s clone URL authentication without warning", async (provider, cloneUrl, username) => {
+    ["github", "https://mirror.example/acme/app.git", undefined],
+    ["gitlab", "https://gitlab.example.com:8443/acme/app.git", undefined],
+    ["github", "http://github.com/acme/app.git", undefined],
+  ] as const)("checks the saved %s clone URL %s before authentication", async (provider, cloneUrl, username) => {
     const adminSecret = "authenticated-clone-test-secret";
     const token = `${provider}-token`;
     const integration = {
       id: `${provider}-vcs`,
       provider,
       name: provider,
-      configJson: JSON.stringify({ token: encryptToken(token, adminSecret) }),
+      configJson: JSON.stringify({
+        ...(provider === "gitlab" ? { baseUrl: "https://gitlab.example.com" } : { mode: "github.com" }),
+        ...(username === undefined ? {} : { token: encryptToken(token, adminSecret) }),
+      }),
       enabled: true,
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -645,6 +1003,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
       setIntegrationEnabled: vi.fn(),
     };
     const pluginManager = new PluginManager(integrationStore, { adminAuthSecret: adminSecret });
+    const decryptIntegrationConfig = vi.fn((value: Parameters<PluginManager["decryptIntegrationConfig"]>[0]) =>
+      pluginManager.decryptIntegrationConfig(value)
+    );
     const stateStore = makeStateStore();
     const ws = makeWorkspaceRunner();
     const target = makePushTarget({
@@ -655,6 +1016,14 @@ describe("Orchestrator — Phase 4 project mode", () => {
       repoKey: "app",
       cloneUrl,
     });
+    const savedTargets = username === undefined ? [
+      makePushTarget({
+        id: 2, commitOrder: 1, localPath: ".", integrationId: integration.id, repoKey: "trusted",
+        cloneUrl: provider === "github"
+          ? "https://github.com/acme/trusted.git" : "https://gitlab.example.com/acme/trusted.git",
+      }),
+      { ...target, localPath: "secondary", commitOrder: 2 },
+    ] : [target];
     const vcs = {
       clone: vi.fn(),
       push: vi.fn(),
@@ -667,14 +1036,14 @@ describe("Orchestrator — Phase 4 project mode", () => {
     const projectMode: ProjectModeDeps = {
       projectStore: {
         getProjectById: vi.fn(async () => makeProject()),
-        listProjectPushTargets: vi.fn(async () => [target]),
+        listProjectPushTargets: vi.fn(async () => savedTargets),
         getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
         getProjectReviewConfig: vi.fn().mockResolvedValue(null),
         getAgentById: makeProjectAgentLookup(),
       },
       pluginManager: {
         getConnectorForIntegration: vi.fn((id: string) => id === "redmine-int" ? makeRedmine() : null),
-        decryptIntegrationConfig: (value: Parameters<PluginManager["decryptIntegrationConfig"]>[0]) => pluginManager.decryptIntegrationConfig(value),
+        decryptIntegrationConfig,
       } as unknown as ProjectModeDeps["pluginManager"],
       resolveVcsForIntegration: vi.fn(async () => vcs),
     };
@@ -687,18 +1056,23 @@ describe("Orchestrator — Phase 4 project mode", () => {
       projectMode,
     );
 
-    await (orchestrator as unknown as { runAgentCycle(task: Task): Promise<void> }).runAgentCycle(makeTask());
+    const cycle = (orchestrator as unknown as { runAgentCycle(task: Task): Promise<void> }).runAgentCycle(makeTask());
+    if (username === undefined) {
+      await expect(cycle).rejects.toThrow(/trusted HTTPS origin/);
+      expect(decryptIntegrationConfig).not.toHaveBeenCalled();
+      expect(projectMode.resolveVcsForIntegration).not.toHaveBeenCalled();
+      expect(ws.createWorkspace).not.toHaveBeenCalled();
+      expect(ws.prepareProjectWorkspace).not.toHaveBeenCalled();
+      expect(ws.cloneRepo).not.toHaveBeenCalled();
+      return;
+    }
+    await cycle;
 
     const prepareProjectWorkspace = ws.prepareProjectWorkspace as ReturnType<typeof vi.fn>;
     const preparedTargets = prepareProjectWorkspace.mock.calls[0]?.[1] as ProjectPushTargetRecord[] | undefined;
     const preparedCloneUrl = preparedTargets?.[0]?.cloneUrl;
-    if (username === undefined) {
-      expect(preparedCloneUrl).toBe(cloneUrl);
-    } else {
-      const authenticatedUrl = new URL(preparedCloneUrl ?? "");
-      expect(authenticatedUrl.username).toBe(username);
-      expect(authenticatedUrl.password).toBe(token);
-    }
+    const authenticatedUrl = new URL(preparedCloneUrl ?? "");
+    expect(authenticatedUrl.username === username && authenticatedUrl.password === token).toBe(true);
     expect(orchestratorLog.warn).not.toHaveBeenCalled();
   });
 
@@ -979,7 +1353,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     await (orch as unknown as { runAgentCycle: (current: Task) => Promise<void> }).runAgentCycle(task);
 
-    expect(stateStore.transition).not.toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(vi.mocked(stateStore.transition).mock.calls.map(([, state]) => state)).not.toContain("RETRY_CYCLE");
     expect(stateStore.setFailureReason).toHaveBeenCalledWith(
       task.taskId,
       "Prompt exceeds the model context window (1,107,212 > 872,000 tokens). " +
@@ -1345,6 +1719,112 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await (orch as unknown as { runAgentCycle: (t: Task) => Promise<void> }).runAgentCycle(retryTask);
     const retryContext = vi.mocked(ws.runAgent).mock.calls[0]?.[1] as import("../../src/interfaces.js").TaskContext;
     expect(retryContext.instructionsPromptId).toBe("instructions-feedback");
+  });
+
+  it.each(["success", "failed", "automatic retry"] as const)("restores feedback after shutdown and only resolves its original threads on success (%s)", async (result) => {
+    let state: TaskState = "IN_REVIEW";
+    const transitions: StateTransition[] = [];
+    const stateStore = makeStateStore({
+      getTask: vi.fn(async () => makeTask({ state, cycleCount: 1 })),
+      transition: vi.fn(async (taskId, to, metadata = {}) => {
+        const persistedMetadata: StateTransition["metadata"] = JSON.parse(JSON.stringify(metadata));
+        transitions.push({ id: transitions.length + 1, taskId, fromState: state, toState: to, metadata: persistedMetadata, createdAt: new Date() });
+        state = to;
+        return makeTask({ taskId, state: to, cycleCount: 1 });
+      }),
+      getStateTransitions: vi.fn(async () => [...transitions]),
+      getChangesForTask: vi.fn().mockResolvedValue([
+        {
+          id: "chg-1",
+          taskId: makeTaskId("t-1"),
+          repoKey: "root",
+          changeId: "17",
+          reviewUrl: "u-root",
+          status: "OPEN",
+          integrationId: "vcs-1",
+          reviewSystem: "gerrit",
+          commitIndex: 1,
+          subjectHash: "abc",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]),
+    });
+    const ws = makeWorkspaceRunner();
+    if (result === "failed") vi.mocked(ws.runAgent).mockRejectedValue(new Error("Agent failed"));
+    const agentRecord = makeAgentRecord({ integrationId: "copilot-project" });
+    const projectAgent = {
+      name: "project-agent",
+      buildContainerSpec: vi.fn(() => ({ image: "x:latest", env: {}, command: [] })),
+      execute: vi.fn(),
+    } as unknown as AgentAdapter;
+    const connector = {
+      clone: vi.fn(),
+      push: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
+      pushDirect: vi.fn().mockResolvedValue({ changeId: "Iroot", url: "u-root", status: "OPEN" }),
+      getChangeStatus: vi.fn().mockResolvedValue("OPEN"),
+      getUnresolvedComments: vi.fn().mockResolvedValue([
+        { id: "c-1", author: "reviewer", message: "Rename foo to bar", filePath: "src/a.ts", line: 12, unresolved: true, patchset: 1, updatedAt: new Date() },
+      ]),
+      resolveComments: vi.fn(),
+      buildPushSpec: vi.fn().mockReturnValue({ ref: "refs/for/main", topic: "VE-task-id" }),
+      useChangeIdContinuity: true,
+      reviewSystemLabel: "gerrit",
+    } as unknown as VcsConnector;
+    const projectModeWith = (concurrencyTracker?: ConcurrencyTracker): ProjectModeDeps => ({
+      projectStore: {
+        getProjectById: vi.fn(async () => makeProject()),
+        listProjectPushTargets: vi.fn(async () => [
+          makePushTarget({ id: 1, commitOrder: 1, localPath: ".", integrationId: "vcs-1", repoKey: "root" }),
+        ]),
+        getProjectTicketSource: vi.fn().mockResolvedValue({ integrationId: "redmine-int" }),
+        getProjectReviewConfig: vi.fn().mockResolvedValue(null),
+        getAgentById: vi.fn(async () => agentRecord),
+      },
+      pluginManager: {
+        getConnectorForIntegration: vi.fn((integrationId: string) => {
+          if (integrationId === "copilot-project") return projectAgent;
+          if (integrationId === "redmine-int") return makeRedmine();
+          return null;
+        }),
+      } as unknown as ProjectModeDeps["pluginManager"],
+      resolveVcsForIntegration: vi.fn(async () => connector),
+      ...(concurrencyTracker !== undefined ? { concurrencyTracker } : {}),
+    });
+
+    const drainingTracker = createConcurrencyTracker({ agentStore: { getAgentById: async () => agentRecord } });
+    if (result === "automatic retry") {
+      vi.mocked(ws.runAgent).mockImplementationOnce(async () => {
+        drainingTracker.beginDrain();
+        return { status: "failed", modifiedFiles: [], summary: "Agent failed", agentLogs: "", metadata: {} };
+      });
+    } else {
+      drainingTracker.beginDrain();
+    }
+    const beforeShutdown = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith(drainingTracker));
+    await beforeShutdown.handleReviewEvent(makeExternalChangeId("17"), makeTaskId("t-1"));
+
+    expect(state).toBe("RETRY_CYCLE");
+    expect(ws.runAgent).toHaveBeenCalledTimes(result === "automatic retry" ? 1 : 0);
+    expect(connector.resolveComments).not.toHaveBeenCalled();
+
+    const afterRestart = new Orchestrator(baseConfig(), stateStore, ws, undefined, undefined, projectModeWith());
+    await afterRestart.resumeStalledCodeGenTask(makeTaskId("t-1"));
+
+    const context = vi.mocked(ws.runAgent).mock.calls.at(-1)?.[1];
+    expect(ws.runAgent).toHaveBeenCalledTimes(result === "automatic retry" ? 2 : 1);
+    if (!context) throw new Error("Missing resumed agent context");
+    expect(context.priorFeedback).toEqual([
+      expect.objectContaining({ source: "review_comment", content: "[root] Rename foo to bar" }),
+    ]);
+    if (result !== "failed") {
+      expect(state).toBe("IN_REVIEW");
+      expect(connector.resolveComments).toHaveBeenCalledExactlyOnceWith("17", [
+        expect.objectContaining({ id: "c-1", filePath: "src/a.ts", line: 12, updatedAt: expect.any(Date) }),
+      ]);
+    } else {
+      expect(connector.resolveComments).not.toHaveBeenCalled();
+    }
   });
 
   it("project-mode runAgentCycle records NO_CHANGE for a clean repo (best-effort)", async () => {
@@ -1775,7 +2255,7 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await (orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task);
 
     expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "IN_REVIEW");
-    expect(stateStore.transition).not.toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(vi.mocked(stateStore.transition).mock.calls.map(([, state]) => state)).not.toContain("RETRY_CYCLE");
     expect(runAgentCycle).not.toHaveBeenCalled();
   });
 
@@ -1832,7 +2312,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
 
     await (orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task);
 
-    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", expect.objectContaining({
+      feedback: [expect.objectContaining({ source: "ci_failure", content: expect.stringContaining("Build Failed") })],
+    }));
     expect(runAgentCycle).toHaveBeenCalled();
   });
 
@@ -1953,7 +2435,9 @@ describe("Orchestrator — Phase 4 project mode", () => {
     await expect((orch as unknown as { checkReviewProgress: (task: Task) => Promise<void> }).checkReviewProgress(task)).resolves.toBeUndefined();
 
     expect(reviewConnector.getChangeStatus).toHaveBeenCalledWith("17");
-    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE");
+    expect(stateStore.transition).toHaveBeenCalledWith(task.taskId, "RETRY_CYCLE", expect.objectContaining({
+      feedback: [expect.objectContaining({ content: expect.stringContaining("Please fix this") })],
+    }));
   });
 
   it("project-mode multi-commit push stores each commit at its correct index with its own Change-Id", async () => {

@@ -17,6 +17,7 @@ import type {
   ProjectVendorComponentInput,
   ProjectVendorComponentRecord,
   PushTargetRole,
+  ReviewSystemContextConfig,
 } from "../../interfaces.js";
 import {
   DEFAULT_REVIEW_ASSIGNMENT_MODE,
@@ -24,6 +25,7 @@ import {
   TERMINAL_STATES,
 } from "../../interfaces.js";
 import { normalizeReviewBranches } from "../../domain/reviewRepository.js";
+import { normalizeSystemContextConfig } from "../../domain/systemContext.js";
 import {
   agents,
   projectIntegrationBindings,
@@ -76,6 +78,7 @@ export interface ProjectStoreApi {
         repoKeys: string[];
         assignmentMode?: ProjectReviewConfig["assignmentMode"];
         branches?: string[] | undefined;
+        systemContext?: ReviewSystemContextConfig | undefined;
       } | undefined;
       confirmedActiveTaskIds?: string[] | undefined;
     }
@@ -131,7 +134,8 @@ export interface ProjectStoreApi {
     integrationId: string,
     repoKeys: string[],
     assignmentMode?: ProjectReviewConfig["assignmentMode"],
-    branches?: readonly string[]
+    branches?: readonly string[],
+    systemContext?: ReviewSystemContextConfig
   ): Promise<void>;
   getProjectReviewConfig(projectId: ProjectId): Promise<ProjectReviewConfig | null>;
   initializeAutomaticReviewPollingSince(projectId: ProjectId): Promise<Date>;
@@ -286,6 +290,14 @@ export function createProjectStore(context: ProjectStoreContext): ProjectStoreAp
   function reviewBranchesConfig(branches: readonly string[] | undefined): { branches?: string[] } {
     const normalized = normalizeReviewBranches(branches ?? []);
     return normalized.length > 0 ? { branches: normalized } : {};
+  }
+
+  /** Omit the key unless system context is configured, so old bindings keep their shape. */
+  function systemContextBindingConfig(value: ReviewSystemContextConfig | undefined): { systemContext?: ReviewSystemContextConfig } {
+    const normalized = normalizeSystemContextConfig(value);
+    return normalized !== undefined && (normalized.enabled || normalized.include.length > 0 || normalized.exclude.length > 0)
+      ? { systemContext: normalized }
+      : {};
   }
 
   function automaticPollingSince(
@@ -531,6 +543,7 @@ export function createProjectStore(context: ProjectStoreContext): ProjectStoreAp
               repos: input.reviewConfig.repoKeys,
               assignmentMode,
               ...reviewBranchesConfig(input.reviewConfig.branches),
+              ...systemContextBindingConfig(input.reviewConfig.systemContext),
               ...(since !== undefined ? { automaticPollingSince: since } : {}),
             }),
             nowSeconds,
@@ -944,6 +957,7 @@ export function createProjectStore(context: ProjectStoreContext): ProjectStoreAp
     repoKeys: string[],
     assignmentMode: ProjectReviewConfig["assignmentMode"] = DEFAULT_REVIEW_ASSIGNMENT_MODE,
     branches?: readonly string[],
+    systemContext?: ReviewSystemContextConfig,
   ): Promise<void> {
     const nowSeconds = Math.floor(Date.now() / 1000);
     raw.transaction((): void => {
@@ -962,6 +976,7 @@ export function createProjectStore(context: ProjectStoreContext): ProjectStoreAp
         repos: repoKeys,
         assignmentMode: normalizedMode,
         ...reviewBranchesConfig(branches),
+        ...systemContextBindingConfig(systemContext),
         ...(since !== undefined ? { automaticPollingSince: since } : {}),
       });
       raw
@@ -988,6 +1003,7 @@ export function createProjectStore(context: ProjectStoreContext): ProjectStoreAp
       repos,
       assignmentMode,
       branches: normalizeReviewBranches(readStringArray(binding.config["branches"])),
+      ...systemContextBindingConfig(normalizeSystemContextConfig(binding.config["systemContext"])),
     };
   }
 

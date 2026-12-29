@@ -210,6 +210,7 @@ function makeOrch(mocks: ReturnType<typeof makeMocks>, runner: ReturnType<typeof
     integrationId: "gerrit-1",
     workspaceRunner: runner,
     resolveAgentForProject: vi.fn(async () => ({
+      concurrency: { integrationKey: "copilot-1", perIntegration: 1 },
       adapter: { name: "test-agent" } as AgentAdapter,
       reviewStrategy: "ve_direct" as const,
       model: "test-model",

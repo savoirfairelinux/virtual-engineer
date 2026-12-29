@@ -111,6 +111,33 @@ export interface ApiTransition {
 
 export type DomainCapability = "issue_tracking" | "code_review" | "source_control" | "agent_execution";
 export type ReviewStrategy = "ve_direct" | "copilot_native";
+export type ReviewDepth = "standard" | "deep";
+export type McpServerAccess = "none" | "read" | "write";
+
+export interface ApiMcpTool {
+  name: string;
+  access: "read" | "write";
+  enabled: boolean;
+}
+
+/** Credential-free MCP server view used by the agent form. */
+export interface ApiMcpServerOption {
+  id: string;
+  name: string;
+  description: string;
+  tools: ApiMcpTool[];
+  codingAccess: McpServerAccess;
+  reviewAccess: McpServerAccess;
+  enabled: boolean;
+}
+
+export interface ApiMcpServer extends ApiMcpServerOption {
+  url: string;
+  /** Header name to masked value. */
+  headers: Record<string, string>;
+  agentCount: number;
+}
+export type ReviewCodeTool = "code_graph" | "git_history";
 
 export interface ReviewStrategyDescriptor {
   id: "copilot_native";
@@ -232,6 +259,9 @@ export interface ApiAgent {
   maxConcurrent: number | null;
   model: string | null;
   reviewStrategy: ReviewStrategy;
+  reviewDepth?: ReviewDepth;
+  mcpServers?: Array<{ id: string; allowWrite: boolean }>;
+  reviewCodeTools?: ReviewCodeTool[];
   systemPromptId: string | null;
   instructionsPromptId: string | null;
   feedbackInstructionsPromptId: string | null;
@@ -265,6 +295,8 @@ export interface ApiProjectDetail extends ApiProject {
     assignmentMode?: "manual" | "automatic";
     /** Empty means every target branch is reviewed. */
     branches?: string[];
+    /** Review with the other repositories of the reviewed repository's system. */
+    systemContext?: { enabled: boolean; include: string[]; exclude: string[] };
   } | null;
   pushTargets?: Array<{
     integrationId: string | null;
@@ -639,4 +671,21 @@ export interface ApiAgentEngines {
   engines: ApiAgentEngine[];
   installStateKnown: boolean;
   rebuildRequired: boolean;
+}
+
+export type ApiUpdateState =
+  | "preparing" | "stopping" | "starting" | "verifying" | "rolling_back"
+  | "succeeded" | "failed" | "rolled_back";
+
+/** GET /api/admin/system/update. Timestamps: `checkedAt` ms, others seconds. */
+export interface ApiSystemUpdate {
+  current: ApiBuildInfo;
+  latest: { version: string; url: string; publishedAt?: string | undefined } | null;
+  latestError: string | null;
+  checkedAt: number;
+  updateAvailable: boolean;
+  updaterInstalled: boolean;
+  request: { version: string; requestedBy: string; requestedAt: number } | null;
+  status: { state: ApiUpdateState; from?: string | undefined; to?: string | undefined; message: string; updatedAt: number } | null;
+  inProgress: boolean;
 }

@@ -316,6 +316,8 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
           conflictingProjectId: conflict.id, conflictingProjectName: conflict.name,
         }); return;
       }
+      const cloneUrlError = await validatePushTargetCloneUrls(data.pushTargets, integrationStore);
+      if (cloneUrlError) { writeJson(res, 400, { error: cloneUrlError }); return; }
     }
     let project: ProjectRecord;
     const skillSources = skillSourcesForCreate(data.skillSources);
@@ -347,12 +349,6 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
     }
     try {
       if (data.type === "coding") {
-        const cloneUrlError = await validatePushTargetCloneUrls(data.pushTargets, deps.integrationStore);
-        if (cloneUrlError) {
-          try { await store.deleteProject(project.id); } catch { /* ignore */ }
-          writeJson(res, 400, { error: cloneUrlError });
-          return;
-        }
         const reviewerEmailError = await validatePushTargetReviewerEmails(data.pushTargets, deps.integrationStore);
         if (reviewerEmailError) {
           try { await store.deleteProject(project.id); } catch { /* ignore */ }
@@ -371,6 +367,7 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
           data.reviewConfig.repoKeys,
           data.reviewConfig.assignmentMode,
           data.reviewConfig.branches,
+          data.reviewConfig.systemContext,
         );
       }
     } catch (err: unknown) {
@@ -396,6 +393,7 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
               repoKeys: data.reviewConfig.repoKeys,
               assignmentMode: data.reviewConfig.assignmentMode,
               reviewBranches: data.reviewConfig.branches ?? [],
+              ...(data.reviewConfig.systemContext !== undefined ? { reviewSystemContext: data.reviewConfig.systemContext } : {}),
             }),
       },
     });
@@ -692,6 +690,7 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
           ? {
               reviewAssignmentMode: data.reviewConfig.assignmentMode,
               reviewBranches: data.reviewConfig.branches ?? [],
+              ...(data.reviewConfig.systemContext !== undefined ? { reviewSystemContext: data.reviewConfig.systemContext } : {}),
             }
           : {}),
       },

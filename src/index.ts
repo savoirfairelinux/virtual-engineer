@@ -18,13 +18,15 @@ import { OpenShellWorkspaceRunner, type OpenShellRunnerDeps } from "./workspace/
 import { OpenShellClient } from "./openshell/openShellClient.js";
 import { createRuntimePolicyResolver } from "./openshell/runtimePolicyResolver.js";
 import { OpenShellSandboxReconciler } from "./openshell/openShellSandboxReconciler.js";
-import { resolveOpenShellGateway, startRuntimeRecovery } from "./runtime/runtimeStartup.js";
+import { resolveOpenShellGateway, startRuntimeRecovery, type RuntimeRecoveryLifecycle } from "./runtime/runtimeStartup.js";
 import { Orchestrator } from "./orchestrator/orchestrator.js";
 import { PollingLoop } from "./orchestrator/pollingLoop.js";
 import { createConcurrencyTracker } from "./orchestrator/concurrencyTracker.js";
 import { TaskLifecycleCoordinator } from "./orchestrator/taskLifecycleCoordinator.js";
 import { createAdminServer } from "./admin/adminServer.js";
 import { AgentEngineStateStore, initializeAgentEngineState } from "./agents/agentEngines.js";
+import { createReleaseChecker } from "./runtime/releaseCheck.js";
+import { UpdateHandshakeStore } from "./runtime/updateHandshake.js";
 import { dirname } from "node:path";
 import { closeAdminServer } from "./admin/closeAdminServer.js";
 import { startAdminServer } from "./admin/startAdminServer.js";
@@ -170,7 +172,7 @@ async function main(): Promise<void> {
   const orchestratorProjectMode: import("./orchestrator/orchestrator.js").ProjectModeDeps = projectModeBase;
   const pollingProjectMode: NonNullable<Parameters<PollingLoop["setProjectMode"]>[0]> = projectModeBase;
   const orchestrator = new Orchestrator(
-    await buildOrchestratorConfig(config, pluginManager),
+    buildOrchestratorConfig(config),
     stateStore,
     workspaceRunner,
     undefined,
@@ -219,7 +221,9 @@ async function main(): Promise<void> {
    * acts when the running state disagrees with `pollingIsRequired()`.
    */
   async function reconcilePollingLoop(): Promise<void> {
+    if (shuttingDown) return;
     const required = await pollingIsRequired(stateStore, pluginManager, integrationStreamEvents);
+    if (shuttingDown) return;
     if (required && !pollingLoop.isRunning()) {
       log.info("polling required — starting polling loop");
       pollingLoop.start();
@@ -233,7 +237,7 @@ async function main(): Promise<void> {
   // coalesces bursts so we run one `pollingIsRequired()` re-check per window.
   let pollingReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   function schedulePollingReconcile(): void {
-    if (pollingReconcileTimer) return;
+    if (pollingReconcileTimer || shuttingDown) return;
     pollingReconcileTimer = setTimeout(() => {
       pollingReconcileTimer = null;
       reconcilePollingLoop().catch((err: unknown) => {
@@ -364,7 +368,7 @@ async function main(): Promise<void> {
     openShellRunnerDeps.agentAdapter = runtimeDependencies.agentAdapter;
     configureAgentAdapters(runtimeDependencies.agentAdapters, stateStore, workspaceRunner);
     orchestrator.updateRuntime({
-      config: await buildOrchestratorConfig(config, pluginManager),
+      config: buildOrchestratorConfig(config),
     });
     if (typeof pollingLoop.setProjectMode === "function") {
       pollingLoop.setProjectMode(pollingProjectMode);
@@ -421,7 +425,7 @@ async function main(): Promise<void> {
         ticketIntervalMs: config.pollingIntervalMs,
         maxRetryAttempts: config.maxRetryAttempts,
       });
-      orchestrator.updateRuntime({ config: await buildOrchestratorConfig(config, pluginManager) });
+      orchestrator.updateRuntime({ config: buildOrchestratorConfig(config) });
       adminRuntimeConfig.pollingIntervalMs = config.pollingIntervalMs;
       adminRuntimeConfig.maxAgentCycles = config.maxAgentCycles;
       adminRuntimeConfig.maxRetryAttempts = config.maxRetryAttempts;
@@ -536,17 +540,104 @@ async function main(): Promise<void> {
       },
       settings: settingsController,
       runtimePolicyStore: stateStore,
+      mcpServerStore: stateStore,
       denialStore: stateStore,
       runtimeGateway: {
         healthy: () => openShellClient.gatewayHealthy(),
         address: openShellGateway,
       },
       agentEngines,
+      updates: {
+        handshake: new UpdateHandshakeStore(
+          dirname(config.databasePath),
+          process.env["VE_UPDATER_SHARED_DIR"] ?? dirname(config.databasePath),
+        ),
+        releases: createReleaseChecker(),
+      },
     });
 
     await startAdminServer(adminServer, config.adminApiPort, config.adminApiHost);
     log.info({ host: config.adminApiHost, port: config.adminApiPort }, "admin API listening");
   }
+
+  // ─── Graceful shutdown ────────────────────────────────────────────────────────
+  // A restart fails any task still in AGENT_RUNNING or REVIEW_RUNNING
+  // (reconcileOrphanedActiveTasks), so shutdown first lets running task
+  // workflows finish. A second signal skips the wait. The handlers are
+  // registered before startup recovery so workflows it resumes drain too.
+  let drainAbort: AbortController | null = null;
+  let runtimeRecovery: RuntimeRecoveryLifecycle | null = null;
+
+  /** Stop all subsystems and exit cleanly on SIGINT or SIGTERM. */
+  async function shutdown(signal: string): Promise<void> {
+    if (shuttingDown) {
+      if (drainAbort && !drainAbort.signal.aborted) {
+        log.warn({ signal }, "second shutdown signal; abandoning the agent drain");
+        drainAbort.abort();
+      }
+      return;
+    }
+
+    shuttingDown = true;
+    log.info({ signal }, "shutting down");
+    if (pollingReconcileTimer) {
+      clearTimeout(pollingReconcileTimer);
+      pollingReconcileTimer = null;
+    }
+    if (streamReconcileTimer) {
+      clearTimeout(streamReconcileTimer);
+      streamReconcileTimer = null;
+    }
+    pollingLoop.stop();
+
+    // Queued runs end without starting an agent; running ones finish their
+    // whole workflow, including review publication after the sandbox exits.
+    concurrencyTracker.beginDrain();
+    const drainDeadline = Date.now() + config.shutdownDrainTimeoutMs;
+    if (config.shutdownDrainTimeoutMs > 0) {
+      drainAbort = new AbortController();
+      log.info({ running: taskLifecycleCoordinator.activeTaskCount(), timeoutMs: config.shutdownDrainTimeoutMs }, "draining task workflows before exiting");
+    }
+    // Still null while startup recovery is pending; it stops itself on completion.
+    runtimeRecovery?.stop();
+
+    await closeAdminServer(adminServer, SHUTDOWN_TIMEOUT_MS);
+
+    await streamReconcilePromise?.catch((err: unknown) => {
+      log.error({ err }, "integration stream reconcile failed during shutdown");
+    });
+    await integrationStreamEvents.stopAll();
+
+    // Close intake before checking for idle: handlers already in flight can
+    // register task operations even after agent slot acquisition was disabled.
+    if (drainAbort) {
+      const idle = await taskLifecycleCoordinator.waitForIdle(drainDeadline - Date.now(), drainAbort.signal);
+      if (idle) {
+        log.info("running task workflows finished");
+      } else {
+        log.warn(
+          { running: taskLifecycleCoordinator.activeTaskCount() },
+          "task workflows still running at shutdown; startup marks tasks left in AGENT_RUNNING or REVIEW_RUNNING failed, and automatic retry is not guaranteed"
+        );
+      }
+    }
+
+    try {
+      setLogContextResolver(null);
+      await Promise.resolve(stateStore.close());
+    } catch (err) {
+      log.error({ err }, "failed to close state store cleanly during shutdown");
+    }
+
+    process.exit(0);
+  }
+
+  process.on("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
 
   // Resume any tasks that were in-flight before a restart.
   // Must run AFTER the admin server binds successfully so a port conflict
@@ -555,7 +646,7 @@ async function main(): Promise<void> {
     client: openShellClient,
     store: stateStore,
   });
-  const runtimeRecovery = await startRuntimeRecovery({
+  runtimeRecovery = await startRuntimeRecovery({
     recoverReviews: async () => {
       const reviewRecovery = await recoverActiveReviews(stateStore, async (task) => {
         const bundle = await buildReviewBundle(
@@ -581,50 +672,10 @@ async function main(): Promise<void> {
     onInitialReconcileError: (err) => log.warn({ err }, "initial sandbox reconciliation failed"),
     checkGatewayHealth: () => openShellClient.gatewayHealthy(),
   });
-
-  // ─── Graceful shutdown ────────────────────────────────────────────────────────
-  /** Stop all subsystems and exit cleanly on SIGINT or SIGTERM. */
-  async function shutdown(signal: string): Promise<void> {
-    if (shuttingDown) {
-      return;
-    }
-
-    shuttingDown = true;
-    log.info({ signal }, "shutting down");
-    if (pollingReconcileTimer) {
-      clearTimeout(pollingReconcileTimer);
-      pollingReconcileTimer = null;
-    }
-    if (streamReconcileTimer) {
-      clearTimeout(streamReconcileTimer);
-      streamReconcileTimer = null;
-    }
-    pollingLoop.stop();
+  if (shuttingDown) {
     runtimeRecovery.stop();
-
-    await closeAdminServer(adminServer, SHUTDOWN_TIMEOUT_MS);
-
-    await streamReconcilePromise?.catch((err: unknown) => {
-      log.error({ err }, "integration stream reconcile failed during shutdown");
-    });
-    await integrationStreamEvents.stopAll();
-
-    try {
-      setLogContextResolver(null);
-      await Promise.resolve(stateStore.close());
-    } catch (err) {
-      log.error({ err }, "failed to close state store cleanly during shutdown");
-    }
-
-    process.exit(0);
+    return;
   }
-
-  process.on("SIGINT", () => {
-    void shutdown("SIGINT");
-  });
-  process.on("SIGTERM", () => {
-    void shutdown("SIGTERM");
-  });
 
   if (await pollingIsRequired(stateStore, pluginManager, integrationStreamEvents)) {
     pollingLoop.start();

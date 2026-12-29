@@ -34,7 +34,8 @@ export const CODE_GEN_TRANSITIONS: ReadonlyMap<CodeGenState, ReadonlySet<CodeGen
  */
 export const CODE_REVIEW_TRANSITIONS: ReadonlyMap<CodeReviewState, ReadonlySet<CodeReviewState>> = new Map([
   ["REVIEW_PENDING", new Set<CodeReviewState>(["REVIEW_RUNNING", "REVIEW_FAILED"])],
-  ["REVIEW_RUNNING", new Set<CodeReviewState>(["REVIEW_COMMENTING", "REVIEW_FAILED"])],
+  // REVIEW_PENDING requeues a review that shutdown stopped before its agent started.
+  ["REVIEW_RUNNING", new Set<CodeReviewState>(["REVIEW_PENDING", "REVIEW_COMMENTING", "REVIEW_FAILED"])],
   [
     "REVIEW_COMMENTING",
     new Set<CodeReviewState>(["REVIEW_WATCHING", "REVIEW_DONE", "REVIEW_FAILED"]),

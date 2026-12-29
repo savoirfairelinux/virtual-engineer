@@ -1,8 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { GitHubVcsConnector } from "../../src/vcs/githubVcsConnector.js";
 import type { VcsConnector } from "../../src/vcs/vcsConnector.js";
 import { jsonResponse, errorResponse } from "./helpers/fixtures.js";
 import { RecordingGitRunner } from "./helpers/recordingGitRunner.js";
+import { NodeGitRunner } from "../../src/vcs/nodeGitRunner.js";
 
 const { logger } = vi.hoisted(() => ({
   logger: {
@@ -79,6 +84,88 @@ describe("GitHubVcsConnector", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+  });
+
+  describe("resolveCommitIdentity", () => {
+    const resolveFor = (overrides: Partial<ConstructorParameters<typeof GitHubVcsConnector>[0]> = {}) => makeConnector({
+      gitAuthorName: "",
+      gitAuthorEmail: "",
+      ...overrides,
+    }).resolveCommitIdentity();
+
+    it("uses the authenticated GitHub Enterprise profile and its public email", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot", name: "VE Bot", email: "bot@example.com" }));
+      await expect(resolveFor({ apiBaseUrl: "https://ghe.example.com/api/v3/" }))
+        .resolves.toEqual({ name: "VE Bot", email: "bot@example.com" });
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://ghe.example.com/api/v3/user",
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: `Bearer ${TOKEN}` }) }),
+      );
+    });
+
+    it("uses login and the numeric-id noreply address when profile fields are missing", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot", name: "", email: null }));
+      await expect(resolveFor()).resolves.toEqual({ name: "ve-bot", email: "42+ve-bot@users.noreply.github.com" });
+    });
+
+    it("does not construct a GitHub.com noreply address for an Enterprise account", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot", email: null }));
+      await expect(resolveFor({ apiBaseUrl: "https://ghe.example.com/api/v3" }))
+        .resolves.toEqual({ name: "ve-bot", email: "ve@virtual-engineer.local" });
+    });
+
+    it("looks up the account when the old hidden form defaults are stored", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot" }));
+      await expect(resolveFor({ gitAuthorName: "Virtual Engineer", gitAuthorEmail: "ve@virtual-engineer.local" }))
+        .resolves.toEqual({ name: "ve-bot", email: "42+ve-bot@users.noreply.github.com" });
+    });
+
+    it("resolves a legacy email even if the configured name is custom", async () => {
+      fetchMock.mockResolvedValue(jsonResponse({ id: 42, login: "ve-bot" }));
+      await expect(resolveFor({ gitAuthorName: "Custom Bot", gitAuthorEmail: "ve@virtual-engineer.local" }))
+        .resolves.toEqual({ name: "Custom Bot", email: "42+ve-bot@users.noreply.github.com" });
+    });
+
+    it("applies each override independently", async () => {
+      fetchMock.mockImplementation(async () => jsonResponse({ id: 42, login: "ve-bot", name: "VE Bot", email: null }));
+      await expect(resolveFor({ gitAuthorName: " Custom Bot " }))
+        .resolves.toEqual({ name: "Custom Bot", email: "42+ve-bot@users.noreply.github.com" });
+      await expect(resolveFor({ gitAuthorEmail: "bot@example.com" }))
+        .resolves.toEqual({ name: "VE Bot", email: "bot@example.com" });
+    });
+
+    it("skips lookup when both overrides are set", async () => {
+      await expect(resolveFor({ gitAuthorName: "Custom Bot", gitAuthorEmail: "bot@example.com" }))
+        .resolves.toEqual({ name: "Custom Bot", email: "bot@example.com" });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("uses each integration's token rather than sharing a resolved account", async () => {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ id: 8, login: "first" }))
+        .mockResolvedValueOnce(jsonResponse({ id: 9, login: "second" }));
+      await expect(resolveFor()).resolves.toEqual({ name: "first", email: "8+first@users.noreply.github.com" });
+      await expect(resolveFor({ token: "other-token" }))
+        .resolves.toEqual({ name: "second", email: "9+second@users.noreply.github.com" });
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        `${API_BASE_URL}/user`,
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer other-token" }) }),
+      );
+    });
+
+    const lookupFailures = [
+      ["HTTP error", () => Promise.resolve(jsonResponse({ message: TOKEN }, 401))],
+      ["network error", () => Promise.reject(new Error(TOKEN))],
+      ["malformed profile", () => Promise.resolve(jsonResponse({ message: TOKEN }))],
+    ] as const;
+    it.each(lookupFailures)("warns safely on %s and fills only the missing override", async (_reason, failure) => {
+      fetchMock.mockImplementationOnce(failure);
+      await expect(resolveFor({ gitAuthorName: "Custom Bot" }))
+        .resolves.toEqual({ name: "Custom Bot", email: "ve@virtual-engineer.local" });
+      expect(logger.warn).toHaveBeenCalledOnce();
+      expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(TOKEN);
+    });
   });
 
   describe("static contract", () => {
@@ -309,26 +396,32 @@ describe("GitHubVcsConnector", () => {
   });
 
   describe("pushDirect (createOrFindPullRequest)", () => {
-    function gitRunnerWithHead(subject: string, body = ""): RecordingGitRunner {
+    const templatePath = ".github/PULL_REQUEST_TEMPLATE.md";
+    const templateOid = "a".repeat(40);
+
+    function gitRunnerWithHead(subject: string, body = "", template?: string, mode = "100644"): RecordingGitRunner {
       const gitRunner = new RecordingGitRunner();
-      gitRunner.run.mockImplementation(async (args) => ({
-        stdout:
-          args[0] === "remote" && args[1] === "get-url"
-            ? "https://github.com/octocat/hello-world.git\n"
-            : args[0] === "log" && args[2] === "--pretty=%s"
-              ? subject
-              : args[0] === "log" && args[2] === "--pretty=%b"
-                ? body
-                : "",
-        stderr: "",
-      }));
+      gitRunner.run.mockImplementation(async (args) => {
+        let stdout = "";
+        if (args[0] === "remote" && args[1] === "get-url") {
+          stdout = "https://github.com/octocat/hello-world.git\n";
+        } else if (args[0] === "log") {
+          stdout = args[2] === "--pretty=%s" ? subject : body;
+        } else if (args.includes("ls-tree") && template !== undefined) {
+          stdout = `${mode} blob ${templateOid}\t${templatePath}\0`;
+        } else if (args.includes("cat-file")) {
+          stdout = template ?? "";
+        }
+        return { stdout, stderr: "" };
+      });
       return gitRunner;
     }
 
     it("reuses an existing PR when one exists for the head branch", async () => {
-      fetchMock.mockResolvedValueOnce(jsonResponse([PR_RESPONSE]));
+      fetchMock.mockResolvedValueOnce(jsonResponse([{ ...PR_RESPONSE, body: "Edited by a reviewer" }]));
+      const gitRunner = gitRunnerWithHead("Add feature X");
 
-      const result = await makeConnector(undefined, gitRunnerWithHead("Add feature X")).pushDirect(
+      const result = await makeConnector({ targetBranch: "release/next" }, gitRunner).pushDirect(
         "/tmp/repo",
         "feature-x"
       );
@@ -340,6 +433,8 @@ describe("GitHubVcsConnector", () => {
       const [listUrl] = fetchMock.mock.calls[0] as [string];
       expect(listUrl).toContain("/pulls?state=open&head=");
       expect(listUrl).toContain(`${OWNER}%3Afeature-x`);
+      expect(new URL(listUrl).searchParams.get("base")).toBe("release/next");
+      expect(gitRunner.run.mock.calls.map(([args]) => args[0])).toEqual(["remote", "remote", "push", "remote"]);
     });
 
     it("creates a new PR when none exists", async () => {
@@ -358,22 +453,156 @@ describe("GitHubVcsConnector", () => {
       expect(createInit.method).toBe("POST");
       const body = JSON.parse(createInit.body as string) as Record<string, string>;
       expect(body["title"]).toBe("Add feature X");
+      expect(body["body"]).toBe("Details here");
       expect(body["head"]).toBe("feature-x");
       expect(body["base"]).toBe("main");
     });
 
-    it("uses the configured targetBranch when set", async () => {
+    it("prepends the cleaned commit body to the bound target branch's unmodified PR template", async () => {
       fetchMock.mockResolvedValueOnce(jsonResponse([]));
       fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+      const template = "\n## Review\n\n<!-- Describe the changes -->\n\n- [ ] Tests pass\n";
+      const gitRunner = gitRunnerWithHead("Subject", "Useful details.\n\nChange-Id: I1234\n", template);
 
-      await makeConnector({ targetBranch: "develop" }, gitRunnerWithHead("Subject")).pushDirect(
+      await makeConnector({ targetBranch: "release/next" }, gitRunner).pushDirect(
         "/tmp/repo",
         "feature-x"
       );
 
       const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
-      const body = JSON.parse(createInit.body as string) as Record<string, string>;
-      expect(body["base"]).toBe("develop");
+      expect(JSON.parse(createInit.body as string)).toEqual({
+        title: "Subject",
+        body: `Useful details.\n\n${template}`,
+        head: "feature-x",
+        base: "release/next",
+      });
+      expect(gitRunner.run).toHaveBeenCalledWith(
+        expect.arrayContaining(["ls-tree", "refs/remotes/origin/release/next", "--", templatePath]),
+        expect.objectContaining({ cwd: "/tmp/repo" })
+      );
+      expect(gitRunner.run).toHaveBeenCalledWith(
+        expect.arrayContaining(["cat-file", "blob", templateOid]),
+        expect.objectContaining({ cwd: "/tmp/repo" })
+      );
+    });
+
+    it("keeps a real template blob intact when it contains credential-like text", async () => {
+      const repoDir = mkdtempSync(join(tmpdir(), "ve-pr-template-"));
+      try {
+        const git = (...args: string[]): string => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+        const template = "## Checklist\n\n- [ ] Authorization: not applicable\n- [ ] password: unchanged\n"
+          + "- [ ] See https://user:pass@example.test/docs\n- [ ] Tests pass\n";
+        git("init", "-q");
+        mkdirSync(join(repoDir, ".github"));
+        writeFileSync(join(repoDir, templatePath), template);
+        git("add", templatePath);
+        git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "template");
+        git("update-ref", "refs/remotes/origin/main", "HEAD");
+
+        const realGit = new NodeGitRunner();
+        const fakeGit = gitRunnerWithHead("Subject", "Details.");
+        const gitRunner = new RecordingGitRunner();
+        gitRunner.run.mockImplementation((args, options) =>
+          args.includes("ls-tree") || args.includes("cat-file")
+            ? realGit.run(args, options)
+            : fakeGit.run(args, options)
+        );
+        fetchMock.mockResolvedValueOnce(jsonResponse([]));
+        fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+
+        await makeConnector(undefined, gitRunner).pushDirect(repoDir, "feature-x");
+
+        const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+        expect(JSON.parse(createInit.body as string)).toMatchObject({ body: `Details.\n\n${template}` });
+      } finally {
+        rmSync(repoDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      { kind: "missing", template: undefined, mode: "100644" },
+      { kind: "empty", template: "", mode: "100644" },
+      { kind: "blank", template: "\n  \t\n", mode: "100644" },
+      { kind: "symlink", template: "../../somewhere", mode: "120000" },
+    ])("uses the cleaned commit body when the template is $kind", async ({ template, mode }) => {
+      fetchMock.mockResolvedValueOnce(jsonResponse([]));
+      fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+      const prose = [
+        "    Co-authored-by: an indented code example",
+        "",
+        "Change-Id: This is part of the explanation.",
+        "Keep this paragraph and the example below.",
+        "",
+        "```text",
+        "Signed-off-by: Example Person <person@example.test>",
+        "```",
+      ].join("\n");
+      const body = `${prose}\n\nChange-Id: I1234\nCo-authored-by: A Person <a@example.test>\n`
+        + "Signed-off-by: B Person <b@example.test>\nRefs: #273\n  more references\n";
+      const gitRunner = gitRunnerWithHead("Subject", body, template, mode);
+
+      await makeConnector(undefined, gitRunner).pushDirect("/tmp/repo", "feature-x");
+
+      const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(JSON.parse(createInit.body as string)).toMatchObject({ body: prose, base: "main" });
+      if (mode === "120000") {
+        expect(gitRunner.run.mock.calls.some(([args]) => args.includes("cat-file"))).toBe(false);
+      }
+    });
+
+    it.each([
+      "Original explanation.\n\nNote: this is more context.\nIt is not a commit footer.",
+      "Original explanation.\n\n    Change-Id: an indented code example",
+      "Original explanation.\n\n```text\nCo-authored-by: a fenced code example\n```",
+      "Original explanation.\n\nhttps://example.test/more-details",
+    ])("preserves a final prose paragraph or code example (%j)", async (body) => {
+      fetchMock.mockResolvedValueOnce(jsonResponse([]));
+      fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+
+      await makeConnector(undefined, gitRunnerWithHead("Subject", body)).pushDirect("/tmp/repo", "feature-x");
+
+      const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(JSON.parse(createInit.body as string)).toMatchObject({ body });
+    });
+
+    it.each(["", "\nChange-Id: I1234\n  continuation\nGitHub: #42\n"])(
+      "preserves a single-line note with trailer suffix %j",
+      async (suffix) => {
+        fetchMock.mockResolvedValueOnce(jsonResponse([]));
+        fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+        const note = "Original explanation.\n\nNote: retry delay is now configurable.";
+
+        await makeConnector(undefined, gitRunnerWithHead("Subject", note + suffix)).pushDirect("/tmp/repo", "feature-x");
+
+        const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+        expect(JSON.parse(createInit.body as string)).toMatchObject({ body: note });
+      },
+    );
+
+    it("posts the template on its own when the commit body contains only trailers", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse([]));
+      fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+      const template = "## Summary\n\n- [ ] Checklist\n";
+      const gitRunner = gitRunnerWithHead("Subject", "Change-Id: I1234\n", template);
+
+      await makeConnector(undefined, gitRunner).pushDirect("/tmp/repo", "feature-x");
+
+      const [, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(JSON.parse(createInit.body as string)).toMatchObject({ body: template });
+    });
+
+    it("propagates a failed base tree read without posting a PR", async () => {
+      fetchMock.mockResolvedValueOnce(jsonResponse([]));
+      fetchMock.mockResolvedValueOnce(jsonResponse(PR_RESPONSE));
+      const gitRunner = gitRunnerWithHead("Subject", "Details");
+      const run = gitRunner.run.getMockImplementation()!;
+      gitRunner.run.mockImplementation((args, options) => args.includes("ls-tree")
+        ? Promise.reject(new Error("Cannot read base tree"))
+        : run(args, options));
+
+      await expect(makeConnector(undefined, gitRunner).pushDirect("/tmp/repo", "feature-x"))
+        .rejects.toThrow("Cannot read base tree");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it("sends Authorization Bearer token on PR creation", async () => {

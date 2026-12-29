@@ -263,7 +263,11 @@ export class HostGitExecutor {
     return { dir };
   }
 
-  /** Clone `repoUrl` at `branch` into `dir` (single-branch). Injects GIT_SSH_COMMAND when SSH params are provided. */
+  /**
+   * Clone `repoUrl` at `branch` into `dir` (single-branch, `depth` commits of
+   * history); an empty `branch` clones the remote's default branch.
+   * Injects GIT_SSH_COMMAND when SSH params are provided.
+   */
   async cloneRepo(
     dir: string,
     repoUrl: string,
@@ -272,6 +276,7 @@ export class HostGitExecutor {
     sshKeyPath?: string | null,
     sshKnownHostsPath?: string | null,
     signal?: AbortSignal,
+    depth = 1,
   ): Promise<void> {
     const cloneDir = resolveWorkspacePath(dir, subPath);
     const env = buildSshGitEnv(repoUrl, sshKeyPath, sshKnownHostsPath);
@@ -283,7 +288,7 @@ export class HostGitExecutor {
       const attemptSignal = createCloneAttemptSignal(signal, this.cloneTimeoutMs);
       try {
         await this.git(
-          ["clone", "--branch", branch, "--single-branch", "--depth", "1", repoUrl, subPath],
+          ["clone", ...(branch ? ["--branch", branch] : []), "--single-branch", "--depth", String(depth), repoUrl, subPath],
           dir,
           env,
           attemptSignal.signal,
@@ -411,6 +416,22 @@ export class HostGitExecutor {
     const env = buildSshGitEnv(remoteUrl, sshKeyPath, sshKnownHostsPath);
     await this.git(["fetch", remoteUrl, ref], cwd, env, signal);
     await this.git(["checkout", "FETCH_HEAD"], cwd, undefined, signal);
+  }
+
+  /** Fetch a ref into FETCH_HEAD with the clone credentials, optionally shallow. */
+  async fetchRef(
+    dir: string,
+    remoteUrl: string,
+    ref: string,
+    subPath = ".",
+    sshKeyPath?: string | null,
+    sshKnownHostsPath?: string | null,
+    signal?: AbortSignal,
+    depth?: number,
+  ): Promise<void> {
+    const cwd = resolveWorkspacePath(dir, subPath);
+    const env = buildSshGitEnv(remoteUrl, sshKeyPath, sshKnownHostsPath);
+    await this.git(["fetch", "-q", ...(depth !== undefined ? [`--depth=${depth}`] : []), remoteUrl, ref], cwd, env, signal);
   }
 
   /** Fetch a ref and cherry-pick it onto the current HEAD. */

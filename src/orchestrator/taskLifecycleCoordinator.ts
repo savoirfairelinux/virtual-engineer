@@ -4,6 +4,20 @@ export interface ProjectStartLease {
   release(): void;
 }
 
+function settlesWithin(operation: Promise<unknown>, timeoutMs: number, signal: AbortSignal | undefined): Promise<boolean> {
+  return new Promise((resolve) => {
+    const finish = (settled: boolean): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(settled);
+    };
+    const onAbort = (): void => finish(false);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void operation.then(() => finish(true));
+  });
+}
+
 export class TaskLifecycleCoordinator {
   private readonly taskTails = new Map<TaskId, Promise<unknown>>();
   private readonly activeTaskControllers = new Map<TaskId, AbortController>();
@@ -46,6 +60,27 @@ export class TaskLifecycleCoordinator {
       this.pendingTaskCancellations.set(taskId, reason);
     }
     return this.runTask(taskId, async () => operation());
+  }
+
+  /** Number of tasks with an operation running or queued. */
+  activeTaskCount(): number {
+    return this.taskTails.size;
+  }
+
+  /**
+   * Resolve `true` once no task operation is running or queued, or `false`
+   * when `timeoutMs` elapses or `signal` aborts first. Operations started
+   * while waiting are waited for too.
+   */
+  async waitForIdle(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.taskTails.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || signal?.aborted === true) return false;
+      const tails = Promise.allSettled(new Set(this.taskTails.values()));
+      if (!(await settlesWithin(tails, remaining, signal))) return false;
+    }
+    return true;
   }
 
   wasTaskDeleted(taskId: TaskId): boolean {
