@@ -4,6 +4,7 @@
  * Handles review-bundle construction (review provider resolution, orchestrator
  * wiring) and building the review trigger used by stream-events and webhooks.
  */
+import { parseDiscoveredRepositories } from "../workspace/integrationBindingResolver.js";
 import { getConfig } from "../config.js";
 import { resolveAgentMcpServers, type AgentMcpServerSource } from "../agents/agentMcpServers.js";
 import type { ResolvedMcpServer } from "../domain/mcpServers.js";
@@ -551,6 +552,13 @@ export async function buildReviewBundle(
     integrationId: integration.id,
     workspaceRunner,
     buildCloneTarget: reviewer.buildCloneTarget,
+    // Read at review time so repositories discovered after startup are included.
+    listSystemRepositories: (): Promise<string[]> => Promise.resolve(
+      parseDiscoveredRepositories(pluginManager.getActiveIntegrationById(integration.id) ?? integration).map((repo) => repo.key),
+    ),
+    ...(descriptor?.discoverBranches !== undefined
+      ? { listSystemBranches: (repoKey: string): Promise<string[]> => descriptor.discoverBranches!(rawConfig, repoKey) }
+      : {}),
     ...(reviewer.applyPatchset !== undefined ? { applyPatchset: reviewer.applyPatchset } : {}),
     sourceLabel: buildIntegrationSourceLabel(integration),
     // Resolved per-task in runReview() — this orchestrator instance is shared

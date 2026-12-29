@@ -47,6 +47,7 @@ import {
 } from './mcpSubmission.js';
 import { loadAgentMcpServers, mcpServersPromptSection, type AgentMcpServer } from './mcpServers.js';
 import { parseReviewCodeTools, prepareReviewCodeTools } from './reviewCodeTools.js';
+import { buildSystemMcpServer } from './mcpSystem.js';
 
 // ── Environment ────────────────────────────────────────────────────────────────
 const AGENT_PROVIDER = process.env['AGENT_PROVIDER'] ?? 'copilot';
@@ -295,6 +296,9 @@ async function runReviewMode(): Promise<ReviewWorkerResult> {
       promptSectionLength: prepared.promptSection.length,
     });
   }
+  // The host writes the system index only when the review project has system context on.
+  const systemServer = ACTIVE_PROVIDER.supportsMcpServers === true ? buildSystemMcpServer(REPO_PATH) : null;
+  if (systemServer !== null) codeToolServers = [...codeToolServers, systemServer];
 
   const agent = await runAgent(userPrompt, 15 * 60 * 1000, 'review', codeToolServers);
   try {

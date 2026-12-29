@@ -129,6 +129,7 @@ export function buildReviewContainerSpec(
     ...(input.reviewCodeTools !== undefined && input.reviewCodeTools.length > 0
       ? { REVIEW_CODE_TOOLS: input.reviewCodeTools.join(",") }
       : {}),
+    ...(input.systemContext === true ? { REVIEW_SYSTEM_CONTEXT: "1" } : {}),
   };
 
   return buildBaseContainerSpec(input.containerImage ?? DEFAULT_AGENT_IMAGE, env, withMcpEgress(options.egress, input.mcpServers));

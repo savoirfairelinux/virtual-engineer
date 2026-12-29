@@ -217,6 +217,16 @@ export interface ProjectReviewConfig {
   assignmentMode?: ReviewAssignmentMode | undefined;
   /** Exact target branch names to review; an empty or absent list selects every branch. */
   branches?: string[] | undefined;
+  /** Review with read-only clones of the other repositories of the reviewed repository's system. */
+  systemContext?: ReviewSystemContextConfig | undefined;
+}
+
+export interface ReviewSystemContextConfig {
+  enabled: boolean;
+  /** Repositories added to the discovered system, e.g. ones outside the reviewed repository's namespace. */
+  include: string[];
+  /** Discovered repositories left out of the system. */
+  exclude: string[];
 }
 
 // ─── Admin RBAC / audit types ─────────────────────────────────────────────────
@@ -715,6 +725,8 @@ export interface ReviewWorkspaceInput {
   mcpServers?: ResolvedMcpServer[] | undefined;
   /** Agent-owned code-intelligence tools prepared in the sandbox before the session. */
   reviewCodeTools?: readonly ReviewCodeTool[] | undefined;
+  /** The host wrote `ve-review-context/system.json`; enables the agent's system evidence tools. */
+  systemContext?: boolean | undefined;
 
   // ── Aider (agent_execution) ────────────────────────────────────────────────
   /** Aider LLM backend selector (openai | anthropic | ollama | openrouter | deepseek | openai_compat). */
@@ -740,6 +752,17 @@ export interface ReviewWorkspaceInput {
   /** Custom API base URL (required for `openai_compat`; optional override for `ollama`). */
   openCodeApiBase?: string | undefined;
 }
+export interface WorkspaceFetchOptions {
+  remoteUrl: string;
+  ref: string;
+  subPath: string;
+  /** Shallow fetch depth; omit for a full fetch. */
+  depth?: number | undefined;
+  sshKeyPath?: string | null | undefined;
+  sshKnownHostsPath?: string | null | undefined;
+  signal?: AbortSignal | undefined;
+}
+
 export interface PatchsetCheckoutOptions {
   /** VCS base URL (used to build the remote fetch URL) */
   vcsBaseUrl: string;
@@ -830,6 +853,11 @@ export interface WorkspaceRunner {
     subPath?: string,
     signal?: AbortSignal,
   ): Promise<string>;
+  /**
+   * Fetch `ref` from `remoteUrl` into `FETCH_HEAD` of the clone at `subPath`, with the clone
+   * credentials (the clone's `origin` carries none).
+   */
+  fetchRefInVolume?(handle: WorkspaceHandle, options: WorkspaceFetchOptions): Promise<void>;
   /** Destroy workspace/container — always call in finally block */
   destroyWorkspace(handle: WorkspaceHandle): Promise<void>;
 }
@@ -1020,6 +1048,15 @@ export interface ThreadReply {
 }
 
 /** A persisted record of an inline review comment VE has already posted on a change. */
+/** A finding VE posted on one of a project's reviews, with what later reviews made of it. */
+export interface ReviewFindingOutcome {
+  message: string;
+  /** A later review cycle ran on the change after the finding was posted. */
+  assessed: boolean;
+  /** VE verified the finding fixed. */
+  fixed: boolean;
+}
+
 export interface PostedReviewComment {
   id: number;
   taskId: TaskId;
@@ -1717,6 +1754,8 @@ export interface StateStore {
   ): Promise<void>;
   /** Mark a previously-posted comment thread as resolved. */
   markReviewCommentResolved(id: number): Promise<void>;
+  /** Outcomes of the findings VE posted on a project's reviews, newest first. */
+  getReviewFindingOutcomes(projectId: string, limit?: number): Promise<ReviewFindingOutcome[]>;
 
   // Thread-reply deduplication (VE-as-reviewer side; integration-agnostic)
   /** Handled-message hashes for every reply VE has already posted on this task. */

@@ -367,6 +367,7 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
           data.reviewConfig.repoKeys,
           data.reviewConfig.assignmentMode,
           data.reviewConfig.branches,
+          data.reviewConfig.systemContext,
         );
       }
     } catch (err: unknown) {
@@ -392,6 +393,7 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
               repoKeys: data.reviewConfig.repoKeys,
               assignmentMode: data.reviewConfig.assignmentMode,
               reviewBranches: data.reviewConfig.branches ?? [],
+              ...(data.reviewConfig.systemContext !== undefined ? { reviewSystemContext: data.reviewConfig.systemContext } : {}),
             }),
       },
     });
@@ -688,6 +690,7 @@ export function registerProjectRoutes(router: Router, deps: ProjectsRouteDeps): 
           ? {
               reviewAssignmentMode: data.reviewConfig.assignmentMode,
               reviewBranches: data.reviewConfig.branches ?? [],
+              ...(data.reviewConfig.systemContext !== undefined ? { reviewSystemContext: data.reviewConfig.systemContext } : {}),
             }
           : {}),
       },

@@ -68,6 +68,7 @@ These are read directly from `process.env` and are **not** part of `AppConfig`:
 | `OPENSHELL_GATEWAY` / `OPENSHELL_GATEWAY_ENDPOINT` | — | `src/runtime/runtimeStartup.ts` (`resolveOpenShellGateway`) | Gateway endpoint used for the startup health probe; `OPENSHELL_GATEWAY` wins. |
 | `OPENSHELL_OIDC_CLIENT_SECRET` | — | `src/index.ts` | Presence enables the OpenShell client-credentials re-login path. |
 | `VE_GIT_SHA` / `VE_BUILD_DATE` | — | `src/version.ts` | Build metadata reported at startup, by `GET /api/admin/status`, and in the admin top bar. `scripts/start.sh` passes them as orchestrator image build args. Without `VE_GIT_SHA`, a local checkout uses `git rev-parse --short HEAD`. The version always comes from the root `package.json`. |
+| `COPILOT_DISABLE_BUILTIN_MCPS` | — | `src/agents/copilotAdapter.ts`, `agent-worker/src/providers/copilot.ts` (`disableBuiltinGitHubMcp`) | When `1`, the Copilot adapter forwards it to review sandboxes and the worker adds `github-mcp-server` to `disabledMcpServers` in `$HOME/.copilot/settings.json` before starting the CLI, so the agent cannot read live GitHub content. Intended for offline replays and benchmarks of past changes; leave unset in production. |
 | `SSH_AUTH_SOCK` | — | `src/admin/adminIntegrationRoutes.ts`, `src/admin/skillSourceDiscovery.ts` | Host-side SSH agent for admin-side discovery/validation only; never forwarded into a sandbox. |
 
 ### Docker launcher

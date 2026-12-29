@@ -334,6 +334,8 @@ export class CopilotAdapter implements AgentAdapter, ConfigurableAdapter {
         ? { COPILOT_REASONING_EFFORT: reasoningEffort.trim() }
         : {}),
       ...toolListEnv("copilot", extractToolAuthorization(input.providerOptions)),
+      // Offline replays (benchmarks) set this so the agent cannot read live repositories.
+      ...(process.env["COPILOT_DISABLE_BUILTIN_MCPS"] === "1" ? { COPILOT_DISABLE_BUILTIN_MCPS: "1" } : {}),
       ...(input.reviewOutputSchema !== undefined
         ? { REVIEW_OUTPUT_SCHEMA: JSON.stringify(input.reviewOutputSchema) }
         : {}),

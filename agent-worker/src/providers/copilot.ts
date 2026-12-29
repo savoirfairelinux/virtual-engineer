@@ -19,6 +19,9 @@ import type { CopilotSession, AssistantMessageEvent, SessionConfig } from '@gith
 import { spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import { createConnection } from 'net';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 import { buildCopilotCliArgs, buildCopilotNetworkEnvironment } from '../copilotCliArgs.js';
 import {
   createNativeReviewPermissionHandler,
@@ -148,6 +151,27 @@ export async function initializeCopilotClient(
   }
 }
 
+const BUILTIN_GITHUB_MCP_SERVER = 'github-mcp-server';
+
+/**
+ * With `COPILOT_DISABLE_BUILTIN_MCPS=1` (offline replays), turn off the CLI's
+ * built-in GitHub MCP server through its user settings. Its calls bypass the
+ * permission handler, the headless CLI ignores `--disable-builtin-mcps`, and
+ * the session MCP host does not exist yet when the session is created.
+ */
+export function disableBuiltinGitHubMcp(env: NodeJS.ProcessEnv = process.env): void {
+  if (env['COPILOT_DISABLE_BUILTIN_MCPS'] !== '1') return;
+  // The CLI is spawned with HOME but not COPILOT_HOME, so it reads ~/.copilot.
+  const dir = join(env['HOME'] || homedir(), '.copilot');
+  const file = join(dir, 'settings.json');
+  let settings: Record<string, unknown> = {};
+  if (existsSync(file)) settings = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  const current = Array.isArray(settings['disabledMcpServers']) ? settings['disabledMcpServers'] as string[] : [];
+  settings['disabledMcpServers'] = [...new Set([...current, BUILTIN_GITHUB_MCP_SERVER])];
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
 async function startLocalCliServer(cwd: string, mode: AgentRunOptions['mode']): Promise<LocalCliServer> {
   const cliPath = '/app/agent-worker/node_modules/.bin/copilot';
   const port = 3000;
@@ -264,6 +288,7 @@ async function runSession(
   options: AgentRunOptions,
 ): Promise<{ session: CopilotSession; client: CopilotClient; localCliServer: LocalCliServer; config: SessionConfig }> {
   const { cwd } = options;
+  disableBuiltinGitHubMcp();
   const localCliServer = await startLocalCliServer(cwd, options.mode);
   const client = new CopilotClient({ cliUrl: localCliServer.cliUrl });
 

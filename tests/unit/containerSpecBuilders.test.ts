@@ -180,6 +180,11 @@ describe("containerSpecBuilders", () => {
     expect(spec.env["REVIEW_TARGET_BRANCH"]).toBe("main");
   });
 
+  it("enables the system evidence tools only when the host wrote the system index", () => {
+    expect(buildReviewContainerSpec({ ...makeReviewInput(), systemContext: true }, { providerEnv: {} }).env["REVIEW_SYSTEM_CONTEXT"]).toBe("1");
+    expect(buildReviewContainerSpec(makeReviewInput(), { providerEnv: {} }).env).not.toHaveProperty("REVIEW_SYSTEM_CONTEXT");
+  });
+
   it("rejects Git history review without a target branch", () => {
     expect(() => buildReviewContainerSpec({
       ...makeReviewInput(),

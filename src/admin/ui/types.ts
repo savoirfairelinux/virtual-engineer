@@ -295,6 +295,8 @@ export interface ApiProjectDetail extends ApiProject {
     assignmentMode?: "manual" | "automatic";
     /** Empty means every target branch is reviewed. */
     branches?: string[];
+    /** Review with the other repositories of the reviewed repository's system. */
+    systemContext?: { enabled: boolean; include: string[]; exclude: string[] };
   } | null;
   pushTargets?: Array<{
     integrationId: string | null;

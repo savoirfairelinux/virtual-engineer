@@ -1156,6 +1156,57 @@ FetchContent_Declare(googletest
     expect((updated.body?.["project"] as { reviewConfig: { branches: string[] } }).reviewConfig.branches).toEqual([]);
   });
 
+  it("POST / and PUT /:id persist the review system context", async () => {
+    const agent = await makeAgent(store, "review");
+    await seedIntegration(store, "gerrit-1", "gerrit");
+    const created = await rest(server, "/api/admin/projects", {
+      method: "POST",
+      body: {
+        type: "review",
+        name: "SystemReview",
+        agentId: agent.id,
+        reviewConfig: {
+          integrationId: "gerrit-1",
+          repoKeys: ["platform/api"],
+          systemContext: { enabled: true, include: [" tools/ci ", "tools/ci"], exclude: ["platform/docs"] },
+        },
+      },
+    });
+    expect(created.status).toBe(201);
+    const project = created.body?.["project"] as { id: string; reviewConfig: { systemContext: unknown } };
+    expect(project.reviewConfig.systemContext).toEqual({ enabled: true, include: ["tools/ci"], exclude: ["platform/docs"] });
+
+    const updated = await rest(server, `/api/admin/projects/${project.id}`, {
+      method: "PUT",
+      body: { reviewConfig: { integrationId: "gerrit-1", repoKeys: ["platform/api"] } },
+    });
+    expect(updated.status).toBe(200);
+    expect((updated.body?.["project"] as { reviewConfig: { systemContext: unknown } }).reviewConfig.systemContext)
+      .toEqual({ enabled: false, include: [], exclude: [] });
+  });
+
+  it("POST / rejects system repositories that are not safe workspace paths", async () => {
+    const agent = await makeAgent(store, "review");
+    await seedIntegration(store, "gerrit-1", "gerrit");
+    const r = await rest(server, "/api/admin/projects", {
+      method: "POST",
+      body: {
+        type: "review",
+        name: "BadContext",
+        agentId: agent.id,
+        reviewConfig: {
+          integrationId: "gerrit-1",
+          repoKeys: ["platform/api"],
+          systemContext: { enabled: true, include: ["platform/../secrets"] },
+        },
+      },
+    });
+
+    expect(r.status).toBe(400);
+    expect(r.body?.["error"]).toMatch(/System repositories must be repository keys/);
+    expect(await store.listProjects()).toHaveLength(0);
+  });
+
   it("POST / rejects review branch names that cannot select a branch", async () => {
     const agent = await makeAgent(store, "review");
     await seedIntegration(store, "gerrit-1", "gerrit");
